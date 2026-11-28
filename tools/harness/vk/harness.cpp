@@ -9,7 +9,7 @@
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay]] [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--cbring N] [--modular]
+//               [--frames N [--min-seconds N]] [--cbring N] [--modular] [--bigpool]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
@@ -170,6 +170,9 @@ int main(int argc, char **argv)
 	// a buffer of their own, filled that way: through memory unmapped before
 	// the first frame, mapped with vkMapMemory2KHR, or by the GPU into memory
 	// the CPU never maps
+	// --bigpool: the pool is 48 MB, so that the streams of --modular reach
+	// further than what a mod is shown of a vertex buffer
+	bool bigpool = false;
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
@@ -276,6 +279,8 @@ int main(int argc, char **argv)
 			map2 = true;
 		else if (!strcmp(argv[i], "--gpufilled"))
 			gpufilled = true;
+		else if (!strcmp(argv[i], "--bigpool"))
+			bigpool = true;
 		else if (!strcmp(argv[i], "--lowmip"))
 			lowmip = true;
 		else if (!strcmp(argv[i], "--wide"))
@@ -772,7 +777,7 @@ int main(int argc, char **argv)
 	// mapped: no copy for Vulkan to see, and the index buffer followed by
 	// the vertices after some padding
 	VkDeviceMemory pool_memory;
-	VkBuffer pool_buffer = make_buffer(16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+	VkBuffer pool_buffer = make_buffer(bigpool ? 48 << 20 : 16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
 		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory);
 	VkDeviceSize pool_ib = 256, pool_vb = 272;

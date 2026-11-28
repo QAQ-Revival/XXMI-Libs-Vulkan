@@ -30,15 +30,28 @@ for name in "${names[@]}"; do
 		report_has=("Mod draw not made x[1-9][0-9]*: reason=the mod draws with a shader of its own \| ib=f9cebfae first_index=0 index_count=6 .*texture_overrides=\[TextureOverride.Test.ModularOwnVSNull.HarnessBody\]")
 		;;
 	test_modular_nativevb|test_modular_nativevb_map2)
-		# The game's vertex buffer is shown, and drawn with again once the mod has put it back
+		# The game's vertex buffer is shown, read for the copy, and drawn with again once the
+		# mod has put it back
 		frames=310
-		report_has=("Vertex buffers of the game: shown [1-9][0-9]* times, not shown 0; set again by draws of mods [1-9]")
+		report_has=("Vertex buffers of the game: shown [1-9][0-9]* times \([0-9]+ new, [0-9]+ held\), not shown 0; read for a copy [1-9][0-9]* times \(0 could not be\), [1-9][0-9]* KB held for that; set again by draws of mods [1-9]")
+		;;
+	test_modular_nativevb_refonly)
+		# Kept and set back in every draw, never read: a few objects made once, nothing held
+		# for contents
+		frames=310
+		report_has=("Vertex buffers of the game: shown [0-9]{3,} times \([1-9] new, [1-9] held\), not shown 0; read for a copy 0 times \(0 could not be\), 0 KB held for that; set again by draws of mods [0-9]{3,}")
 		;;
 	test_modular_nativevb_unmapped|test_modular_nativevb_gpufilled)
 		# It is not, and the report says why and where
 		frames=310
 		report_has=("Mods: vb0 is a vertex buffer with a stride of 16, .*NOT SHOWN: the game does not have the memory of the buffer mapped"
 			"Vertex buffer not shown x[1-9][0-9]*: reason=vb0 the game does not have the memory of the buffer mapped \| ib=f9cebfae first_index=0 index_count=6 .*texture_overrides=\[TextureOverride.Test.ModularNativeVB.HarnessBody\]")
+		;;
+	test_modular_nativevb_large)
+		# Larger than what a mod is shown
+		frames=310
+		report_has=("Mods: vb0 is a vertex buffer with a stride of 16, .*NOT SHOWN: it is larger than what is read for a mod"
+			"Vertex buffer not shown x[1-9][0-9]*: reason=vb0 it is larger than what is read for a mod \| ib=f9cebfae .*texture_overrides=\[TextureOverride.Test.ModularNativeVB.HarnessBody\]")
 		;;
 	esac
 	[ "${CHECK_FRAMES:-60}" -gt "$frames" ] && frames=${CHECK_FRAMES}
