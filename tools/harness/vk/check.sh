@@ -25,6 +25,7 @@
 #          has to differ from it
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
+source "$here/ini_keys.sh"
 ok=1
 
 # tests keeps the DLL of run as d3d11.dll.new while ref's is in place. A check
@@ -57,6 +58,7 @@ run_tests() {
 		[ -f "$ini" ] || { echo "tests: FAILED, no test inis in case/tests"; ok=0; break; }
 		name=$(basename "$ini" .ini)
 		cp "$ini" Mods/test.ini
+		ini_keys on "$ini"
 		cp ../ref/d3d11.dll d3d11.dll || { echo "tests: FAILED, cannot put the DLL of ref in place"; ok=0; break; }
 		want=$(picture --pool)
 		if [ -f "../case/tests/$name.want" ] && ! echo "$want" | grep -Eqf "../case/tests/$name.want"; then
@@ -71,6 +73,7 @@ run_tests() {
 			echo "DIFF  $name: ref [$want] new [$got]"
 			ok=0
 		fi
+		ini_keys off "$ini"
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
 	cp ../case/tests/test_texture.ini Mods/test.ini

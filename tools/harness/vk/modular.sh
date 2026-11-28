@@ -6,10 +6,11 @@
 # the case says which it is to have), and to have the lines of report_has in the report. Prints
 # the picture, and those lines for a case that fails. Exits with 1 when one fails.
 #   CHECK_FRAMES, CHECK_SECONDS as for check.sh. A case that looks at the report of frame 300 runs 310 frames.
-#   A case that needs a setting of d3dx.ini other than its default has the commented line of the key
-#   (ini_on) turned on for its run, and the lines log_has says d3d11_log.txt has.
+#   A case that needs a setting of d3dx.ini other than its default says so with a line "; ini: key = value" (ini_keys.sh),
+#   and has the lines log_has says in d3d11_log.txt.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
+source "$here/ini_keys.sh"
 
 ok=1
 names=("$@")
@@ -18,7 +19,6 @@ for name in "${names[@]}"; do
 	frames=${CHECK_FRAMES:-60}
 	notes_are=
 	report_has=()
-	ini_on=()
 	log_has=()
 	case $name in
 	test_modular_ownvs)
@@ -68,7 +68,6 @@ for name in "${names[@]}"; do
 		# The same as test_modular_bindonly, which makes the game's draw with the mod's texture, with
 		# vk_draw_bound = 0: the game's draw as it is
 		frames=310
-		ini_on=("vk_draw_bound = 0")
 		report_has=("the engine saw [1-9][0-9]* draws and skipped 0, mods drew 0 times"
 			"made with what it bound: 0, of which 0 could not be")
 		log_has=("\(vk_draw_bound\): off")
@@ -107,9 +106,9 @@ for name in "${names[@]}"; do
 	[ "${CHECK_FRAMES:-60}" -gt "$frames" ] && frames=${CHECK_FRAMES}
 	cp "../case/tests/$name.ini" Mods/test.ini || { echo "no $name"; ok=0; continue; }
 	rm -f vk_report.txt d3d11_log.txt
-	for key in "${ini_on[@]}"; do sed -i "s/^;$key/$key/" d3dx.ini; done
+	ini_keys on "../case/tests/$name.ini"
 	out=$(./harness.exe --frames "$frames" --min-seconds "${CHECK_SECONDS:-0.5}" --pool 2>&1); status=$?
-	for key in "${ini_on[@]}"; do sed -i "s/^$key/;$key/" d3dx.ini; done
+	ini_keys off "../case/tests/$name.ini"
 	picture=$(echo "$out" | grep "^middle\|^corner\|^FAILED" | tr '\n' ' ')
 	notes=$(grep '^\*\*\*' vk_report.txt 2>/dev/null)
 	bad=
