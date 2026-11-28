@@ -868,9 +868,18 @@ static bool matches_globbing_vector(wchar_t *filename, vector<pcre2_code*> &patt
 	return false;
 }
 
+static bool has_vkini_suffix(const wchar_t *filename)
+{
+	size_t length = wcslen(filename);
+
+	return length > 6 && !_wcsicmp(filename + length - 6, L".vkini");
+}
+
 static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path, vector<pcre2_code*> &exclude)
 {
-	std::set<wstring, WStringInsensitiveLess> ini_files, directories;
+	std::set<wstring, WStringInsensitiveLess> ini_files, vk_files, directories;
+	// The .ini files a .vkini file is read in place of, with its name
+	std::map<wstring, wstring, WStringInsensitiveLess> replaced;
 	WIN32_FIND_DATA find_data;
 	HANDLE hFind;
 	wstring search_path, ini_path, ini_namespace;
@@ -900,6 +909,8 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 				directories.insert(wstring(find_data.cFileName));
 		} else if (!wcscmp(find_data.cFileName + wcslen(find_data.cFileName) - 4, L".ini")) {
 			ini_files.insert(wstring(find_data.cFileName));
+		} else if (has_vkini_suffix(find_data.cFileName)) {
+			vk_files.insert(wstring(find_data.cFileName));
 		} else {
 			LogDebug("    Not a directory or ini file: \"%S\"\n", find_data.cFileName);
 		}
@@ -907,9 +918,28 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 
 	FindClose(hFind);
 
+	// Only this DLL reads .vkini files (the others take only .ini), so a mod
+	// can have Vulkan syntax in one that the other DLLs do not see. A .vkini
+	// next to an .ini of the same name is read instead of it, as that .ini: it
+	// loads where that .ini would have and under its namespace, so nothing
+	// else changes with it, and there are no duplicate sections of the two.
+	// Any other is a file of its own.
+	for (const wstring &vk : vk_files) {
+		wstring ini = vk.substr(0, vk.size() - 5) + L"ini";
+
+		if (!ini_files.count(ini)) {
+			ini_files.insert(vk);
+			continue;
+		}
+		LogInfo("    \"%S\" takes the place of \"%S\"\n", vk.c_str(), ini.c_str());
+		replaced[ini] = vk;
+	}
+
 	for (wstring i: ini_files) {
+		auto vk = replaced.find(i);
+
 		ini_namespace = rel_path + wstring(L"\\") + i;
-		ini_path = wstring(migoto_path) + ini_namespace;
+		ini_path = wstring(migoto_path) + (vk != replaced.end() ? rel_path + wstring(L"\\") + vk->second : ini_namespace);
 		LogInfo("    Processing \"%S\"\n", ini_path.c_str());
 		ParseNamespacedIniFile(ini_path.c_str(), &ini_namespace);
 	}
