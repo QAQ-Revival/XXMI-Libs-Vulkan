@@ -9,14 +9,17 @@
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay]] [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--cbring N]
+//               [--frames N [--min-seconds N]] [--cbring N] [--modular]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
 // mesh from one mapped buffer that was filled without a copy. --noext leaves
 // out the external memory extensions. --profile samples the recording thread
 // (STEADY in the environment: the steady frames of --appear). The other
-// options are described where main declares them. Prints the pixels at the
+// options are described where main declares them. Lines of Mods/test.ini that
+// start with "; harness:" give more arguments, so that a case of check.sh, which
+// has none to give, can ask for the shape of the game's draw it needs, as
+// "; harness: --modular" does. Prints the pixels at the
 // middle and a corner and the checksum of the last picture; exits with 1 when
 // a Vulkan call fails or an argument is unknown.
 
@@ -187,6 +190,12 @@ int main(int argc, char **argv)
 	// --bonetick: the first bone of the pool is another every frame, the
 	// last of which is printed, for the picture to be checked against
 	bool bonetick = false;
+	// --modular: the game's draw as the modular mods find it (uses the pool): three
+	// vertex streams (positions, colours, bone indices of 12 bytes), the constants
+	// of the draw, the bones in a storage buffer, and the configuration of the
+	// instance in a block of 65536 bytes bound with an offset, which the vertex
+	// shader numbers 1. modular.vert tells what it reads.
+	bool modular = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -210,9 +219,29 @@ int main(int argc, char **argv)
 	PFN_vkCreateInstance create_instance;
 	int i;
 
+	// "; harness: <arguments>" lines of Mods/test.ini
+	std::vector<char*> all_arguments(argv, argv + argc);
+	std::vector<std::string> ini_arguments;
+	if (FILE *ini = fopen("Mods/test.ini", "r")) {
+		char ini_line[512];
+		while (fgets(ini_line, sizeof(ini_line), ini)) {
+			if (strncmp(ini_line, "; harness:", 10))
+				continue;
+			for (char *word = strtok(ini_line + 10, " \t\r\n"); word; word = strtok(NULL, " \t\r\n"))
+				ini_arguments.push_back(word);
+		}
+		fclose(ini);
+	}
+	for (std::string &argument : ini_arguments)
+		all_arguments.push_back(argument.data());
+	argv = all_arguments.data();
+	argc = (int)all_arguments.size();
+
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--instance"))
 			instance_path = true;
+		else if (!strcmp(argv[i], "--modular"))
+			modular = pool_path = true;
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -1135,6 +1164,95 @@ int main(int argc, char **argv)
 		vk.DestroyShaderModule(device, efmi_ps, NULL);
 	}
 
+	// The draw of --modular: its streams and its instance block are in the pool
+	const VkDeviceSize MODULAR_STREAMS = 1 << 20, MODULAR_INSTANCES = 9 << 20;
+	// Where in the block of 65536 bytes it is bound at, as the instance of a game is
+	const uint32_t modular_instance_offset = 65536;
+	VkPipeline modular_pipeline = VK_NULL_HANDLE;
+	VkPipelineLayout modular_layout = VK_NULL_HANDLE;
+	VkDescriptorSet modular_set = VK_NULL_HANDLE;
+	if (modular) {
+		VkShaderModule modular_vs, modular_ps;
+		VkDescriptorSetLayoutBinding instance_binding = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT };
+		VkDescriptorSetLayoutCreateInfo instance_set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+		VkDescriptorSetLayout modular_set_layouts[3] = { set_layouts[0], set_layouts[1] };
+		VkDescriptorPoolSize instance_pool_size = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 };
+		VkDescriptorPoolCreateInfo instance_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+		VkDescriptorPool instance_pool;
+		VkDescriptorSetAllocateInfo instance_allocate = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+		VkDescriptorBufferInfo instance_info = { pool_buffer, MODULAR_INSTANCES, 65536 };
+		VkWriteDescriptorSet instance_write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+		VkPipelineLayoutCreateInfo modular_layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+
+		// Positions of 16 bytes, colours of 16, bone indices of 12 (which are those of the
+		// game's vertices: none)
+		for (int n = 0; n < 4; n++) {
+			memcpy((char*)pool_mapped + MODULAR_STREAMS + n * 16, vertices[n].pos, 12);
+			memcpy((char*)pool_mapped + MODULAR_STREAMS + 4096 + n * 16, vertices[n].color, 16);
+		}
+		memset((char*)pool_mapped + MODULAR_STREAMS + 8192, 0, 48);
+		// The instance the game draws is the second of its block: bones from the third on,
+		// no placement, and a colour no vertex shader reads, for the mods to find
+		memset((char*)pool_mapped + MODULAR_INSTANCES, 0, 2 * 65536);
+		float *instance_rows = (float*)((char*)pool_mapped + MODULAR_INSTANCES + modular_instance_offset);
+		instance_rows[16] = 2;
+		instance_rows[20] = 0.75f;
+		instance_rows[21] = 0.5f;
+		instance_rows[22] = 0.25f;
+		instance_rows[23] = 1;
+
+		std::vector<uint32_t> modular_vs_code = load("modular_vs.spv");
+		module_info.codeSize = modular_vs_code.size() * 4;
+		module_info.pCode = modular_vs_code.data();
+		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &modular_vs));
+		module_info.codeSize = ps_code.size() * 4;
+		module_info.pCode = ps_code.data();
+		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &modular_ps));
+
+		instance_set_info.bindingCount = 1;
+		instance_set_info.pBindings = &instance_binding;
+		CHECK(vk.CreateDescriptorSetLayout(device, &instance_set_info, NULL, &modular_set_layouts[2]));
+		instance_pool_info.maxSets = 1;
+		instance_pool_info.poolSizeCount = 1;
+		instance_pool_info.pPoolSizes = &instance_pool_size;
+		CHECK(vk.CreateDescriptorPool(device, &instance_pool_info, NULL, &instance_pool));
+		instance_allocate.descriptorPool = instance_pool;
+		instance_allocate.descriptorSetCount = 1;
+		instance_allocate.pSetLayouts = &modular_set_layouts[2];
+		CHECK(vk.AllocateDescriptorSets(device, &instance_allocate, &modular_set));
+		instance_write.dstSet = modular_set;
+		instance_write.descriptorCount = 1;
+		instance_write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		instance_write.pBufferInfo = &instance_info;
+		vk.UpdateDescriptorSets(device, 1, &instance_write, 0, NULL);
+		modular_layout_info.setLayoutCount = 3;
+		modular_layout_info.pSetLayouts = modular_set_layouts;
+		CHECK(vk.CreatePipelineLayout(device, &modular_layout_info, NULL, &modular_layout));
+
+		VkVertexInputBindingDescription modular_bindings[3] = { { 0, 16, VK_VERTEX_INPUT_RATE_VERTEX },
+			{ 1, 16, VK_VERTEX_INPUT_RATE_VERTEX }, { 2, 12, VK_VERTEX_INPUT_RATE_VERTEX } };
+		VkVertexInputAttributeDescription modular_attributes[3] = {
+			{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
+			{ 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
+			{ 2, 2, VK_FORMAT_R8G8B8A8_UINT, 0 },
+		};
+		VkPipelineVertexInputStateCreateInfo modular_input = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+		VkPipelineShaderStageCreateInfo modular_stages[2] = { stages[0], stages[1] };
+		VkGraphicsPipelineCreateInfo modular_pipeline_info = pipeline_info;
+		modular_input.vertexBindingDescriptionCount = 3;
+		modular_input.pVertexBindingDescriptions = modular_bindings;
+		modular_input.vertexAttributeDescriptionCount = 3;
+		modular_input.pVertexAttributeDescriptions = modular_attributes;
+		modular_stages[0].module = modular_vs;
+		modular_stages[1].module = modular_ps;
+		modular_pipeline_info.pStages = modular_stages;
+		modular_pipeline_info.pVertexInputState = &modular_input;
+		modular_pipeline_info.layout = modular_layout;
+		CHECK(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &modular_pipeline_info, NULL, &modular_pipeline));
+		vk.DestroyShaderModule(device, modular_vs, NULL);
+		vk.DestroyShaderModule(device, modular_ps, NULL);
+	}
+
 	VkSemaphoreCreateInfo semaphore_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
 	VkSemaphore acquired, rendered;
 	CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &acquired));
@@ -1255,11 +1373,17 @@ int main(int argc, char **argv)
 				}
 			}
 		}
-		vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modular ? modular_pipeline : pipeline);
 		vk.CmdSetViewport(cmd, 0, 1, &viewport);
 		vk.CmdSetScissor(cmd, 0, 1, &scissor);
-		vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
-		if (pool_path) {
+		vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modular ? modular_layout : layout, 0, 2, descriptor_sets, 1, &constants_offset);
+		if (modular) {
+			VkBuffer streams[3] = { pool_buffer, pool_buffer, pool_buffer };
+			VkDeviceSize stream_offsets[3] = { MODULAR_STREAMS, MODULAR_STREAMS + 4096, MODULAR_STREAMS + 8192 };
+			vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modular_layout, 2, 1, &modular_set, 1, &modular_instance_offset);
+			vk.CmdBindVertexBuffers(cmd, 0, 3, streams, stream_offsets);
+			vk.CmdBindIndexBuffer(cmd, pool_buffer, pool_ib, VK_INDEX_TYPE_UINT16);
+		} else if (pool_path) {
 			vk.CmdBindVertexBuffers(cmd, 0, 1, &pool_buffer, &pool_vb);
 			vk.CmdBindIndexBuffer(cmd, pool_buffer, pool_ib, VK_INDEX_TYPE_UINT16);
 		} else {
