@@ -38,6 +38,26 @@ for name in "${names[@]}"; do
 			"Regions of vertex buffers of the game hashed for mods: hashed [1-9][0-9]*, found as they were [1-9][0-9]*, not mapped 0"
 			"Mods: the index buffer region hash f9cebfae \(first index 0, 6 indices\) is drawn with vb0 stride 16, vb1 stride 16, vb2 stride 12, for \[TextureOverride.Test.ModularVbRegion.HarnessBody\]")
 		;;
+	test_modular_bindonly|test_modular_bindonly_post)
+		# The game's draw is made with what the mod bound for it, in its place: as many
+		# draws of mods as draws skipped (the one draw of the frame, or the first of two)
+		frames=310
+		report_has=("the engine saw [0-9]+ draws and skipped ([1-9][0-9]*), mods drew \1 times of which 0 could not be made"
+			"made with what it bound: [1-9][0-9]*, of which 0 could not be"
+			"Mods: the game's draw \(ib f9cebfae first index 0, 6 indices, frame [0-9]+\) is made with what a mod bound for it, which neither draws nor skips it: texture_overrides=\[TextureOverride.Mods.test.ini.HarnessRegion\]")
+		;;
+	test_modular_bindonly_cs|test_modular_bindonly_none)
+		# Nothing the game's draw is made with is the mod's: the game's, as it is
+		frames=310
+		report_has=("the engine saw [1-9][0-9]* draws and skipped 0, mods drew 0 times"
+			"made with what it bound: 0, of which 0 could not be")
+		;;
+	test_modular_bindonly_two)
+		# The draw of the second section has the first's texture, and is the only one
+		frames=310
+		report_has=("the engine saw ([1-9][0-9]*) draws and skipped \1, mods drew \1 times of which 0 could not be made"
+			"made with what it bound: 0, of which 0 could not be")
+		;;
 	test_modular_nativevb|test_modular_nativevb_map2)
 		# The game's vertex buffer is shown, read for the copy, and drawn with again once the
 		# mod has put it back

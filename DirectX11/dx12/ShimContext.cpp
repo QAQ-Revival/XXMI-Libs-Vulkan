@@ -28,7 +28,8 @@ ShimContext::ShimContext() :
 	mFrameState(),
 	mScopeState(),
 	mState(&mScopeState),
-	mChanged(false)
+	mChanged(false),
+	mGraphicsChanged(false)
 {
 	ClearState();
 	mState = &mFrameState;
@@ -168,6 +169,7 @@ void ShimContext::SetShader(Dx12ShaderStage stage, ID3D11DeviceChild *shader)
 		shader = NULL;
 	assign(mState->stages[stage].shader, shader);
 	mChanged = true;
+	mGraphicsChanged |= stage != DX12_STAGE_CS;
 }
 
 void ShimContext::GetShader(Dx12ShaderStage stage, ID3D11DeviceChild **shader, UINT *class_instances)
@@ -198,6 +200,7 @@ void ShimContext::SetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 			state->cb_mask &= ~(1u << (start + i));
 	}
 	mChanged = true;
+	mGraphicsChanged |= stage != DX12_STAGE_CS && count;
 }
 
 void ShimContext::GetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT count, ID3D11Buffer **buffers,
@@ -293,6 +296,7 @@ void ShimContext::SetShaderResources(Dx12ShaderStage stage, UINT start, UINT cou
 			state.srv_unbound[word] |= bit;
 		}
 		mChanged = true;
+		mGraphicsChanged |= stage != DX12_STAGE_CS;
 	}
 }
 
@@ -455,6 +459,7 @@ void STDMETHODCALLTYPE ShimContext::IASetInputLayout(ID3D11InputLayout *pInputLa
 {
 	assign(mState->input_layout, pInputLayout);
 	mChanged = true;
+	mGraphicsChanged = true;
 }
 
 void STDMETHODCALLTYPE ShimContext::IAGetInputLayout(ID3D11InputLayout **ppInputLayout)
@@ -473,6 +478,7 @@ void STDMETHODCALLTYPE ShimContext::IASetVertexBuffers(UINT StartSlot, UINT NumB
 		mState->vb_offsets[StartSlot + i] = pOffsets ? pOffsets[i] : 0;
 	}
 	mChanged = true;
+	mGraphicsChanged = true;
 }
 
 ID3D11Resource *ShimContext::BorrowDx12PixelResource(UINT slot)
@@ -529,6 +535,7 @@ void STDMETHODCALLTYPE ShimContext::IASetIndexBuffer(ID3D11Buffer *pIndexBuffer,
 	mState->ib_offset = Offset;
 	mState->ib_unbound = !pIndexBuffer;
 	mChanged = true;
+	mGraphicsChanged = true;
 }
 
 ID3D11Buffer *ShimContext::BorrowIndexBuffer(DXGI_FORMAT *format, UINT *offset)

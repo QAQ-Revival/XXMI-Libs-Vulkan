@@ -119,6 +119,9 @@ CASES = {
     # The first texture the shader samples is BC5 (a normal map) until a 4x4 stand-in takes its
     # place halfway: the diffuse stays on the second
     'standin': ('material', 'diffuse', SET_DIFFUSE, '--standin'),
+    # Only t70 and y172 set for the game's draw, which the mod neither draws nor skips: the game's
+    # mesh with the mod's diffuse
+    'bindonly70': ('main_v2', 'diffuse', '    ps-t70 = ref ResourceRfxDiffuse\n    y172 = 1\n', None),
 }
 
 BRIDGE = 'namespace = QAQM\\Persist\\Bridge_f42d98925953\n\n[Constants]\nglobal $censor = 0\n'
@@ -136,9 +139,15 @@ def main():
     os.makedirs(case_dir, exist_ok=True)
     for name, case in CASES.items():
         ps, want, body = case[:3]
-        harness = '; harness: %s\n' % case[3] if len(case) > 3 else ''
+        test = TEST
+        # None in place of the harness arguments: the game's draw, which the section neither
+        # skips nor draws in place of
+        if len(case) > 3 and case[3] is None:
+            test = test.replace('    handling = skip\n    vb0 = ref ResourceTestVB\n    ib = ref ResourceTestIB\n', '')
+            test = test.replace('%BODY%\n' + DRAW, '%BODY%\n')
+        harness = '; harness: %s\n' % case[3] if len(case) > 3 and case[3] else ''
         open(os.path.join(case_dir, name + '.ini'), 'w', newline='\n').write(
-            TEST.replace('%HARNESS%\n', harness).replace('%BODY%\n', body))
+            test.replace('%HARNESS%\n', harness).replace('%BODY%\n', body))
         print(name, ps, want)
 
 

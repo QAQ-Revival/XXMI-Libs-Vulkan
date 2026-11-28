@@ -126,6 +126,9 @@ static struct {
 	UINT64 part_ticks[TIMED_PARTS];
 	// Draws the engine was run for that it neither skipped nor drew for
 	unsigned idle_draws;
+	// Draws of the game a mod bound something for without drawing or skipping
+	// them, made as a draw of the mod, and those that could not be
+	unsigned bound_draws, bound_draws_failed;
 	// Presents of the game's device, of which on another thread than the
 	// draws were last submitted on, submissions with draws the engine was
 	// shown and the frames counted by them, and such submissions of another
@@ -7837,6 +7840,31 @@ static const int* material_slots(const MaterialTextures *material, ShaderLayout 
 	return roles;
 }
 
+// What vk_material_textures says of the pixel shader of the draw, where the mod
+// has set a texture at one of its registers and the IniParams component is
+// not 0 (as a D3D11 shader RabbitFX patched does: not while that is 0)
+static const MaterialTextures* material_in_use(const ShimStageState *state, const ShaderLayout *shader)
+{
+	const ID3D11ShaderResourceView *ini_params = dx12_shim->hacker_device->mIniResourceView;
+	const MaterialTextures *material = material_textures_of(scope->state.pipeline->shaders[DX12_STAGE_PS]);
+	float when;
+	int r, reg;
+
+	if (!material)
+		return NULL;
+	for (r = 0; r < MATERIAL_ROLES; r++) {
+		reg = material->reg[r];
+		if (reg >= 0 && (UINT)reg >= shader->views.size() && (state->srv_mask[reg / 32] & 1u << reg % 32) && state->srvs[reg] != ini_params)
+			break;
+	}
+	if (r == MATERIAL_ROLES || (size_t)material->when_reg >= G->iniParams.size())
+		return NULL;
+	const DirectX::XMFLOAT4 &param = G->iniParams[material->when_reg];
+	when = material->when_component == 0 ? param.x : material->when_component == 1 ? param.y
+		: material->when_component == 2 ? param.z : param.w;
+	return when != 0 ? material : NULL;
+}
+
 // What collect_replaced puts in place of the game's textures of the material
 // for the registers of vk_material_textures the mod has set, by bit of the
 // register it was set at and of the one it is put on
@@ -7844,29 +7872,12 @@ static bool material_replaced(const ShimStageState *state, ShaderLayout *shader,
 		UINT taken[], UINT put[])
 {
 	const ID3D11ShaderResourceView *ini_params = dx12_shim->hacker_device->mIniResourceView;
-	const MaterialTextures *material = material_textures_of(scope->state.pipeline->shaders[DX12_STAGE_PS]);
+	const MaterialTextures *material = material_in_use(state, shader);
 	const int *roles = NULL;
-	float when;
 	int r, reg, slot;
 
 	if (!material)
 		return false;
-	for (r = 0; r < MATERIAL_ROLES; r++) {
-		reg = material->reg[r];
-		if (reg >= 0 && (UINT)reg >= shader->views.size() && (state->srv_mask[reg / 32] & 1u << reg % 32) && state->srvs[reg] != ini_params)
-			break;
-	}
-	if (r == MATERIAL_ROLES)
-		return false;
-	// As a D3D11 shader RabbitFX patched does: not while that is 0
-	if ((size_t)material->when_reg >= G->iniParams.size())
-		return false;
-	const DirectX::XMFLOAT4 &param = G->iniParams[material->when_reg];
-	when = material->when_component == 0 ? param.x : material->when_component == 1 ? param.y
-		: material->when_component == 2 ? param.z : param.w;
-	if (when == 0)
-		return false;
-
 	for (r = 0; r < MATERIAL_ROLES; r++) {
 		ShimView *view;
 
@@ -9145,6 +9156,87 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 	stats.patch_drawn++;
 }
 
+// Whether a draw of a mod made with what the mod has bound now would be other
+// than the game's draw: what bind_for_mod, collect_replaced and patch_for_mod
+// would put in place of the game's, leaving out what they leave out and what
+// is the game's own set again, as by a mod that puts back what it saved
+static bool mod_binds_for_game_draw(const ShimState *mod)
+{
+	const ID3D11ShaderResourceView *ini_params = dx12_shim->hacker_device->mIniResourceView;
+	const CmdState *game = &scope->state;
+	const Pipeline *pipeline = game->pipeline;
+	unsigned long slot;
+	UINT bits, word, i;
+	int stage;
+
+	for (stage = 0; stage < DX12_STAGE_COUNT; stage++) {
+		const ShimStageState *state = &mod->stages[stage];
+		const ShaderLayout *shader = pipeline->layouts[stage];
+
+		if (stage == DX12_STAGE_CS)
+			continue;
+		// A vertex shader alone is left out, any other gives the draw up
+		if ((state->shader || state->shader_unbound) && !(stage == DX12_STAGE_VS && state->shader && !state->shader_unbound))
+			return true;
+		if (!shader)
+			continue;
+		for (bits = state->cb_mask; _BitScanForward(&slot, bits); bits &= bits - 1) {
+			if ((scope->cbs_asked[stage] & 1u << slot) && state->cbs[slot] == scope->cbs[stage][slot]
+			    && !state->cb_first[slot] && !state->cb_count[slot])
+				continue;
+			if (slot < shader->cbs.size() && shader->cbs[slot].bytes)
+				return true;
+		}
+		for (word = 0; word < ARRAYSIZE(state->srv_mask); word++) {
+			for (bits = state->srv_mask[word]; _BitScanForward(&slot, bits); bits &= bits - 1) {
+				i = word * 32 + slot;
+				if (state->srvs[i] == ini_params)
+					continue;
+				if (i < SCOPE_SRVS && (scope->srvs_asked[stage] & 1u << i) && state->srvs[i] == scope->srvs[stage][i])
+					continue;
+				if (i < shader->views.size()) {
+					if (stage != DX12_STAGE_PS || shader->views[i].kind == SPIRV_TEXTURE)
+						return true;
+				} else if (stage == DX12_STAGE_PS && (patch_texture_register(DX12_STAGE_PS, i) || material_in_use(state, shader))) {
+					return true;
+				}
+			}
+		}
+	}
+	for (slot = 0; mod->vbs_set && slot < MAX_VBS; slot++) {
+		const ShimBuffer *vb = static_cast<const ShimBuffer*>(mod->vbs[slot]);
+
+		if (!vb || !(pipeline->vbs & 1u << slot))
+			continue;
+		auto source = vertex_sources.find(&vb->r);
+		if (source == vertex_sources.end() || std::get<0>(source->second) != game->vbs[slot]
+		    || std::get<1>(source->second) + mod->vb_offsets[slot] != game->vb_offsets[slot] || mod->vb_strides[slot] != pipeline->vb_strides[slot])
+			return true;
+	}
+	if (scope->indexed && mod->ib && !(scope->ib && mod->ib == scope->ib->object && !mod->ib_offset))
+		return true;
+	return mod->input_layout && scope->game_layout && mod->input_layout != scope->game_layout;
+}
+
+// A draw of the game a mod bound something for without drawing or skipping it,
+// which on D3D11 the game's draw is made with: made as a draw of the mod with
+// the game's arguments in its place, see VkModsDraw. With vk_dump_hashes, the
+// first of each set of TextureOverride sections it was for goes in the report.
+static void note_bound_draw(bool made)
+{
+	static std::set<std::string> noted;
+	std::string place;
+
+	if (!G->vk_dump_hashes || noted.size() >= 400)
+		return;
+	place = texture_overrides_of_draw(scope->ib_hash, scope->first, scope->count);
+	if (!noted.insert(place + (made ? "" : "\n")).second)
+		return;
+	VkDumpNote("Mods: the game's draw (ib %08x first index %u, %u indices, frame %u) is made with what a mod bound for it, which "
+		"neither draws nor skips it%s: texture_overrides=%s\n", scope->ib_hash, scope->first, scope->count, mods_frame,
+		made ? "" : ", and could not be: the game's is drawn", place.empty() ? "-" : clipped(place, 300).c_str());
+}
+
 void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_BINDINGS);
@@ -9361,6 +9453,27 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders);
 	if (timed)
 		note_index_strides();
+	// What a mod bound for the game's draw without drawing or skipping it,
+	// which D3D11 draws the game's with, is drawn as a draw of the mod in its
+	// place: as "drawindexed = auto" with handling = skip. Its post commands
+	// set back what it bound, after. Not when what it bound is what the game
+	// has (set back already, or only read), and the game's is drawn when it
+	// cannot be made, so that it is drawn once either way.
+	if (dx12_shim->shim_context->mGraphicsChanged && !c.call_info.skip && stats.mod_draws == mod_draws_before
+	    && !opened.mod_draws_failed && mod_binds_for_game_draw(dx12_shim->shim_context->mState)) {
+		const size_t drawn = mod_draws.size();
+
+		VkScopeDraw(indexed, count, instances, first, indexed ? vertex_offset : 0, first_instance);
+		if (!opened.mod_draws_failed && mod_draws.size() > drawn) {
+			c.call_info.skip = true;
+			stats.bound_draws++;
+			note_bound_draw(true);
+		} else {
+			// The game's is drawn as it is
+			stats.bound_draws_failed++;
+			note_bound_draw(false);
+		}
+	}
 	stats.draws++;
 	stats.skipped += c.call_info.skip;
 	stats.idle_draws += !c.call_info.skip && stats.mod_draws == mod_draws_before;
@@ -9485,6 +9598,8 @@ static void report()
 		stats.engine_ticks * per_draw, linked_shaders, matched_shaders, G->mShaderOverrideMap.size(), published.size());
 	note_draw_places(&failed_draws, "Draws of mods not made", "Mod draw not made");
 	VkDumpNote("  Draws of mods that set a vertex shader of their own and were made with the game's: %u\n", stats.vertex_shaders_ignored);
+	VkDumpNote("  Draws of the game a mod bound something for without drawing or skipping them, made with what it bound: %u, "
+		"of which %u could not be and were the game's\n", stats.bound_draws + stats.bound_draws_failed, stats.bound_draws_failed);
 	VkDumpNote("  Vertex buffers of the game: shown %u times (%u new, %Iu held), not shown %u; read for a copy %u times (%u could not be), "
 		"%llu KB held for that; set again by draws of mods %u times, which drew with the game's buffer\n", stats.vbs_shown, stats.vbs_made,
 		published_vertices.size(), stats.vbs_missing, stats.vbs_read, stats.vbs_unread, vertex_contents_bytes() >> 10, stats.vbs_own);

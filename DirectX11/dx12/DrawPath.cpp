@@ -5689,6 +5689,7 @@ void Dx12OpenForeignScope()
 	    || scope_ini_params_reg != G->IniParamsReg)
 		reset_scope_state();
 	context->mChanged = false;
+	context->mGraphicsChanged = false;
 
 	scope_serial++;
 }

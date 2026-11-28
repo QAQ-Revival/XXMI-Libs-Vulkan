@@ -18,6 +18,11 @@ public:
 	// Set by whatever changes a binding, for the draw path to tell whether
 	// a draw left mScopeState as it found it
 	bool mChanged;
+	// The same of what a draw of the game is made with: the shaders, buffers
+	// and views of the stages but compute, the vertex and index buffers and the
+	// input layout. Cleared with mChanged when a draw scope opens; a draw of the
+	// game is only looked at again for what a mod bound for it while this is set.
+	bool mGraphicsChanged;
 
 	// A draw of a mod in the draw of a game that is not D3D12's, with a
 	// vertex and a pixel shader of its own: recorded on our list, where
