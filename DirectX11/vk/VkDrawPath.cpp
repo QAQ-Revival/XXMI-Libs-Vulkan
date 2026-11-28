@@ -102,6 +102,9 @@ static struct {
 	unsigned patch_wanted, patch_drawn, patch_shader_pending, patch_pipeline_pending, patch_texture_pending, patch_impossible;
 	unsigned textures_made, textures_failed, textures_set, textures_shared;
 	unsigned apart_draws, textures_shown;
+	// Draws of mods that set a vertex shader of their own and no other, which
+	// the game's is drawn with, see mod_draw_possible
+	unsigned vertex_shaders_ignored;
 	UINT64 textures_bytes;
 	UINT64 wait_ticks, engine_ticks;
 	UINT64 part_ticks[TIMED_PARTS];
@@ -7167,15 +7170,37 @@ static void record_mod_draws()
 }
 
 // The shaders are the game's: a mod with one of its own for the draw needs a
-// pipeline with it, which there is none of
+// pipeline with it, which there is none of. Except a vertex shader alone: a mod
+// sets one for a pass of the mesh (the outline) that the game's own vertex
+// shader draws too, and the mesh is better seen without what the mod's does to
+// it than not at all. It is not used. What the engine saves and sets back of
+// the stage around a custom shader (see ShimContext::GetShader) is the game's.
 static bool mod_draw_possible(const ShimState *mod)
 {
+	static bool noted;
+	bool vertex_ignored = false;
 	int stage;
 
 	for (stage = 0; stage < DX12_STAGE_COUNT; stage++) {
-		if (stage != DX12_STAGE_CS && (mod->stages[stage].shader || mod->stages[stage].shader_unbound)) {
+		const ShimStageState *state = &mod->stages[stage];
+
+		if (stage == DX12_STAGE_CS)
+			continue;
+		if (stage == DX12_STAGE_VS && state->shader && !state->shader_unbound) {
+			vertex_ignored = true;
+			continue;
+		}
+		if (state->shader || state->shader_unbound) {
 			mod_draw_failed("the mod draws with a shader of its own");
 			return false;
+		}
+	}
+	if (vertex_ignored) {
+		stats.vertex_shaders_ignored++;
+		if (!noted) {
+			noted = true;
+			VkDumpNote("Mods: a mod's vertex shader is not used for the game's draw, the game's is. The mesh of the mod is drawn "
+				"with the game's pipeline as it is for any draw of a mod; what the mod's shader does to it is not done.\n");
 		}
 	}
 	return true;
@@ -8786,6 +8811,7 @@ static void report()
 		stats.regions_uploaded, stats.regions_unmapped, stats.wait_ticks * per_frame, stats.engine_ticks * per_frame,
 		stats.engine_ticks * per_draw, linked_shaders, matched_shaders, G->mShaderOverrideMap.size(), published.size());
 	note_failed_draws();
+	VkDumpNote("  Draws of mods that set a vertex shader of their own and were made with the game's: %u\n", stats.vertex_shaders_ignored);
 	VkDumpNote("  Uploads to index buffers hashed when submitted: %ld (%lld KB, %.2f ms per frame); since the start %d of them read "
 		"by mapping the memory of their source here (%lld MB, %.1f ms in all, the longest %.2f ms), %d that could not be\n",
 		InterlockedExchange(&uploads_hashed, 0), InterlockedExchange64(&uploads_hashed_bytes, 0) >> 10,
