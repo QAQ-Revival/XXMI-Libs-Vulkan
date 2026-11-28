@@ -74,6 +74,9 @@ static struct {
 	unsigned constants_shown, constants_read, constants_unmapped, constants_unbound, constants_made, constants_reused;
 	UINT64 constants_bytes, constants_ticks;
 	unsigned views_shown, views_missing;
+	// Vertex buffers of the game the engine asked for, see VkScopeVertexBuffer,
+	// and of the draws of mods those were set for, the game's buffer in place
+	unsigned vbs_shown, vbs_missing, vbs_own;
 	// Buffers of mods brought over for a shader of the game to read, of
 	// which from the GPU, and what that took
 	unsigned brought, brought_from_gpu, sets_made, submits_waited;
@@ -1336,6 +1339,11 @@ struct PublishedConstants {
 
 typedef std::tuple<VkBuffer, VkDeviceSize, UINT, UINT> ConstantsKey;
 
+// The stride a vertex buffer of the game is kept by among those, see
+// VkScopeVertexBuffer: read by the page as a storage buffer is, and pooled
+// apart from those
+const UINT VERTICES_KEY = UINT_MAX;
+
 // By buffer, offset, size and the stride of a storage buffer, with the lock
 // of dx12/Bridge.h held
 static std::map<ConstantsKey, PublishedConstants> published_constants;
@@ -2025,7 +2033,12 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 		desc.Usage = D3D11_USAGE_DYNAMIC;
 		desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-		if (stride) {
+		if (stride == VERTICES_KEY) {
+			// Described as a D3D11 vertex buffer is, for what the engine
+			// makes of a copy of it. The resource is what the copy is from.
+			desc.ByteWidth = bytes;
+			desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE;
+		} else if (stride) {
 			// With a resource: what reads it is a shader of a mod
 			desc.ByteWidth = bytes;
 			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -2035,7 +2048,7 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 		if (FAILED(dx12_shim->shim_device->CreateBuffer(&desc, NULL, &created)))
 			return NULL;
 		object = static_cast<ShimBuffer*>(created);
-		if (stride) {
+		if (stride && stride != VERTICES_KEY) {
 			view_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
 			view_desc.Buffer.NumElements = bytes / stride;
 			if (FAILED(dx12_shim->shim_device->CreateShaderResourceView(object, &view_desc, &srv))) {
@@ -2043,8 +2056,10 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 				return NULL;
 			}
 		}
-		// What a D3D11 game's buffer of the size would have for its hash
-		register_buffer(object, crc32c_hw(0, &desc, sizeof(desc)));
+		// What a D3D11 game's buffer of the size would have for its hash. That
+		// of a vertex buffer would be of its contents, which are not read
+		// for it.
+		register_buffer(object, stride == VERTICES_KEY ? 0 : crc32c_hw(0, &desc, sizeof(desc)));
 		found = published_constants.emplace(key, PublishedConstants{ object, srv, 0, false }).first;
 		stats.constants_made++;
 		constants_sources[&object->r].key = key;
@@ -2066,7 +2081,8 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 		object->r.upload_pending = !object->r.cpu_only;
 		object->r.version++;
 	}
-	// A storage buffer is large, and nothing has asked for values of one
+	// A storage or vertex buffer is large, and nothing has asked for values of
+	// one
 	if (stride)
 		return &found->second;
 
@@ -6076,11 +6092,16 @@ struct Scope {
 	// One of those could not be shown. What a mod makes of nothing is not
 	// worth drawing.
 	bool srv_missing;
+	// The vertex buffers the engine has asked for, a bit for each, what it
+	// was given and the stride
+	UINT vbs_asked;
+	ID3D11Buffer *vbs_shown[MAX_VBS];
+	UINT vb_strides_shown[MAX_VBS];
 	// The game's draw
 	UINT count, first;
 	INT vertex_offset;
 	// With vk_dump_hashes: the hash the engine last took the index buffer of
-	// the draw by, 0 if it has not, see note_failed_draw
+	// the draw by, 0 if it has not, see note_draw_place
 	uint32_t ib_hash;
 };
 
@@ -6744,8 +6765,14 @@ struct FailedDraw {
 typedef std::tuple<std::string, std::wstring, uint32_t, UINT, UINT> FailedDrawKey;
 // The places kept apart, the draws at others are only counted
 const size_t FAILED_DRAW_PLACES = 200;
-static std::map<FailedDrawKey, FailedDraw> failed_draws;
-static unsigned failed_draws_elsewhere;
+struct DrawPlaces {
+	std::map<FailedDrawKey, FailedDraw> places;
+	unsigned elsewhere;
+};
+static DrawPlaces failed_draws;
+// The same of the draws a vertex buffer of the game was not shown for, see
+// VkScopeVertexBuffer
+static DrawPlaces unshown_vertices;
 
 // A note is cut off past a thousand characters, which would take its end of line
 static std::string clipped(std::string text, size_t most)
@@ -6777,21 +6804,21 @@ static std::string texture_overrides_of_draw(uint32_t hash, UINT first, UINT cou
 
 // While the engine runs the commands for a draw. The command is the one that
 // draws, as the spike log has it (with spike_log_threshold): "[Section] line".
-static void note_failed_draw(const char *why)
+static void note_draw_place(DrawPlaces *notes, const char *why)
 {
 	const wchar_t *command = Profiling::Spike::command_line;
 	const wchar_t *end = command && *command == L'[' ? wcschr(command, L']') : NULL;
 	const std::wstring section = end ? std::wstring(command, end + 1) : std::wstring();
 	const FailedDrawKey key(why, section, section.empty() ? scope->ib_hash : 0, section.empty() ? scope->first : 0,
 		section.empty() ? scope->count : 0);
-	auto found = failed_draws.find(key);
+	auto found = notes->places.find(key);
 
-	if (found == failed_draws.end()) {
-		if (failed_draws.size() >= FAILED_DRAW_PLACES) {
-			failed_draws_elsewhere++;
+	if (found == notes->places.end()) {
+		if (notes->places.size() >= FAILED_DRAW_PLACES) {
+			notes->elsewhere++;
 			return;
 		}
-		found = failed_draws.emplace(key, FailedDraw()).first;
+		found = notes->places.emplace(key, FailedDraw()).first;
 		FailedDraw &place = found->second;
 		place.draws = place.others = 0;
 		place.ib_hash = scope->ib_hash;
@@ -6815,7 +6842,7 @@ static void mod_draw_failed(const char *why)
 		VkDumpNote("*** Mods: a draw of a mod could not be made: %s. None of the mod's are made for that draw of "
 			"the game then, and the game's is.\n", why);
 	if (G->vk_dump_hashes)
-		note_failed_draw(why);
+		note_draw_place(&failed_draws, why);
 }
 
 // A line for each place, the most draws first, with fields for what reads the
@@ -6823,23 +6850,25 @@ static void mod_draw_failed(const char *why)
 //   Mod draw not made xN: reason=... | ib=<hex> first_index=N index_count=N others=M | texture_overrides=[Section] ... | command=[Section] line
 // The draw of the game and the TextureOverride sections are those of the first draw there, M of the others were for
 // another draw of the game. The command is only known with spike_log_threshold or spike_log_relative.
-static void note_failed_draws()
+// Those of unshown_vertices the same, as "Vertex buffer not shown xN: reason=vbN ...", the command being the one
+// that asked for it.
+static void note_draw_places(DrawPlaces *notes, const char *what, const char *line)
 {
 	typedef std::pair<const FailedDrawKey, FailedDraw> Place;
 	std::vector<const Place*> places;
 	unsigned listed = 0;
 
-	if (failed_draws.empty() && !failed_draws_elsewhere)
+	if (notes->places.empty() && !notes->elsewhere)
 		return;
 
-	for (const Place &place : failed_draws) {
+	for (const Place &place : notes->places) {
 		places.push_back(&place);
 		listed += place.second.draws;
 	}
 	std::sort(places.begin(), places.end(), [](const Place *a, const Place *b) { return a->second.draws > b->second.draws; });
 
-	VkDumpNote("  Draws of mods not made, since the last of these lines: %u at %Iu places, %u more at other places not listed\n",
-		listed, places.size(), failed_draws_elsewhere);
+	VkDumpNote("  %s, since the last of these lines: %u at %Iu places, %u more at other places not listed\n",
+		what, listed, places.size(), notes->elsewhere);
 	for (const Place *place : places) {
 		const FailedDraw &failed = place->second;
 		const std::string reason = clipped(std::get<0>(place->first), 200);
@@ -6849,12 +6878,115 @@ static void note_failed_draws()
 
 		if (failed.ib_hash)
 			_snprintf_s(ib, _TRUNCATE, "%08x", failed.ib_hash);
-		VkDumpNote("  Mod draw not made x%u: reason=%s | ib=%s first_index=%u index_count=%u others=%u | texture_overrides=%s | command=%s\n",
-			failed.draws, reason.c_str(), ib, failed.first, failed.count, failed.others,
+		VkDumpNote("  %s x%u: reason=%s | ib=%s first_index=%u index_count=%u others=%u | texture_overrides=%s | command=%s\n",
+			line, failed.draws, reason.c_str(), ib, failed.first, failed.count, failed.others,
 			overrides.empty() ? "-" : overrides.c_str(), command.empty() ? "-" : command.c_str());
 	}
-	failed_draws.clear();
-	failed_draws_elsewhere = 0;
+	notes->places.clear();
+	notes->elsewhere = 0;
+}
+
+// -----------------------------------------------------------------------------
+// The vertex buffers of the game
+//
+// A mod that reshapes a part of the game's mesh copies the vertices the draw
+// has (cs-u5 = copy vb0), has a compute shader move them and draws with what
+// that wrote (vb0 = ref ...). What it is given is a vertex buffer of the shim
+// with what the game has from the offset it bound the buffer with on, which is
+// the offset the engine is told, 0, as with the index buffer. It is published
+// as a storage buffer is (publish_constants): its contents are read when a list
+// of the shim copies it, at most once a frame, from the memory the game has to
+// have mapped. It is as large as all the streams of the draw reach: in a buffer
+// the game keeps many meshes in, that is as far as the draw can read, and what
+// the others hold enough vertices for when a mod draws with a copy in place of
+// this one (bind_for_mod).
+
+// For the report, like note_view
+static void note_vertices(UINT slot, UINT stride, VkDeviceSize bytes, VkDeviceSize buffer_bytes, const char *why)
+{
+	static std::unordered_set<std::string> noted;
+	char text[320];
+
+	if (!G->vk_dump_hashes || noted.size() >= 48)
+		return;
+	_snprintf_s(text, _TRUNCATE, "Mods: vb%u is a vertex buffer with a stride of %u, %llu bytes of a buffer of %llu bytes%s%s",
+		slot, stride, bytes, buffer_bytes, why ? ", NOT SHOWN: " : "", why ? why : "");
+	if (noted.insert(text).second)
+		VkDumpNote("%s\n", text);
+}
+
+ID3D11Buffer* VkScopeVertexBuffer(UINT slot, UINT *stride)
+{
+	const CmdState *game;
+	const Pipeline *pipeline;
+	PublishedConstants *published = NULL;
+	VkDeviceSize bytes = 0, buffer_bytes = 0, vertices = UINT64_MAX;
+	const char *why = NULL;
+	unsigned long other;
+	UINT slots;
+
+	*stride = 0;
+	if (!scope || slot >= MAX_VBS)
+		return NULL;
+	if (scope->vbs_asked & 1u << slot) {
+		*stride = scope->vb_strides_shown[slot];
+		return scope->vbs_shown[slot];
+	}
+	scope->vbs_asked |= 1u << slot;
+	scope->vbs_shown[slot] = NULL;
+	scope->vb_strides_shown[slot] = 0;
+	game = &scope->state;
+	pipeline = game->pipeline;
+	if (!game->vbs[slot])
+		return NULL;
+	// A D3D11 renderer unbinds what a draw does not read, and what an earlier
+	// draw left in the slot is no part of this one
+	if (pipeline->vbs_known && !(pipeline->vbs & 1u << slot))
+		return NULL;
+	Timed timed(TIMED_ANSWERS);
+
+	if (!pipeline->vbs_known) {
+		why = "the vertex bindings of the game's pipeline are not known";
+	} else {
+		AcquireSRWLockShared(&memory_lock);
+		for (slots = pipeline->vbs; _BitScanForward(&other, slots); slots &= slots - 1) {
+			auto info = game->vbs[other] ? buffers.find(game->vbs[other]) : buffers.end();
+			VkDeviceSize size = info != buffers.end() ? info->second.size : 0;
+
+			size = size > game->vb_offsets[other] ? size - game->vb_offsets[other] : 0;
+			if (other == slot)
+				buffer_bytes = size;
+			if (game->vbs[other] && pipeline->vb_strides[other] && !(pipeline->vbs_per_instance & 1u << other))
+				vertices = min(vertices, size / pipeline->vb_strides[other]);
+		}
+		ReleaseSRWLockShared(&memory_lock);
+
+		bytes = buffer_bytes;
+		if (pipeline->vb_strides[slot] && !(pipeline->vbs_per_instance & 1u << slot))
+			bytes = vertices * pipeline->vb_strides[slot];
+		if (!bytes)
+			why = "the size of the buffer is not known";
+		else if (bytes > VIEW_MAX_BYTES)
+			why = "it is larger than what is read for a mod";
+		else if (!(published = publish_constants(game->vbs[slot], game->vb_offsets[slot], (UINT)bytes, VERTICES_KEY)))
+			why = "the game does not have the memory of the buffer mapped";
+	}
+	note_vertices(slot, pipeline->vbs_known ? pipeline->vb_strides[slot] : 0, bytes, buffer_bytes, why);
+
+	if (!published) {
+		stats.vbs_missing++;
+		if (G->vk_dump_hashes) {
+			char text[160];
+
+			_snprintf_s(text, _TRUNCATE, "vb%u %s", slot, why);
+			note_draw_place(&unshown_vertices, text);
+		}
+		return NULL;
+	}
+	stats.vbs_shown++;
+	scope->vbs_shown[slot] = published->object;
+	scope->vb_strides_shown[slot] = *stride = pipeline->vb_strides[slot];
+	return published->object;
 }
 
 static void bind_vbs(const ModDraw *draw)
@@ -6979,6 +7111,8 @@ static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
 	const Pipeline *pipeline = game->pipeline;
 	const ShimInputLayout *layout = NULL;
 	Mirror *replaced[MAX_VBS] = {};
+	// What stands for a vertex buffer of the game the mod set
+	Mirror own[MAX_VBS];
 	UINT64 vertices = UINT64_MAX, indices;
 	UINT strides[MAX_VBS];
 	VkDeviceSize size;
@@ -7007,8 +7141,29 @@ static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
 		// Nothing reads it
 		if (!(pipeline->vbs & 1u << slot))
 			continue;
+		// A vertex buffer of the game (VkScopeVertexBuffer) set again, as by
+		// a mod that puts back what was bound after a draw of its own: the
+		// game's buffer, which where the game has it is left as it is
+		auto source = constants_sources.find(&vb->r);
+		if (source != constants_sources.end() && std::get<3>(source->second.key) == VERTICES_KEY) {
+			const ConstantsKey &key = source->second.key;
+
+			stats.vbs_own++;
+			if (std::get<0>(key) == game->vbs[slot] && std::get<1>(key) + mod->vb_offsets[slot] == game->vb_offsets[slot]
+			    && mod->vb_strides[slot] == pipeline->vb_strides[slot])
+				continue;
+			if (mod->vb_offsets[slot] >= std::get<2>(key)) {
+				mod_draw_failed("a vertex buffer of the game is set with an offset past its end");
+				return false;
+			}
+			own[slot] = {};
+			own[slot].buffer = std::get<0>(key);
+			own[slot].offset = std::get<1>(key);
+			own[slot].size = std::get<2>(key);
+			replaced[slot] = &own[slot];
+		}
 		strides[slot] = mod->vb_strides[slot];
-		if (mod->vb_offsets[slot] >= vb->mDesc.ByteWidth || !(replaced[slot] = mirror_of(vb))) {
+		if (!replaced[slot] && (mod->vb_offsets[slot] >= vb->mDesc.ByteWidth || !(replaced[slot] = mirror_of(vb)))) {
 			mod_draw_failed("the contents of a vertex buffer are not known to the CPU, or no Vulkan buffer could be made of them");
 			return false;
 		}
@@ -8585,7 +8740,19 @@ void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_
 
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash)
 {
-	if (!scope || !scope->ib || buffer != scope->ib->object)
+	unsigned long slot;
+	UINT asked;
+
+	if (!scope)
+		return false;
+	// A vertex buffer, whose contents are only read for a copy
+	for (asked = scope->vbs_asked; _BitScanForward(&slot, asked); asked &= asked - 1) {
+		if (buffer && scope->vbs_shown[slot] == buffer) {
+			*hash = 0;
+			return true;
+		}
+	}
+	if (!scope->ib || buffer != scope->ib->object)
 		return false;
 	Timed timed(TIMED_ANSWERS);
 
@@ -8672,6 +8839,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	memset(opened.srvs_asked, 0, sizeof(opened.srvs_asked));
 	opened.original_formats_asked = 0;
 	opened.srv_missing = false;
+	opened.vbs_asked = 0;
 	opened.count = count;
 	opened.first = first;
 	opened.vertex_offset = vertex_offset;
@@ -8810,8 +8978,11 @@ static void report()
 		stats.mirrored_bytes >> 10, stats.mirrored_from_gpu, mirrors.size(), stats.regions_hashed, stats.regions_checked,
 		stats.regions_uploaded, stats.regions_unmapped, stats.wait_ticks * per_frame, stats.engine_ticks * per_frame,
 		stats.engine_ticks * per_draw, linked_shaders, matched_shaders, G->mShaderOverrideMap.size(), published.size());
-	note_failed_draws();
+	note_draw_places(&failed_draws, "Draws of mods not made", "Mod draw not made");
 	VkDumpNote("  Draws of mods that set a vertex shader of their own and were made with the game's: %u\n", stats.vertex_shaders_ignored);
+	VkDumpNote("  Vertex buffers of the game: shown %u times, not shown %u; set again by draws of mods %u times, which drew with the "
+		"game's buffer\n", stats.vbs_shown, stats.vbs_missing, stats.vbs_own);
+	note_draw_places(&unshown_vertices, "Vertex buffers of the game not shown", "Vertex buffer not shown");
 	VkDumpNote("  Uploads to index buffers hashed when submitted: %ld (%lld KB, %.2f ms per frame); since the start %d of them read "
 		"by mapping the memory of their source here (%lld MB, %.1f ms in all, the longest %.2f ms), %d that could not be\n",
 		InterlockedExchange(&uploads_hashed, 0), InterlockedExchange64(&uploads_hashed_bytes, 0) >> 10,

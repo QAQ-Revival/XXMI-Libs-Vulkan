@@ -67,8 +67,14 @@
 //     with, so a TextureOverride section finds it. Its contents are not: a
 //     mod cannot read it or bind it elsewhere.
 //
-// Not yet: shaders of its own for a draw to the targets of the game, the
-// game's vertex buffers, indirect draws, dispatches.
+//   - A vertex buffer of the draw, for a mod to copy and have a compute
+//     shader of its own read, as one that reshapes a part of the game's mesh
+//     does: what the game has from the offset of the binding on, which the
+//     game has to have in mapped memory. Set again for a draw of the mod, it
+//     is the game's buffer.
+//
+// Not yet: shaders of its own for a draw to the targets of the game, vertex
+// buffers the game fills on the GPU, indirect draws, dispatches.
 
 // Set once a device has been taken on, for the hooks to tell whether to
 // report here

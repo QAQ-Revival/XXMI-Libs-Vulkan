@@ -17,6 +17,11 @@ bool VkScopeHasShader(int stage);
 // The object stands for the index buffer as the draw has it bound: its
 // contents start at the offset the game bound the buffer with. Not referenced.
 ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format);
+// The same of a vertex buffer the draw reads, with the stride of the binding,
+// and contents that are the game's when a list of the shim copies them. NULL,
+// with the reason in the report, where the game does not have its memory
+// mapped. Not referenced.
+ID3D11Buffer* VkScopeVertexBuffer(UINT slot, UINT *stride);
 // The constant buffer a D3D11 shader of the stage would have at the register,
 // with what the draw has there for its contents. Not referenced.
 ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot);
@@ -77,5 +82,5 @@ bool VkModsRepeatPresent();
 bool VkModsHaveDevice();
 
 // For GetRegionHash. False if the buffer is not one of the above, and the
-// hash is the engine's to work out.
+// hash is the engine's to work out. 0 for a vertex buffer.
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash);

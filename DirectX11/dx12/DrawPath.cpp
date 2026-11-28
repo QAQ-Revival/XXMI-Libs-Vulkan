@@ -1928,7 +1928,7 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride)
 
 	*stride = 0;
 	if (!scope)
-		return NULL;
+		return VkScopeVertexBuffer(slot, stride);
 	if (scope->skin) {
 		const SkinDispatch *skin = scope->skin;
 
@@ -6517,8 +6517,10 @@ void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashe
 
 		// The hashes a TextureOverride section would match the buffers by
 		mCurrentIndexBuffer = data.call_info.IndexCount ? GetResourceHash(Dx12ScopeIndexBuffer(&format)) : 0;
+		// Those of a Vulkan game have no hash, and are only published for
+		// a mod that asks
 		for (slot = 0; slot < ARRAYSIZE(mCurrentVertexBuffers); slot++)
-			mCurrentVertexBuffers[slot] = GetResourceHash(Dx12ScopeVertexBuffer(slot, &stride));
+			mCurrentVertexBuffers[slot] = scope ? GetResourceHash(Dx12ScopeVertexBuffer(slot, &stride)) : 0;
 
 		EnterCriticalSectionPretty(&G->mCriticalSection);
 		RegisterVisitedIndexBufferNoLock(mCurrentIndexBuffer);
