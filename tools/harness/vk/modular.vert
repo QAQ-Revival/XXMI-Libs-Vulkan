@@ -16,8 +16,11 @@ void main()
 {
 	// In the order the blocks are to be numbered in: that of their first use
 	vec4 tinted = in_COLOR0 * tint[2];
-	uint first_bone = uint(instance_rows[4].x);
+	// The rows are indexed by the instance, as the game does, so that the shader reads the whole
+	// block as far as vs->cb_size(1) tells (4096)
+	int row = gl_InstanceIndex * 16;
+	uint first_bone = uint(instance_rows[row + 4].x);
 	vec4 bone = bones[first_bone + 1 + (in_BLENDINDICES0.x >> 8)];
-	gl_Position = vec4(in_POSITION0 + instance_rows[3].xyz, 1.0);
+	gl_Position = vec4(in_POSITION0 + instance_rows[row + 3].xyz, 1.0);
 	vs_COLOR0 = tinted + bone;
 }

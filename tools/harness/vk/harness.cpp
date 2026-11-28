@@ -9,7 +9,7 @@
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay]] [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--cbring N] [--modular] [--bigpool]
+//               [--frames N [--min-seconds N]] [--cbring N] [--modular [--modular-vs file]] [--bigpool]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
@@ -203,6 +203,9 @@ int main(int argc, char **argv)
 	// instance in a block of 65536 bytes bound with an offset, which the vertex
 	// shader numbers 1. modular.vert tells what it reads.
 	bool modular = false;
+	// --modular-vs <file>: the vertex shader of --modular, which has to take the same streams and
+	// have its blocks and buffers in the same places (modular_cbsize.vert does)
+	const char *modular_vs_file = "modular_vs.spv";
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -249,6 +252,8 @@ int main(int argc, char **argv)
 			instance_path = true;
 		else if (!strcmp(argv[i], "--modular"))
 			modular = pool_path = true;
+		else if (!strcmp(argv[i], "--modular-vs") && i + 1 < argc)
+			modular_vs_file = argv[++i];
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -1185,15 +1190,20 @@ int main(int argc, char **argv)
 	VkDeviceSize modular_positions_offset = MODULAR_STREAMS;
 	if (modular) {
 		VkShaderModule modular_vs, modular_ps;
-		VkDescriptorSetLayoutBinding instance_binding = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT };
+		// The block of the instances, and one more of 3328 bytes after them that only some vertex
+		// shaders (modular_cbsize.vert) read
+		VkDescriptorSetLayoutBinding instance_bindings[2] = {
+			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT },
+			{ 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT } };
 		VkDescriptorSetLayoutCreateInfo instance_set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
 		VkDescriptorSetLayout modular_set_layouts[3] = { set_layouts[0], set_layouts[1] };
-		VkDescriptorPoolSize instance_pool_size = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 };
+		VkDescriptorPoolSize instance_pool_sizes[2] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 } };
 		VkDescriptorPoolCreateInfo instance_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 		VkDescriptorPool instance_pool;
 		VkDescriptorSetAllocateInfo instance_allocate = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 		VkDescriptorBufferInfo instance_info = { pool_buffer, MODULAR_INSTANCES, 65536 };
-		VkWriteDescriptorSet instance_write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+		VkDescriptorBufferInfo material_info = { pool_buffer, MODULAR_INSTANCES + 2 * 65536, 3328 };
+		VkWriteDescriptorSet instance_writes[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET } };
 		VkPipelineLayoutCreateInfo modular_layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
 
 		// Positions of 16 bytes, colours of 16, bone indices of 12 (which are those of the
@@ -1252,7 +1262,7 @@ int main(int argc, char **argv)
 		instance_rows[22] = 0.25f;
 		instance_rows[23] = 1;
 
-		std::vector<uint32_t> modular_vs_code = load("modular_vs.spv");
+		std::vector<uint32_t> modular_vs_code = load(modular_vs_file);
 		module_info.codeSize = modular_vs_code.size() * 4;
 		module_info.pCode = modular_vs_code.data();
 		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &modular_vs));
@@ -1260,22 +1270,26 @@ int main(int argc, char **argv)
 		module_info.pCode = ps_code.data();
 		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &modular_ps));
 
-		instance_set_info.bindingCount = 1;
-		instance_set_info.pBindings = &instance_binding;
+		instance_set_info.bindingCount = 2;
+		instance_set_info.pBindings = instance_bindings;
 		CHECK(vk.CreateDescriptorSetLayout(device, &instance_set_info, NULL, &modular_set_layouts[2]));
 		instance_pool_info.maxSets = 1;
-		instance_pool_info.poolSizeCount = 1;
-		instance_pool_info.pPoolSizes = &instance_pool_size;
+		instance_pool_info.poolSizeCount = 2;
+		instance_pool_info.pPoolSizes = instance_pool_sizes;
 		CHECK(vk.CreateDescriptorPool(device, &instance_pool_info, NULL, &instance_pool));
 		instance_allocate.descriptorPool = instance_pool;
 		instance_allocate.descriptorSetCount = 1;
 		instance_allocate.pSetLayouts = &modular_set_layouts[2];
 		CHECK(vk.AllocateDescriptorSets(device, &instance_allocate, &modular_set));
-		instance_write.dstSet = modular_set;
-		instance_write.descriptorCount = 1;
-		instance_write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-		instance_write.pBufferInfo = &instance_info;
-		vk.UpdateDescriptorSets(device, 1, &instance_write, 0, NULL);
+		instance_writes[0].dstSet = modular_set;
+		instance_writes[0].descriptorCount = 1;
+		instance_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		instance_writes[0].pBufferInfo = &instance_info;
+		instance_writes[1] = instance_writes[0];
+		instance_writes[1].dstBinding = 1;
+		instance_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		instance_writes[1].pBufferInfo = &material_info;
+		vk.UpdateDescriptorSets(device, 2, instance_writes, 0, NULL);
 		modular_layout_info.setLayoutCount = 3;
 		modular_layout_info.pSetLayouts = modular_set_layouts;
 		CHECK(vk.CreatePipelineLayout(device, &modular_layout_info, NULL, &modular_layout));
