@@ -6076,6 +6076,9 @@ struct Scope {
 	// The game's draw
 	UINT count, first;
 	INT vertex_offset;
+	// With vk_dump_hashes: the hash the engine last took the index buffer of
+	// the draw by, 0 if it has not, see note_failed_draw
+	uint32_t ib_hash;
 };
 
 // A draw of a mod, with the bindings that are not to be the game's
@@ -6717,6 +6720,88 @@ const ShaderBindings* VkScopeShaderBindings(int stage)
 	return declared;
 }
 
+// With vk_dump_hashes, for the report: the draws of mods that could not be made
+// since its last line, by why and by where. Like stats, with the lock of
+// dx12/Bridge.h held, which the engine runs for a draw under.
+struct FailedDraw {
+	unsigned draws;
+	// Of the draws here, those for another draw of the game than the first
+	unsigned others;
+	// The first of them: the hash of the index buffer of the game's draw, and
+	// the draw
+	uint32_t ib_hash;
+	UINT first, count;
+	// Copied: the command is gone with the configuration it was read from
+	std::wstring command;
+	std::string overrides;
+};
+
+// Why, and the section the command that draws is in. Without that (it is only
+// known with spike_log_threshold) the draw of the game takes its place.
+typedef std::tuple<std::string, std::wstring, uint32_t, UINT, UINT> FailedDrawKey;
+// The places kept apart, the draws at others are only counted
+const size_t FAILED_DRAW_PLACES = 200;
+static std::map<FailedDrawKey, FailedDraw> failed_draws;
+static unsigned failed_draws_elsewhere;
+
+// A note is cut off past a thousand characters, which would take its end of line
+static std::string clipped(std::string text, size_t most)
+{
+	if (text.size() > most) {
+		// Not in the middle of a character
+		for (most -= 3; most && (text[most] & 0xc0) == 0x80; most--);
+		text.resize(most);
+		text += "...";
+	}
+	return text;
+}
+
+// The TextureOverride sections that take the draw by the hash of its index
+// buffer, which is what a mod sets its draws up in
+static std::string texture_overrides_of_draw(uint32_t hash, UINT first, UINT count)
+{
+	auto found = hash ? G->mTextureOverrideMap.find(hash) : G->mTextureOverrideMap.end();
+	std::string names;
+
+	if (found == G->mTextureOverrideMap.end())
+		return names;
+	for (const TextureOverride &section : found->second) {
+		if (section.match_first_index.matches_uint(first) && section.match_index_count.matches_uint(count))
+			names += (names.empty() ? "[" : " [") + to_utf8(section.ini_section) + "]";
+	}
+	return names;
+}
+
+// While the engine runs the commands for a draw. The command is the one that
+// draws, as the spike log has it (with spike_log_threshold): "[Section] line".
+static void note_failed_draw(const char *why)
+{
+	const wchar_t *command = Profiling::Spike::command_line;
+	const wchar_t *end = command && *command == L'[' ? wcschr(command, L']') : NULL;
+	const std::wstring section = end ? std::wstring(command, end + 1) : std::wstring();
+	const FailedDrawKey key(why, section, section.empty() ? scope->ib_hash : 0, section.empty() ? scope->first : 0,
+		section.empty() ? scope->count : 0);
+	auto found = failed_draws.find(key);
+
+	if (found == failed_draws.end()) {
+		if (failed_draws.size() >= FAILED_DRAW_PLACES) {
+			failed_draws_elsewhere++;
+			return;
+		}
+		found = failed_draws.emplace(key, FailedDraw()).first;
+		FailedDraw &place = found->second;
+		place.draws = place.others = 0;
+		place.ib_hash = scope->ib_hash;
+		place.first = scope->first;
+		place.count = scope->count;
+		place.command = command ? command : L"";
+		place.overrides = texture_overrides_of_draw(scope->ib_hash, scope->first, scope->count);
+	} else if (found->second.ib_hash != scope->ib_hash || found->second.first != scope->first || found->second.count != scope->count) {
+		found->second.others++;
+	}
+	found->second.draws++;
+}
+
 static void mod_draw_failed(const char *why)
 {
 	static std::unordered_set<std::string> reported;
@@ -6726,6 +6811,47 @@ static void mod_draw_failed(const char *why)
 	if (reported.insert(why).second)
 		VkDumpNote("*** Mods: a draw of a mod could not be made: %s. None of the mod's are made for that draw of "
 			"the game then, and the game's is.\n", why);
+	if (G->vk_dump_hashes)
+		note_failed_draw(why);
+}
+
+// A line for each place, the most draws first, with fields for what reads the
+// report (- where one is not known):
+//   Mod draw not made xN: reason=... | ib=<hex> first_index=N index_count=N others=M | texture_overrides=[Section] ... | command=[Section] line
+// The draw of the game and the TextureOverride sections are those of the first draw there, M of the others were for
+// another draw of the game. The command is only known with spike_log_threshold or spike_log_relative.
+static void note_failed_draws()
+{
+	typedef std::pair<const FailedDrawKey, FailedDraw> Place;
+	std::vector<const Place*> places;
+	unsigned listed = 0;
+
+	if (failed_draws.empty() && !failed_draws_elsewhere)
+		return;
+
+	for (const Place &place : failed_draws) {
+		places.push_back(&place);
+		listed += place.second.draws;
+	}
+	std::sort(places.begin(), places.end(), [](const Place *a, const Place *b) { return a->second.draws > b->second.draws; });
+
+	VkDumpNote("  Draws of mods not made, since the last of these lines: %u at %Iu places, %u more at other places not listed\n",
+		listed, places.size(), failed_draws_elsewhere);
+	for (const Place *place : places) {
+		const FailedDraw &failed = place->second;
+		const std::string reason = clipped(std::get<0>(place->first), 200);
+		const std::string overrides = clipped(failed.overrides, 260);
+		const std::string command = clipped(to_utf8(failed.command), 260);
+		char ib[16] = "-";
+
+		if (failed.ib_hash)
+			_snprintf_s(ib, _TRUNCATE, "%08x", failed.ib_hash);
+		VkDumpNote("  Mod draw not made x%u: reason=%s | ib=%s first_index=%u index_count=%u others=%u | texture_overrides=%s | command=%s\n",
+			failed.draws, reason.c_str(), ib, failed.first, failed.count, failed.others,
+			overrides.empty() ? "-" : overrides.c_str(), command.empty() ? "-" : command.c_str());
+	}
+	failed_draws.clear();
+	failed_draws_elsewhere = 0;
 }
 
 static void bind_vbs(const ModDraw *draw)
@@ -8439,6 +8565,8 @@ bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *h
 	Timed timed(TIMED_ANSWERS);
 
 	*hash = region_hash(scope->state.ib, scope->ib, scope->state.ib_offset + offset, size, scope->state.index_writes);
+	if (G->vk_dump_hashes)
+		scope->ib_hash = *hash;
 	return true;
 }
 
@@ -8522,6 +8650,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	opened.count = count;
 	opened.first = first;
 	opened.vertex_offset = vertex_offset;
+	opened.ib_hash = 0;
 	mod_draws.clear();
 	scope = &opened;
 	Dx12OpenForeignScope();
@@ -8656,6 +8785,7 @@ static void report()
 		stats.mirrored_bytes >> 10, stats.mirrored_from_gpu, mirrors.size(), stats.regions_hashed, stats.regions_checked,
 		stats.regions_uploaded, stats.regions_unmapped, stats.wait_ticks * per_frame, stats.engine_ticks * per_frame,
 		stats.engine_ticks * per_draw, linked_shaders, matched_shaders, G->mShaderOverrideMap.size(), published.size());
+	note_failed_draws();
 	VkDumpNote("  Uploads to index buffers hashed when submitted: %ld (%lld KB, %.2f ms per frame); since the start %d of them read "
 		"by mapping the memory of their source here (%lld MB, %.1f ms in all, the longest %.2f ms), %d that could not be\n",
 		InterlockedExchange(&uploads_hashed, 0), InterlockedExchange64(&uploads_hashed_bytes, 0) >> 10,
