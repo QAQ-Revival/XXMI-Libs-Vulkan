@@ -180,6 +180,11 @@ int main(int argc, char **argv)
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
 	// 1 being that of the level above it too
 	bool wide = false;
+	// --standin: the pixel shader has a second texture at binding 3 of set 1,
+	// which is the texture of the other draws, and at binding 2 an 8x8 BC5
+	// one that halfway through is replaced by a 4x4 sRGB one, as a streamed
+	// texture of the game is by a stand-in until it is there
+	bool standin = false;
 	// --upload <how>: the order of the upload of vb and ib through the staging
 	// buffer, for a draw without --pool. late: the staging buffer is filled
 	// after the copies are recorded, before they are submitted. unmapped: it is
@@ -297,6 +302,8 @@ int main(int argc, char **argv)
 			lowmip = true;
 		else if (!strcmp(argv[i], "--wide"))
 			wide = true;
+		else if (!strcmp(argv[i], "--standin"))
+			standin = true;
 		else if (!strcmp(argv[i], "--upload") && i + 1 < argc && (!strcmp(argv[i + 1], "late")
 		    || !strcmp(argv[i + 1], "unmapped") || !strcmp(argv[i + 1], "discard") || !strcmp(argv[i + 1], "fill")
 		    || !strcmp(argv[i + 1], "srcfill") || !strcmp(argv[i + 1], "lastfill")))
@@ -610,7 +617,7 @@ int main(int argc, char **argv)
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layout));
 
 	// What the fragment shader samples, in a set of its own
-	VkDescriptorSetLayoutBinding texture_bindings[2] = {};
+	VkDescriptorSetLayoutBinding texture_bindings[3] = {};
 	VkDescriptorSetLayout set_layouts[2];
 	texture_bindings[0].binding = 2;
 	texture_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -620,12 +627,15 @@ int main(int argc, char **argv)
 	texture_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_bindings[1].descriptorCount = 1;
 	texture_bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	texture_bindings[2] = texture_bindings[0];
+	texture_bindings[2].binding = 3;
+	set_layout_info.bindingCount = standin ? 3 : 2;
 	set_layout_info.pBindings = texture_bindings;
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layouts[1]));
 	set_layouts[0] = set_layout;
 
 	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
-		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
 	descriptor_pool_info.maxSets = 2;
@@ -947,6 +957,68 @@ int main(int argc, char **argv)
 	texture_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_writes[1].pImageInfo = &texture_sampler;
 	vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+
+	// --standin: the texture is at binding 3, and binding 2 has the BC5 one
+	// until the stand-in takes its place (in the frame loop). Both are
+	// filled with zeroes.
+	VkImageView standin_views[2] = {};
+	if (standin) {
+		static const VkFormat standin_formats[2] = { VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_R8G8B8A8_SRGB };
+		static const uint32_t standin_sides[2] = { 8, 4 };
+		VkDeviceMemory zeroes_memory;
+		void *zeroes_mapped;
+		VkBuffer zeroes = make_buffer(64, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &zeroes_memory);
+		CHECK(vk.MapMemory(device, zeroes_memory, 0, VK_WHOLE_SIZE, 0, &zeroes_mapped));
+		memset(zeroes_mapped, 0, 64);
+		CHECK(vk.BeginCommandBuffer(cmd, &begin));
+		for (int n = 0; n < 2; n++) {
+			VkImageCreateInfo info = texture_info;
+			VkImageViewCreateInfo view_info = texture_view_info;
+			VkMemoryRequirements needs;
+			VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+			VkDeviceMemory memory;
+			VkImageMemoryBarrier barrier = texture_barrier;
+			VkBufferImageCopy copy = {};
+			VkImage image;
+
+			info.format = view_info.format = standin_formats[n];
+			info.extent = { standin_sides[n], standin_sides[n], 1 };
+			CHECK(vk.CreateImage(device, &info, NULL, &image));
+			vk.GetImageMemoryRequirements(device, image, &needs);
+			allocate.allocationSize = needs.size;
+			for (allocate.memoryTypeIndex = 0; !(needs.memoryTypeBits & (1u << allocate.memoryTypeIndex)); allocate.memoryTypeIndex++);
+			CHECK(vk.AllocateMemory(device, &allocate, NULL, &memory));
+			CHECK(vk.BindImageMemory(device, image, memory, 0));
+			view_info.image = image;
+			CHECK(vk.CreateImageView(device, &view_info, NULL, &standin_views[n]));
+			barrier.image = image;
+			barrier.srcAccessMask = 0;
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+			copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			copy.imageExtent = info.extent;
+			vk.CmdCopyBufferToImage(cmd, zeroes, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+		}
+		CHECK(vk.EndCommandBuffer(cmd));
+		CHECK(vk.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+		CHECK(vk.QueueWaitIdle(queue));
+
+		VkDescriptorImageInfo images[2] = { { VK_NULL_HANDLE, standin_views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+			{ VK_NULL_HANDLE, texture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+		VkWriteDescriptorSet writes[2] = { texture_writes[0], texture_writes[0] };
+		writes[0].pImageInfo = &images[0];
+		writes[1].dstBinding = 3;
+		writes[1].pImageInfo = &images[1];
+		vk.UpdateDescriptorSets(device, 2, writes, 0, NULL);
+	}
 
 	CHECK(vk.MapMemory(device, pool_memory, 0, VK_WHOLE_SIZE, 0, &pool_mapped));
 	memset(pool_mapped, 0xcd, 65536);
@@ -1394,6 +1466,14 @@ int main(int argc, char **argv)
 			memcpy((char*)pool_mapped + pool_ib, other, sizeof(other));
 			rewrite = false;
 			printf("rewritten at frame %u\n", frames);
+		}
+		if (standin_views[0] && (frame_limit ? frames >= frame_limit / 2 : GetTickCount64() - start >= seconds * 500)) {
+			VkDescriptorImageInfo stand_in = { VK_NULL_HANDLE, standin_views[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+			VkWriteDescriptorSet write = texture_writes[0];
+			write.pImageInfo = &stand_in;
+			vk.UpdateDescriptorSets(device, 1, &write, 0, NULL);
+			standin_views[0] = VK_NULL_HANDLE;
+			printf("stand-in from frame %u\n", frames);
 		}
 		if (bonetick && pool_path)
 			((float*)((char*)pool_mapped + 16384))[0] = (float)(frames % 200 + 20) / 255.0f;
