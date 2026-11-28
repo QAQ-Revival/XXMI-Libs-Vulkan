@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -69,6 +70,8 @@ static struct {
 	unsigned draws, skipped, mod_draws, mod_draws_failed;
 	unsigned slow[SLOW_REASONS];
 	unsigned regions_hashed, regions_checked, regions_unmapped, regions_uploaded;
+	// The same of the regions of the vertex buffers of the game a mod asked the hash of
+	unsigned vb_regions_hashed, vb_regions_checked, vb_regions_unmapped;
 	unsigned mirrored, mirrored_from_gpu;
 	UINT64 mirrored_bytes;
 	unsigned constants_shown, constants_read, constants_unmapped, constants_unbound, constants_made, constants_reused;
@@ -1201,9 +1204,10 @@ static void forget_region_memos(const std::vector<VkBuffer> &gone)
 }
 
 // 0 if there is no telling. writes: what the command buffer of the draw
-// recorded before it.
+// recorded before it. vertices: of a vertex buffer, which has no writes of
+// its own to go by and no uploads, and is counted apart.
 static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSize offset, UINT bytes,
-		const std::vector<IndexWrite> *writes)
+		const std::vector<IndexWrite> *writes, bool vertices = false)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_REGION_HASH);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_VK_REGION_HASH);
@@ -1218,7 +1222,8 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 
 	region = &entry->regions[std::make_pair(offset, bytes)];
 	if (region->hashed && region->checked_frame == frame) {
-		remember_region(buffer, offset, bytes, region);
+		if (!vertices)
+			remember_region(buffer, offset, bytes, region);
 		return region->hash;
 	}
 
@@ -1227,11 +1232,11 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 	data = mapped_bytes(buffer, offset, bytes);
 	if (!data) {
 		ReleaseSRWLockShared(&memory_lock);
-		if (uploaded_hash(buffer, offset, bytes, &hash)) {
+		if (!vertices && uploaded_hash(buffer, offset, bytes, &hash)) {
 			stats.regions_uploaded++;
 			return hash;
 		}
-		stats.regions_unmapped++;
+		(vertices ? stats.vb_regions_unmapped : stats.regions_unmapped)++;
 		return 0;
 	}
 
@@ -1244,15 +1249,16 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 		// Not all of them in the same frame
 		region->hashed_frame = frame - (UINT)(offset >> 4) % (REGION_REHASH_FRAMES / 4);
 		memcpy(region->samples, samples, sizeof(samples));
-		stats.regions_hashed++;
+		(vertices ? stats.vb_regions_hashed : stats.regions_hashed)++;
 	} else {
-		stats.regions_checked++;
+		(vertices ? stats.vb_regions_checked : stats.regions_checked)++;
 	}
 
 	ReleaseSRWLockShared(&memory_lock);
 
 	region->checked_frame = frame;
-	remember_region(buffer, offset, bytes, region);
+	if (!vertices)
+		remember_region(buffer, offset, bytes, region);
 	return region->hash;
 }
 
@@ -6869,6 +6875,36 @@ static void note_draw_place(DrawPlaces *notes, const char *why)
 	found->second.draws++;
 }
 
+// With vk_dump_hashes, for the report, after the engine has run for a draw: for
+// each index buffer region that sections of mods take draws by, the strides of
+// the vertex buffers the game draws it with, once. The strides of the vertex
+// buffers (and so of the vertices a mod copies of them) are not those of the
+// part in every game, and the mods that look at vbN->Stride go by them.
+static void note_index_strides()
+{
+	static std::set<uint32_t> noted;
+	const Pipeline *pipeline = scope->state.pipeline;
+	std::string names, text;
+	char part[160];
+	unsigned long slot;
+	UINT slots;
+
+	if (!scope->ib_hash || noted.size() >= 2048 || !pipeline->vbs_known || noted.count(scope->ib_hash))
+		return;
+	names = texture_overrides_of_draw(scope->ib_hash, scope->first, scope->count);
+	if (names.empty())
+		return;
+	noted.insert(scope->ib_hash);
+	_snprintf_s(part, _TRUNCATE, "Mods: the index buffer region hash %08x (first index %u, %u indices) is drawn with", scope->ib_hash,
+		scope->first, scope->count);
+	text = part;
+	for (slots = pipeline->vbs; _BitScanForward(&slot, slots); slots &= slots - 1) {
+		_snprintf_s(part, _TRUNCATE, "%s vb%lu stride %u", slots == pipeline->vbs ? "" : ",", slot, pipeline->vb_strides[slot]);
+		text += part;
+	}
+	VkDumpNote("%s, for %s\n", text.c_str(), clipped(names, 200).c_str());
+}
+
 static void mod_draw_failed(const char *why)
 {
 	static std::unordered_set<std::string> reported;
@@ -7011,18 +7047,20 @@ static unsigned long long vertex_contents_bytes()
 	return bytes;
 }
 
-// For the report, like note_view
+// For the report, like note_view: once for each slot and stride a draw of an
+// index buffer region has them at (the hash the engine took the draw by, if it
+// did), as meshes of one stride are alike here
 static void note_vertices(UINT slot, UINT stride, VkDeviceSize bytes, VkDeviceSize buffer_bytes, const char *why)
 {
-	static std::unordered_set<std::string> noted;
+	static std::set<std::tuple<UINT, UINT, uint32_t, bool>> noted;
 	char text[320];
 
-	if (!G->vk_dump_hashes || noted.size() >= 48)
+	if (!G->vk_dump_hashes || noted.size() >= 1024 || !noted.emplace(slot, stride, scope->ib_hash, !!why).second)
 		return;
-	_snprintf_s(text, _TRUNCATE, "Mods: vb%u is a vertex buffer with a stride of %u, %llu bytes of a buffer of %llu bytes%s%s",
-		slot, stride, bytes, buffer_bytes, why ? ", NOT SHOWN: " : "", why ? why : "");
-	if (noted.insert(text).second)
-		VkDumpNote("%s\n", text);
+	_snprintf_s(text, _TRUNCATE, "Mods: vb%u is a vertex buffer with a stride of %u, %llu bytes of a buffer of %llu bytes%s%s, "
+		"of a draw of the index buffer region hash %08x", slot, stride, bytes, buffer_bytes, why ? ", NOT SHOWN: " : "", why ? why : "",
+		scope->ib_hash);
+	VkDumpNote("%s\n", text);
 }
 
 ID3D11Buffer* VkScopeVertexBuffer(UINT slot, UINT *stride)
@@ -8856,6 +8894,57 @@ void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_
 	}
 }
 
+// With vk_dump_hashes, for the report: the region of a vertex buffer a mod
+// asked the hash of, once for each hash, size and index buffer region of the
+// draw. For setting against the hashes a mod has (LODIdentity.ini and the like).
+static void note_vertex_region(UINT slot, VkDeviceSize start, UINT size, uint32_t hash)
+{
+	static std::set<std::tuple<UINT, uint32_t, UINT, uint32_t>> noted;
+	char text[320];
+
+	if (!G->vk_dump_hashes || noted.size() >= 1024 || !noted.emplace(slot, hash, size, scope->ib_hash).second)
+		return;
+	if (hash)
+		_snprintf_s(text, _TRUNCATE, "Mods: vb%u region hash %08x, a stride of %u, %u bytes from %llu of the buffer, of a draw of the "
+			"index buffer region hash %08x", slot, hash, scope->vb_strides_shown[slot], size, (unsigned long long)start, scope->ib_hash);
+	else
+		_snprintf_s(text, _TRUNCATE, "Mods: vb%u region hash none, a stride of %u, %u bytes from %llu of the buffer, which the game does "
+			"not have the memory of mapped, of a draw of the index buffer region hash %08x", slot, scope->vb_strides_shown[slot], size,
+			(unsigned long long)start, scope->ib_hash);
+	VkDumpNote("%s\n", text);
+}
+
+// The hash of the region of a vertex buffer of the game the engine was given
+// (VkScopeVertexBuffer), by the rules of D3D11: the engine has worked out where
+// the region of the draw is in what it was given, from the vertex the draw
+// starts at, and how long. It is read from the memory the game has mapped, and
+// kept as region_hash keeps that of an index buffer, so what the draws of a
+// frame ask of the same region is read once. Only a mod that asks for it, as
+// with vbN == in a condition, makes this run. 0 where the memory is not
+// mapped.
+static uint32_t vertex_region_hash(UINT slot, ID3D11Buffer *shown, UINT offset, UINT size)
+{
+	auto source = vertex_sources.find(ShimResourceOf(shown));
+	PublishedBuffer *entry;
+	uint32_t hash;
+
+	if (source == vertex_sources.end())
+		return 0;
+	const ConstantsKey &key = source->second;
+	// What was shown of the buffer is what there is of it here
+	if (offset >= std::get<2>(key))
+		return 0;
+	size = min(size, std::get<2>(key) - offset);
+	entry = publish_buffer(std::get<0>(key), D3D11_BIND_VERTEX_BUFFER);
+	if (!entry)
+		return 0;
+	Timed timed(TIMED_ANSWERS);
+
+	hash = region_hash(std::get<0>(key), entry, std::get<1>(key) + offset, size, NULL, true);
+	note_vertex_region(slot, std::get<1>(key) + offset, size, hash);
+	return hash;
+}
+
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash)
 {
 	unsigned long slot;
@@ -8863,10 +8952,10 @@ bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *h
 
 	if (!scope)
 		return false;
-	// A vertex buffer, whose contents are only read for a copy
+	// A vertex buffer
 	for (asked = scope->vbs_asked; _BitScanForward(&slot, asked); asked &= asked - 1) {
 		if (buffer && scope->vbs_shown[slot] == buffer) {
-			*hash = 0;
+			*hash = vertex_region_hash(slot, buffer, offset, size);
 			return true;
 		}
 	}
@@ -8974,6 +9063,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	mod_draws_before = stats.mod_draws;
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders);
+	if (timed)
+		note_index_strides();
 	stats.draws++;
 	stats.skipped += c.call_info.skip;
 	stats.idle_draws += !c.call_info.skip && stats.mod_draws == mod_draws_before;
@@ -9102,6 +9193,8 @@ static void report()
 		"%llu KB held for that; set again by draws of mods %u times, which drew with the game's buffer\n", stats.vbs_shown, stats.vbs_made,
 		published_vertices.size(), stats.vbs_missing, stats.vbs_read, stats.vbs_unread, vertex_contents_bytes() >> 10, stats.vbs_own);
 	note_draw_places(&unshown_vertices, "Vertex buffers of the game not shown", "Vertex buffer not shown");
+	VkDumpNote("  Regions of vertex buffers of the game hashed for mods: hashed %u, found as they were %u, not mapped %u\n",
+		stats.vb_regions_hashed, stats.vb_regions_checked, stats.vb_regions_unmapped);
 	VkDumpNote("  Uploads to index buffers hashed when submitted: %ld (%lld KB, %.2f ms per frame); since the start %d of them read "
 		"by mapping the memory of their source here (%lld MB, %.1f ms in all, the longest %.2f ms), %d that could not be\n",
 		InterlockedExchange(&uploads_hashed, 0), InterlockedExchange64(&uploads_hashed_bytes, 0) >> 10,
