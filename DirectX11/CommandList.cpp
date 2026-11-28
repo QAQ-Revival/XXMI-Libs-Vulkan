@@ -4094,12 +4094,18 @@ float CommandListOperand::evaluate_shader_bindings(CommandListState *state, cons
 		return (float)bindings.resources[slot_id].set;
 	case ShaderTargetEvaluationMode::DCL_CB_TYPE:
 	{
+		// There are fewer constant buffer slots than resource slots:
+		// one past them is not declared
+		if (slot_id >= bindings.constant_buffers.size())
+			return (float)ShaderConstantBufferType::NONE;
 		const ShaderConstantBuffer& cb = bindings.constant_buffers[slot_id];
 
 		return (float)cb.type;
 	}
 	case ShaderTargetEvaluationMode::DCL_CB_SIZE:
 	{
+		if (slot_id >= bindings.constant_buffers.size())
+			return -1.0;
 		const ShaderConstantBuffer& cb = bindings.constant_buffers[slot_id];
 
 		if (cb.type == ShaderConstantBufferType::NONE)
