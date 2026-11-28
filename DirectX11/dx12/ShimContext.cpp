@@ -1244,6 +1244,15 @@ static void copy_buffer(ID3D11Resource *dst11, UINT64 dst_offset, ID3D11Resource
 	D3D12_RESOURCE_BARRIER game_barrier;
 	bool src_in_shadow, whole, game_barrier_needed;
 
+	// A vertex buffer of a Vulkan game, whose contents are made once a copy
+	// reads them
+	if (src && src->foreign && !src->resource) {
+		if (ID3D11Buffer *contents = VkScopeVertexContents(src11)) {
+			src11 = contents;
+			src = ShimResourceOf(src11);
+		}
+	}
+
 	// The vertices skinned for a mod are in no buffer a list of ours could
 	// copy from, and are not there before the game's list is executed. A
 	// mod copies them to draw them again, for which knowing whose they are

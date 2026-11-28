@@ -17,11 +17,16 @@ bool VkScopeHasShader(int stage);
 // The object stands for the index buffer as the draw has it bound: its
 // contents start at the offset the game bound the buffer with. Not referenced.
 ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format);
-// The same of a vertex buffer the draw reads, with the stride of the binding,
-// and contents that are the game's when a list of the shim copies them. NULL,
-// with the reason in the report, where the game does not have its memory
-// mapped. Not referenced.
+// The same of a vertex buffer the draw reads, with the stride of the binding.
+// It has no resource: what a copy of it reads is the buffer below. NULL, with
+// the reason in the report, where the game does not have its memory mapped.
+// Not referenced.
 ID3D11Buffer* VkScopeVertexBuffer(UINT slot, UINT *stride);
+// For a copy from such a vertex buffer, also outside a scope: a buffer with
+// a resource that is given what the game has there when a list of the shim
+// reads it. NULL if the object is not one, or that cannot be read. Not
+// referenced.
+ID3D11Buffer* VkScopeVertexContents(ID3D11Resource *vertices);
 // The constant buffer a D3D11 shader of the stage would have at the register,
 // with what the draw has there for its contents. Not referenced.
 ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot);
