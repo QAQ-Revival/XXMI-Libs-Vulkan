@@ -1,6 +1,7 @@
 param(
     [string]$WorkRoot,
     [switch]$Test,
+    [switch]$Rebuild,
     [string]$EfmiShader
 )
 $ErrorActionPreference = 'Stop'
@@ -37,7 +38,9 @@ try {
         $taskMsbuild = Join-Path $taskVisualStudio 'MSBuild/Current/Bin/MSBuild.exe'
         $taskToolset = @()
         if ((Get-Item -LiteralPath $taskMsbuild).VersionInfo.FileMajorPart -eq 17) { $taskToolset = @('/p:PlatformToolset=v143') }
-        & $taskMsbuild ./StereovisionHacks.sln /t:DirectX11 '/p:Configuration=Zip Release' /p:Platform=x64 "/p:WindowsTargetPlatformVersion=$taskSdk" @taskToolset /m:4 /v:minimal /nologo
+        # -Rebuild: every object again. A package is built this way, as objects left of an earlier build have made a DLL that crashes now and then.
+        $taskTarget = if ($Rebuild) { '/t:DirectX11:Rebuild' } else { '/t:DirectX11' }
+        & $taskMsbuild ./StereovisionHacks.sln $taskTarget '/p:Configuration=Zip Release' /p:Platform=x64 "/p:WindowsTargetPlatformVersion=$taskSdk" @taskToolset /m:4 /v:minimal /nologo
         if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
     } finally { Pop-Location }
     Copy-Item -LiteralPath (Join-Path $taskSource 'x64/Zip Release/d3d11.dll') -Destination (Join-Path $taskWork 'd3d11.dll')

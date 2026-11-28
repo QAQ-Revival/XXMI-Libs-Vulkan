@@ -7,7 +7,7 @@ const root = path.resolve(__dirname, '..');
 function build({ output = path.join(root, 'build/component'), work = path.join(root, 'build/qaqr'), shader, verifyOnly = false } = {}) {
   output = path.resolve(output);
   work = path.resolve(work);
-  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'build.ps1'), '-WorkRoot', work, '-Test'];
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'build.ps1'), '-WorkRoot', work, '-Test', '-Rebuild'];
   if (shader) args.push('-EfmiShader', path.resolve(shader));
   const result = spawnSync('powershell.exe', args, { cwd: root, stdio: 'inherit', windowsHide: true });
   if (result.error || result.status) throw result.error || Error('XXMI fork build or WARP validation failed');
