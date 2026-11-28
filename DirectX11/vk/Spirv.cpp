@@ -274,12 +274,19 @@ static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint3
 			matrix_stride = index->value < type->matrix_strides.size() ? type->matrix_strides[index->value] : 0;
 			type_id = type->operands[index->value];
 		} else if (type->op == OpTypeArray && type->count >= 1) {
-			// The whole array counts where the index is not known
+			uint32_t element = index->value;
+
 			if (index->op != OpConstant) {
 				binding->dynamic = true;
-				break;
+				// An index that is not known may be the last, which is what a D3D11
+				// shader declares up to: the last element as far as the code reads
+				// of one. The whole array counts where its length is not known.
+				if (type->count < 2 || type->operands[1] >= ids.size() || ids[type->operands[1]].op != OpConstant
+				    || !ids[type->operands[1]].value)
+					break;
+				element = ids[type->operands[1]].value - 1;
 			}
-			offset += index->value * (type->array_stride ? type->array_stride
+			offset += element * (type->array_stride ? type->array_stride
 				: type_bytes(ids, type->operands[0], matrix_stride, 0));
 			type_id = type->operands[0];
 		} else {

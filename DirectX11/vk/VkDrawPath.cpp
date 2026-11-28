@@ -6755,9 +6755,16 @@ const ShaderBindings* VkScopeShaderBindings(int stage)
 
 	declared = new ShaderBindings();
 	for (i = 0; i < shader->cbs.size() && i < declared->constant_buffers.size(); i++) {
-		declared->constant_buffers[i].type = ShaderConstantBufferType::IMMEDIATE_INDEXED;
-		// In vectors of four, as a D3D11 shader declares it
-		declared->constant_buffers[i].size = (shader->cbs[i].bytes + 15) / 16;
+		// A D3D11 shader declares the constant buffers its code reads, up to the
+		// register it reads, and not the rest of the block. One it reads
+		// nothing of is undeclared, as declare_as_d3d11 has it; the others keep
+		// their numbers among the blocks.
+		if (!shader->cbs[i].used)
+			continue;
+		declared->constant_buffers[i].type = shader->cbs[i].dynamic
+			? ShaderConstantBufferType::DYNAMIC_INDEXED : ShaderConstantBufferType::IMMEDIATE_INDEXED;
+		// In vectors of four
+		declared->constant_buffers[i].size = (shader->cbs[i].used + 15) / 16;
 		declared->constant_buffer_slots.include((uint32_t)i);
 	}
 	for (i = 0; i < shader->views.size() && i < declared->resources.size(); i++) {

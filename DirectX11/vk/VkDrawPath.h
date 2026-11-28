@@ -40,9 +40,14 @@
 //   - The constant buffers of the game's shaders, for a mod to read: cbN of
 //     a stage is the Nth uniform block its shader declares, and holds what
 //     the draw has there, which the game has to have in mapped memory.
-//     vs->cb_size(N) and the like answer by the same numbering. A storage
-//     buffer the shader only reads is at a t register the same way, counted
-//     along with its textures.
+//     vs->cb_size(N) and the like answer by the same numbering, as a D3D11
+//     shader declares the buffer: in vectors of four, up to what the code
+//     reads of the block and not the size of it (where it indexes an array
+//     with what is not a constant, up to what it reads of the last element),
+//     dynamicIndexed for such a block, and none for a block it reads nothing
+//     of, which does not change the numbers of the others. A storage buffer
+//     the shader only reads is at a t register the same way, counted along
+//     with its textures.
 //   - What a mod sets in place of such a buffer for the stages before the
 //     pixel shader goes with its draw: constants, or a buffer a compute
 //     shader of the mod wrote on the D3D12 device, as a mod that puts a
