@@ -9472,8 +9472,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	// place: as "drawindexed = auto" with handling = skip. Its post commands
 	// set back what it bound, after. Not when what it bound is what the game
 	// has (set back already, or only read), and the game's is drawn when it
-	// cannot be made, so that it is drawn once either way.
-	if (dx12_shim->shim_context->mGraphicsChanged && !c.call_info.skip && stats.mod_draws == mod_draws_before
+	// cannot be made, so that it is drawn once either way. Not with
+	// vk_draw_bound = 0, which leaves the game's draw as it was before this.
+	if (G->vk_draw_bound && dx12_shim->shim_context->mGraphicsChanged && !c.call_info.skip && stats.mod_draws == mod_draws_before
 	    && !opened.mod_draws_failed && mod_binds_for_game_draw(dx12_shim->shim_context->mState)) {
 		const size_t drawn = mod_draws.size();
 

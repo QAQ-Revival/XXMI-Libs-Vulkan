@@ -5318,6 +5318,9 @@ void LoadConfigFile()
 	G->vk_dump_hashes = GetIniBool(L"Hunting", L"vk_dump_hashes", false, NULL);
 	G->vk_buffers_first = GetIniBool(L"Rendering", L"vk_buffers_first", false, NULL);
 	G->vk_cache_patched_shaders = GetIniBool(L"Rendering", L"vk_cache_patched_shaders", true, NULL);
+	G->vk_draw_bound = GetIniBool(L"Rendering", L"vk_draw_bound", true, NULL);
+	LogInfo("  Vulkan: a draw of the game a mod bound something for, without drawing or skipping it, is made with it (vk_draw_bound): %s\n",
+		G->vk_draw_bound ? "on" : "off");
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);
 	G->dx12_dred = GetIniBool(L"Rendering", L"dx12_dred", false, NULL);
 	G->dx12_stall_dump_seconds = max(0, GetIniInt(L"Rendering", L"dx12_stall_dump_seconds", 0, NULL));

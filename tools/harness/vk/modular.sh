@@ -6,6 +6,8 @@
 # the case says which it is to have), and to have the lines of report_has in the report. Prints
 # the picture, and those lines for a case that fails. Exits with 1 when one fails.
 #   CHECK_FRAMES, CHECK_SECONDS as for check.sh. A case that looks at the report of frame 300 runs 310 frames.
+#   A case that needs a setting of d3dx.ini other than its default has the commented line of the key
+#   (ini_on) turned on for its run, and the lines log_has says d3d11_log.txt has.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
 
@@ -16,6 +18,8 @@ for name in "${names[@]}"; do
 	frames=${CHECK_FRAMES:-60}
 	notes_are=
 	report_has=()
+	ini_on=()
+	log_has=()
 	case $name in
 	test_modular_ownvs)
 		# A vertex shader of the mod alone is left out, the draw is made with the game's
@@ -42,6 +46,7 @@ for name in "${names[@]}"; do
 		# The game's draw is made with what the mod bound for it, in its place: as many
 		# draws of mods as draws skipped (the one draw of the frame, or the first of two)
 		frames=310
+		log_has=("\(vk_draw_bound\): on")
 		report_has=("the engine saw [0-9]+ draws and skipped ([1-9][0-9]*), mods drew \1 times of which 0 could not be made"
 			"made with what it bound: [1-9][0-9]*, of which 0 could not be"
 			"Mods: the game's draw \(ib f9cebfae first index 0, 6 indices, frame [0-9]+\) is made with what a mod bound for it, which neither draws nor skips it: texture_overrides=\[TextureOverride.Mods.test.ini.HarnessRegion\]")
@@ -58,6 +63,15 @@ for name in "${names[@]}"; do
 		frames=310
 		report_has=("the engine saw [0-9]+ draws and skipped ([1-9][0-9]*), mods drew \1 times of which 0 could not be made"
 			"made with what it bound: [1-9][0-9]*, of which 0 could not be")
+		;;
+	test_modular_bindonly_off)
+		# The same as test_modular_bindonly, which makes the game's draw with the mod's texture, with
+		# vk_draw_bound = 0: the game's draw as it is
+		frames=310
+		ini_on=("vk_draw_bound = 0")
+		report_has=("the engine saw [1-9][0-9]* draws and skipped 0, mods drew 0 times"
+			"made with what it bound: 0, of which 0 could not be")
+		log_has=("\(vk_draw_bound\): off")
 		;;
 	test_modular_bindonly_two)
 		# The draw of the second section has the first's texture, and is the only one
@@ -92,8 +106,10 @@ for name in "${names[@]}"; do
 	esac
 	[ "${CHECK_FRAMES:-60}" -gt "$frames" ] && frames=${CHECK_FRAMES}
 	cp "../case/tests/$name.ini" Mods/test.ini || { echo "no $name"; ok=0; continue; }
-	rm -f vk_report.txt
+	rm -f vk_report.txt d3d11_log.txt
+	for key in "${ini_on[@]}"; do sed -i "s/^;$key/$key/" d3dx.ini; done
 	out=$(./harness.exe --frames "$frames" --min-seconds "${CHECK_SECONDS:-0.5}" --pool 2>&1); status=$?
+	for key in "${ini_on[@]}"; do sed -i "s/^$key/;$key/" d3dx.ini; done
 	picture=$(echo "$out" | grep "^middle\|^corner\|^FAILED" | tr '\n' ' ')
 	notes=$(grep '^\*\*\*' vk_report.txt 2>/dev/null)
 	bad=
@@ -106,6 +122,9 @@ for name in "${names[@]}"; do
 	fi
 	for line in "${report_has[@]}"; do
 		grep -Eq "$line" vk_report.txt 2>/dev/null || bad="$bad, vk_report.txt has no line like \"$line\""
+	done
+	for line in "${log_has[@]}"; do
+		grep -Eq "$line" d3d11_log.txt 2>/dev/null || bad="$bad, d3d11_log.txt has no line like \"$line\""
 	done
 	if [ -z "$bad" ]; then
 		echo "pass  $name: $picture"
