@@ -111,9 +111,12 @@ static struct {
 	unsigned textures_made, textures_failed, textures_set, textures_shared;
 	// Textures a mod set at a register of vk_material_textures: put in place
 	// of the game's, left out as the shader has none for the role, not yet
-	// brought to the device; and the times what a shader's registers are
-	// taken for changed
-	unsigned material_put, material_no_slot, material_pending, material_changes;
+	// brought to the device; and of the game's textures of the material
+	// looked at, the stand-ins taken as the format the register had before
+	// or never seen with another, and the times what a shader's registers
+	// are taken for changed
+	unsigned material_put, material_no_slot, material_pending;
+	unsigned material_stand_ins_known, material_stand_ins_unknown, material_changes;
 	unsigned apart_draws, textures_shown;
 	// Draws of mods that set a vertex shader of their own and no other, which
 	// the game's is drawn with, see mod_draw_possible
@@ -200,9 +203,11 @@ struct ShaderLayout {
 	ShaderBindings *declared;
 	// By Dx12ShaderStage, -1 if none
 	int stage;
-	// Of a pixel shader that vk_material_textures is for: what the registers
-	// of the mod were last put on, see material_slots. With the lock of
-	// dx12/Bridge.h held.
+	// Of a pixel shader that vk_material_textures is for, by view: the
+	// format of the last texture of the game there that was no stand-in (0
+	// before one), and what the registers of the mod were last put on, see
+	// material_slots. With the lock of dx12/Bridge.h held.
+	std::vector<uint8_t> material_formats;
 	int material_roles[3] = { -2, -2, -2 };
 };
 
@@ -7664,12 +7669,38 @@ static const MaterialTextures* material_textures_of(UINT64 ps)
 	return NULL;
 }
 
+// Streamed textures are drawn with a stand-in of at most 4x4 until they
+// are there, and the engine binds the same where a material has no texture
+const UINT MATERIAL_STAND_IN_SIDE = 4;
+
+enum MaterialFormatFrom { MATERIAL_FORMAT_BOUND, MATERIAL_FORMAT_BEFORE, MATERIAL_FORMAT_STAND_IN };
+
 // The format of the game's texture at a view of the pixel shader as the
-// rule of the material goes by: -1 if not known
-static int material_format(UINT v)
+// rule of the material goes by: -1 if not known. Of a stand-in that of the
+// last texture there that was none, once there was one.
+static int material_format(ShaderLayout *shader, UINT v, MaterialFormatFrom *from)
 {
 	DXGI_FORMAT format = VkScopeOriginalPixelFormat(v);
+	const GameImage *image = v < SCOPE_SRVS ? scope->original_images[v] : NULL;
+	bool stand_in;
 
+	// Asked for as a texture before its format: the image is not kept then
+	if (!image && format != DXGI_FORMAT_UNKNOWN && v < shader->views.size())
+		image = original_texture(game_texture_view(&shader->views[v]));
+	stand_in = format == DXGI_FORMAT_UNKNOWN
+		|| (image && image->width <= MATERIAL_STAND_IN_SIDE && image->height <= MATERIAL_STAND_IN_SIDE);
+	if (shader->material_formats.size() < shader->views.size())
+		shader->material_formats.resize(shader->views.size());
+	*from = MATERIAL_FORMAT_BOUND;
+	if (!stand_in) {
+		if (v < shader->material_formats.size() && (UINT)format < 256)
+			shader->material_formats[v] = (uint8_t)format;
+	} else if (v < shader->material_formats.size() && shader->material_formats[v]) {
+		*from = MATERIAL_FORMAT_BEFORE;
+		return shader->material_formats[v];
+	} else {
+		*from = MATERIAL_FORMAT_STAND_IN;
+	}
 	return format != DXGI_FORMAT_UNKNOWN ? (int)format : -1;
 }
 
@@ -7711,9 +7742,11 @@ static const int* material_slots(const MaterialTextures *material, ShaderLayout 
 {
 	static const size_t SAMPLED = 8;
 	static unsigned noted;
+	static std::unordered_set<UINT64> noted_stand_ins;
 	int *roles = scope->material_roles;
 	int spare = -1, other = -1, format;
-	std::string seen;
+	MaterialFormatFrom from;
+	std::string seen, stand_ins;
 	char part[96], there[96];
 	size_t n;
 	UINT v;
@@ -7727,11 +7760,20 @@ static const int* material_slots(const MaterialTextures *material, ShaderLayout 
 		v = shader->sampled[n];
 		if (v >= shader->views.size() || shader->views[v].set != 1 || view_dimension(&shader->views[v]) != D3D_SRV_DIMENSION_TEXTURE2D)
 			continue;
-		format = material_format(v);
+		format = material_format(shader, v, &from);
+		if (from == MATERIAL_FORMAT_BEFORE)
+			stats.material_stand_ins_known++;
+		else if (from == MATERIAL_FORMAT_STAND_IN)
+			stats.material_stand_ins_unknown++;
 		if (G->vk_dump_hashes) {
 			describe_game_view(&shader->views[v], there, sizeof(there));
-			_snprintf_s(part, _TRUNCATE, " t%u:%s", v, there);
+			_snprintf_s(part, _TRUNCATE, " t%u:%s%s", v, there, from == MATERIAL_FORMAT_BEFORE ? " (stand-in, taken as before)"
+				: from == MATERIAL_FORMAT_STAND_IN ? " (stand-in)" : "");
 			seen += part;
+			if (from == MATERIAL_FORMAT_BEFORE) {
+				_snprintf_s(part, _TRUNCATE, " t%u:%s taken as %d", v, there, format);
+				stand_ins += part;
+			}
 		}
 
 		if (format == DXGI_FORMAT_BC5_UNORM) {
@@ -7786,6 +7828,12 @@ static const int* material_slots(const MaterialTextures *material, ShaderLayout 
 			material->rule == material->MAIN ? "main" : "shadow", mods_frame, first ? "" : ", changed", text.c_str(),
 			seen.empty() ? " none" : seen.c_str(), material_draw_place().c_str());
 	}
+	// Where a stand-in was taken as what was there before, once for each
+	// draw of the game it was for
+	if (!stand_ins.empty() && noted_stand_ins.size() < 600
+	    && noted_stand_ins.insert((hash * 131 + scope->ib_hash) * 131 + scope->first).second)
+		VkDumpNote("Mods: material textures of %016llx (frame %u) with stand-ins:%s; %s\n", hash, mods_frame,
+			stand_ins.c_str(), material_draw_place().c_str());
 	return roles;
 }
 
@@ -9496,8 +9544,9 @@ static void report()
 		images_mapped_here.longest * 1000.0 / frequency.QuadPart, (int)images_mapped_here.refused);
 	if (!material_groups.empty())
 		VkDumpNote("  Textures of materials (vk_material_textures): %u put in place of the game's, %u left out as the shader has none "
-			"for the role, %u not brought yet; what a shader's registers are put on changed %u times\n", stats.material_put,
-			stats.material_no_slot, stats.material_pending, stats.material_changes);
+			"for the role, %u not brought yet; stand-ins of the game's taken as the format there before %u times, never seen "
+			"otherwise %u times; what a shader's registers are put on changed %u times\n", stats.material_put, stats.material_no_slot,
+			stats.material_pending, stats.material_stand_ins_known, stats.material_stand_ins_unknown, stats.material_changes);
 	VkDeviceSize buffer_bytes = 0, buffer_taken = 0, image_bytes = 0, image_taken = 0, transient_bytes = 0;
 	for (const MirrorBlock *block : mirror_blocks) {
 		buffer_bytes += block->size;
