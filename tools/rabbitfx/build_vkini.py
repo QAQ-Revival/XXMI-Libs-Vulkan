@@ -2,42 +2,15 @@
 
     python -I build_vkini.py <RabbitFX.ini> <out RabbitFX.vkini>
 
-The output is the input with three anchored insertions and the Vulkan sections appended.
-Every anchor has to occur exactly once, so a structural change of RabbitFX.ini stops the
-script instead of producing a wrong file. The DX11 parts are copied byte for byte: the
-Vulkan DLL also runs D3D11 games, and then this file stands in for RabbitFX.ini there too.
+The output is the input with a line after the first that says it was made from it, and the
+Vulkan sections appended. The DX11 parts are copied byte for byte: the Vulkan DLL also runs
+D3D11 games, and then this file stands in for RabbitFX.ini there too. What the Vulkan part
+goes by of RabbitFX.ini (t70-t72 and y172 of SetTextures, the filter_index values,
+CommandListClean and CommandListCleanTextures) lint_rfx.py checks is there.
 """
 import sys
 
-MARK = '; RabbitFX Vulkan edition: generated from RabbitFX.ini by WP3 build_vkini.py, do not edit by hand'
-
-# --- insertions into the copied DX11 file ---------------------------------------------
-
-CONSTANTS_ANCHOR = 'global $RabbitFXShadowFace = 1718.3\n'
-CONSTANTS_ADD = '''
-; Vulkan: the registers of the game's textures that the textures of a mod take the place of
-global $vk_candidate = -1
-global $vk_format = 0
-global $vk_diffuse = -1
-global $vk_lightmap = -1
-global $vk_normalmap = -1
-global $vk_spare = -1
-global $vk_other = -1
-'''
-
-SETTEXTURES_ANCHOR = '\tps-t74 = ref ResourceRainmap\n\n\ty172 = 1\n'
-SETTEXTURES_ADD = '''
-	if dx12
-		run = CommandListSetTexturesVulkan
-	endif
-'''
-
-CLEANTEXTURES_ANCHOR = '[CommandListCleanTextures]\nps-t70 = null\nps-t71 = null\nps-t72 = null\nps-t73 = null\nps-t74 = null\n\ny172 = 0\n'
-CLEANTEXTURES_ADD = '''
-if dx12
-	run = CommandListCleanTexturesVulkan
-endif
-'''
+MARK = '; RabbitFX Vulkan edition: generated from RabbitFX.ini by tools/rabbitfx/build_vkini.py, do not edit by hand'
 
 # --- appended Vulkan sections ---------------------------------------------------------
 
@@ -49,107 +22,14 @@ COMMANDS = r'''
 ; - [ShaderRegexRabbitFXMainVulkan] and [...ShadowVulkan] give the game's pixel
 ;   shaders filter_index 1718.1 / 1718.2 by what they declare, so that
 ;   "ps == $RabbitFXMain" and the cleaning after the draw work as on DX11.
-; - Diffuse, light map and normal map take the place of the game's own textures
-;   (no shader patch): [CommandListSetTexturesVulkan].
+; - Diffuse, light map and normal map at t70, t71 and t72 with y172 set, by
+;   SetTextures or by a mod itself, take the place of the game's own textures
+;   of the material in a draw of a mod: vk_material_textures of those two
+;   groups says so, and the Vulkan DLL finds which of the game's they are for.
 ; - Glow / HSV / brightness (t60) and the FX cutout (t61) are SPIR-V patches.
 ; Not on Vulkan yet: censor (w172, no modular mod uses it); RainMap (t74) and
 ; DiscardMap (t73), which need the game's SPIR-V to tell their slots apart; the
 ; one-output shadow patterns (SimpleShadow, SimpleHairShadow, LOD outline etc.).
-
-[CommandListSetTexturesVulkan]
-run = CommandListCleanTexturesVulkan
-run = CommandListFindTexturesVulkan
-if $vk_diffuse >= 0
-	ps-t[$vk_diffuse] = ref ResourceDiffuse
-endif
-if $vk_lightmap >= 0
-	ps-t[$vk_lightmap] = ref ResourceLightmap
-endif
-if $vk_normalmap >= 0
-	ps-t[$vk_normalmap] = ref ResourceNormalmap
-endif
-
-[CommandListCleanTexturesVulkan]
-if $vk_diffuse >= 0
-	ps-t[$vk_diffuse] = null
-endif
-if $vk_lightmap >= 0
-	ps-t[$vk_lightmap] = null
-endif
-if $vk_normalmap >= 0
-	ps-t[$vk_normalmap] = null
-endif
-$vk_diffuse = -1
-$vk_lightmap = -1
-$vk_normalmap = -1
-
-; By the textures of the material (descriptor set 1, 2D) in the order the code
-; samples them, as the DX11 patterns go by the order of the sample instructions,
-; and by their original formats. The first BC5 is the normal map. Main: the first
-; other one is the diffuse, after it the first BC7 (linear) the light map, and
-; without a BC5 the second BC7 the normal map. Shadow family (1718.2, diffuse and
-; normal map only, as on DX11): the first sRGB one is the diffuse, else the first
-; other one; its normal map can come first (DX11 FrameAnalysis: BC5, then BC7 sRGB).
-[CommandListFindTexturesVulkan]
-$vk_spare = -1
-$vk_other = -1
-$vk_candidate = ps->srv_sampled(0)
-run = CommandListCandidateVulkan
-$vk_candidate = ps->srv_sampled(1)
-run = CommandListCandidateVulkan
-$vk_candidate = ps->srv_sampled(2)
-run = CommandListCandidateVulkan
-$vk_candidate = ps->srv_sampled(3)
-run = CommandListCandidateVulkan
-$vk_candidate = ps->srv_sampled(4)
-run = CommandListCandidateVulkan
-$vk_candidate = ps->srv_sampled(5)
-run = CommandListCandidateVulkan
-$vk_candidate = ps->srv_sampled(6)
-run = CommandListCandidateVulkan
-$vk_candidate = ps->srv_sampled(7)
-run = CommandListCandidateVulkan
-if ps == $RabbitFXMain
-	if $vk_normalmap < 0
-		$vk_normalmap = $vk_spare
-	endif
-else
-	$vk_lightmap = -1
-	if $vk_diffuse < 0
-		$vk_diffuse = $vk_other
-	endif
-endif
-
-[CommandListCandidateVulkan]
-if $vk_candidate >= 0
-	if ps->srv_set($vk_candidate) == 1 && ps->srv_dimension($vk_candidate) == 4
-		$vk_format = ps->srv_original_format($vk_candidate)
-		if $vk_format == 83
-			if $vk_normalmap < 0
-				$vk_normalmap = $vk_candidate
-			endif
-		elif ps == $RabbitFXMain
-			if $vk_diffuse < 0
-				$vk_diffuse = $vk_candidate
-			elif $vk_format == 98
-				if $vk_lightmap < 0
-					$vk_lightmap = $vk_candidate
-				elif $vk_spare < 0
-					$vk_spare = $vk_candidate
-				endif
-			endif
-		else
-			if $vk_other < 0
-				$vk_other = $vk_candidate
-			endif
-			if $vk_diffuse < 0
-				if $vk_format == 99 || $vk_format == 72 || $vk_format == 75 || $vk_format == 78 || $vk_format == 29 || $vk_format == 91 || $vk_format == 93
-					$vk_diffuse = $vk_candidate
-				endif
-			endif
-		endif
-	endif
-endif
 
 ; Which of the game's pixel shaders are Main and which of the shadow family, by
 ; their colour outputs as the Vulkan DLL declares them (DX11 ShaderCache of
@@ -158,6 +38,7 @@ endif
 [ShaderRegexRabbitFXMainVulkan]
 shader_model = ps_5_0
 filter_index = 1718.1
+vk_material_textures = main diffuse=t70 lightmap=t71 normalmap=t72 when=y172
 
 w172 = $\QAQM\Persist\Bridge_f42d98925953\censor
 
@@ -174,6 +55,7 @@ dcl_resource_texture2d [^\n]*\n(?:dcl_[^\n]*\n)*?dcl_output o0\.xyzw\ndcl_output
 [ShaderRegexRabbitFXShadowVulkan]
 shader_model = ps_5_0
 filter_index = 1718.2
+vk_material_textures = shadow diffuse=t70 normalmap=t72 when=y172
 
 w172 = $\QAQM\Persist\Bridge_f42d98925953\censor
 
@@ -425,13 +307,6 @@ def vulkan_part():
     return text
 
 
-def insert_after(text, anchor, add, what):
-    n = text.count(anchor)
-    if n != 1:
-        sys.exit(f'anchor for {what} found {n} times, expected once: RabbitFX.ini changed, update build_vkini.py')
-    return text.replace(anchor, anchor + add)
-
-
 def main():
     src, out = sys.argv[1], sys.argv[2]
     raw = open(src, 'rb').read().decode('utf-8')
@@ -439,9 +314,6 @@ def main():
     text = raw.replace('\r\n', '\n')
     if MARK in text:
         sys.exit('the input is already a generated file')
-    text = insert_after(text, CONSTANTS_ANCHOR, CONSTANTS_ADD, '[Constants]')
-    text = insert_after(text, SETTEXTURES_ANCHOR, SETTEXTURES_ADD, '[CommandListSetTextures]')
-    text = insert_after(text, CLEANTEXTURES_ANCHOR, CLEANTEXTURES_ADD, '[CommandListCleanTextures]')
     lines = text.split('\n', 2)  # namespace line, version line, rest
     text = lines[0] + '\n' + MARK + '\n' + '\n'.join(lines[1:])
     text = text.rstrip('\n') + '\n' + vulkan_part()

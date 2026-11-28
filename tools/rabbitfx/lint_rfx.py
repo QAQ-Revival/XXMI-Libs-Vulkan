@@ -1,16 +1,25 @@
-"""Static checks of the WP3 RabbitFX files (read-only).
+"""Static checks of the RabbitFX files of the Vulkan runtime (read-only).
 
     python -I lint_rfx.py <RabbitFX folder as deployed> <RabbitFX.vkini>
 
 1. The files the DX11 DLLs load (*.ini of the folder) have none of the Vulkan-only syntax.
-2. RabbitFX.vkini is RabbitFX.ini plus the insertions of build_vkini.py and the appended part:
-   every line of RabbitFX.ini is in it, in order.
+2. RabbitFX.vkini is RabbitFX.ini plus the appended part of build_vkini.py: every line of
+   RabbitFX.ini is in it, in order.
 3. In RabbitFX.vkini every command list section has balanced if/endif, every run target and
    every $variable of its own namespace exists.
+4. What the Vulkan part goes by is there: SetTextures sets t70-t72 and y172, CleanTextures and
+   Clean exist, both groups that give the filter_index values have vk_material_textures, and
+   nothing of the command lists of the editions before vk_material_textures is left.
 """
 import os, re, sys
 
-VK_ONLY = re.compile(r'(?i)\bdx12\b|->srv_(?:sampled|original_format|set|dimension)\b|SpirvPattern|\b[pv]s-t\[')
+VK_ONLY = re.compile(r'(?i)\bdx12\b|->srv_(?:sampled|original_format|set|dimension)\b|SpirvPattern|\b[pv]s-t\[|vk_material_textures')
+MATERIAL = {
+    'ShaderRegexRabbitFXMainVulkan': 'main diffuse=t70 lightmap=t71 normalmap=t72 when=y172',
+    'ShaderRegexRabbitFXShadowVulkan': 'shadow diffuse=t70 normalmap=t72 when=y172',
+}
+GONE = ('CommandListSetTexturesVulkan', 'CommandListCleanTexturesVulkan', 'CommandListFindTexturesVulkan',
+        'CommandListCandidateVulkan')
 
 
 def sections(text):
@@ -71,6 +80,22 @@ def main():
                     print(f'[{name}]: ${v} not declared'); bad += 1
         if depth:
             print(f'[{name}]: {depth} if without endif'); bad += 1
+    sets = [s.replace(' ', '').lower() for s in secs.get('CommandListSetTextures', [])]
+    for want in ('ps-t70=refresourcediffuse', 'ps-t71=refresourcelightmap', 'ps-t72=refresourcenormalmap', 'y172=1'):
+        if want not in sets:
+            print(f'[CommandListSetTextures] has no {want}'); bad += 1
+    for name in ('CommandListClean', 'CommandListCleanTextures'):
+        if name.lower() not in lower:
+            print(f'[{name}] missing'); bad += 1
+    for name, want in MATERIAL.items():
+        keys = [s for s in secs.get(name, []) if s.split('=')[0].strip().lower() == 'vk_material_textures']
+        if len(keys) != 1 or keys[0].split('=', 1)[1].strip() != want:
+            print(f'[{name}]: vk_material_textures is not "{want}": {keys}'); bad += 1
+    for name in GONE:
+        if name.lower() in lower or name in vtext:
+            print(f'{name} is still in the vkini'); bad += 1
+    if re.search(r'(?im)^\s*if\s+dx12\b', vtext):
+        print('the vkini still has "if dx12"'); bad += 1
     print('problems:', bad)
     sys.exit(1 if bad else 0)
 

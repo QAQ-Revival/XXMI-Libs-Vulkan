@@ -2937,6 +2937,7 @@ const wchar_t *const ShaderRegexIniKeys[] = {
 	L"dx12_match_cb4_size", L"dx12_match_cb5_size", L"dx12_match_cb6_size", L"dx12_match_cb7_size",
 	L"dx12_match_cb8_size", L"dx12_match_cb9_size", L"dx12_match_cb10_size", L"dx12_match_cb11_size",
 	L"dx12_match_cb12_size", L"dx12_match_cb13_size", L"dx12_match_cb14_size", L"dx12_match_cb15_size",
+	L"vk_material_textures",
 	// L"type" =asm/hlsl? I'd rather not encourage autofixes on HLSL
 	//         shaders, because there is too much potential for trouble
 	NULL
@@ -2983,6 +2984,63 @@ static void parse_shader_regex_dx12_matches(const wchar_t *section, ShaderRegexG
 		}
 	}
 }
+
+// vk_material_textures = main|shadow diffuse=tN lightmap=tN normalmap=tN when=yN
+// (lightmap only for main), see ShaderRegexGroup::VkMaterialTextures
+static void parse_shader_regex_vk_material(const wchar_t *section, ShaderRegexGroup *regex_group)
+{
+	static const char *const roles[] = { "diffuse=t", "lightmap=t", "normalmap=t" };
+	ShaderRegexGroup::VkMaterialTextures material;
+	std::string setting;
+	bool bad = false, any = false;
+	unsigned value, i;
+	int len;
+
+	if (!GetIniStringAndLog(section, L"vk_material_textures", NULL, &setting))
+		return;
+	for (const std::string &word : split_string(&setting, ' ')) {
+		if (word.empty())
+			continue;
+		if (material.rule == material.NONE) {
+			if (word == "main")
+				material.rule = material.MAIN;
+			else if (word == "shadow")
+				material.rule = material.SHADOW;
+			else
+				bad = true;
+			continue;
+		}
+		for (i = 0; i < ARRAYSIZE(roles); i++) {
+			size_t prefix = strlen(roles[i]);
+			len = 0;
+			if (word.compare(0, prefix, roles[i]) || sscanf_s(word.c_str() + prefix, "%u%n", &value, &len) != 1
+			    || (size_t)len != word.size() - prefix)
+				continue;
+			if (value >= 128 || (i == 1 && material.rule != material.MAIN))
+				bad = true;
+			material.reg[i] = (int)value;
+			any = true;
+			break;
+		}
+		if (i < ARRAYSIZE(roles))
+			continue;
+		len = 0;
+		if (!word.compare(0, 5, "when=") && word.size() > 6 && strchr("xyzw", word[5])
+		    && sscanf_s(word.c_str() + 6, "%u%n", &value, &len) == 1 && (size_t)len == word.size() - 6) {
+			material.when_reg = (int)value;
+			material.when_component = (int)(strchr("xyzw", word[5]) - "xyzw");
+			continue;
+		}
+		bad = true;
+	}
+	if (bad || !any || material.when_reg < 0 || regex_group->filter_index == FLT_MAX) {
+		IniWarningW(L"vk_material_textures needs main or shadow, diffuse=tN, lightmap=tN (main only) or normalmap=tN, "
+			L"when=[xyzw]N and a filter_index: %S\n - [%ls]\n", setting.c_str(), section);
+		return;
+	}
+	regex_group->vk_material = material;
+}
+
 static bool parse_shader_regex_section_main(const std::wstring *section_id, ShaderRegexGroup *regex_group)
 {
 	std::string setting;
@@ -3001,6 +3059,7 @@ static bool parse_shader_regex_section_main(const std::wstring *section_id, Shad
 
 	regex_group->filter_index = GetIniFloat(section_id->c_str(), L"filter_index", FLT_MAX, NULL);
 	parse_shader_regex_dx12_matches(section_id->c_str(), regex_group);
+	parse_shader_regex_vk_material(section_id->c_str(), regex_group);
 
 	ParseCommandList(section_id->c_str(), &regex_group->command_list, &regex_group->post_command_list, ShaderRegexIniKeys);
 	return true;

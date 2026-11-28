@@ -234,6 +234,20 @@ public:
 	FuzzyMatch dx12_targets;
 	FuzzyMatch dx12_cb_bytes[16];
 
+	// vk_material_textures: of the pixel shaders of a Vulkan game with the
+	// group's filter_index, the registers past the shader's own where a mod
+	// sets textures that take the place of the game's textures of the
+	// material in a draw of the mod, while an IniParams component is not 0
+	// (as the patterns of RabbitFX read t70-t72 in D3D11 games). Which of
+	// the game's textures each takes the place of the draw path tells.
+	struct VkMaterialTextures {
+		enum Rule { NONE, MAIN, SHADOW } rule = NONE;
+		// Diffuse, light map, normal map: t register, -1 for none
+		int reg[3] = { -1, -1, -1 };
+		// IniParams register and component (0-3 for x-w)
+		int when_reg = -1, when_component = 0;
+	} vk_material;
+
 	// Of the lines it was made of: what a Vulkan shader it patched and that
 	// is kept on disk was patched by (vk/SpirvPatchCache.h)
 	uint32_t text_hash;

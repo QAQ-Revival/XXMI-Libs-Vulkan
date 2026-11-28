@@ -109,6 +109,11 @@ static struct {
 	// being brought, or it cannot be
 	unsigned patch_wanted, patch_drawn, patch_shader_pending, patch_pipeline_pending, patch_texture_pending, patch_impossible;
 	unsigned textures_made, textures_failed, textures_set, textures_shared;
+	// Textures a mod set at a register of vk_material_textures: put in place
+	// of the game's, left out as the shader has none for the role, not yet
+	// brought to the device; and the times what a shader's registers are
+	// taken for changed
+	unsigned material_put, material_no_slot, material_pending, material_changes;
 	unsigned apart_draws, textures_shown;
 	// Draws of mods that set a vertex shader of their own and no other, which
 	// the game's is drawn with, see mod_draw_possible
@@ -195,6 +200,10 @@ struct ShaderLayout {
 	ShaderBindings *declared;
 	// By Dx12ShaderStage, -1 if none
 	int stage;
+	// Of a pixel shader that vk_material_textures is for: what the registers
+	// of the mod were last put on, see material_slots. With the lock of
+	// dx12/Bridge.h held.
+	int material_roles[3] = { -2, -2, -2 };
 };
 
 // What a pipeline was created from, with everything it points at
@@ -6139,6 +6148,10 @@ struct Scope {
 	// With vk_dump_hashes: the hash the engine last took the index buffer of
 	// the draw by, 0 if it has not, see note_draw_place
 	uint32_t ib_hash;
+	// Which of the game's textures the registers of vk_material_textures
+	// take the place of, once a draw of a mod asked, see material_slots
+	bool material_known;
+	int material_roles[3];
 };
 
 // A draw of a mod, with the bindings that are not to be the game's
@@ -7619,6 +7632,226 @@ static void note_mod_texture(UINT i, const ShaderLayout *shader, const ShimView 
 		: set ? "set" : "not set");
 }
 
+// -----------------------------------------------------------------------------
+// The textures of a material, as vk_material_textures has them
+//
+// RabbitFX patches the pixel shaders of a D3D11 game to read the diffuse,
+// light map and normal map of a mod from t70, t71 and t72 in place of the
+// material's own, while y172 is not 0. A Vulkan game's shader is not patched
+// for that: in a draw of a mod, what the mod has set there is put on the
+// game's texture of the material each takes the place of, as the mod has it
+// at that draw. A mod that sets one, or sets back what it had or nothing,
+// has that draw and the next as it says then, whether RabbitFX's command
+// lists set it or the mod itself.
+
+typedef ShaderRegexGroup::VkMaterialTextures MaterialTextures;
+enum { MATERIAL_DIFFUSE, MATERIAL_LIGHT_MAP, MATERIAL_NORMAL_MAP, MATERIAL_ROLES };
+static const char *const material_role_names[MATERIAL_ROLES] = { "diffuse", "light map", "normal map" };
+// By the filter_index of the groups that have it, see patching_reloaded
+static std::vector<std::pair<float, MaterialTextures>> material_groups;
+
+static const MaterialTextures* material_textures_of(UINT64 ps)
+{
+	if (material_groups.empty() || !ps)
+		return NULL;
+	auto found = lookup_shaderoverride(ps);
+	if (found == G->mShaderOverrideMap.end())
+		return NULL;
+	for (const auto &group : material_groups) {
+		if (group.first == found->second.filter_index)
+			return &group.second;
+	}
+	return NULL;
+}
+
+// The format of the game's texture at a view of the pixel shader as the
+// rule of the material goes by: -1 if not known
+static int material_format(UINT v)
+{
+	DXGI_FORMAT format = VkScopeOriginalPixelFormat(v);
+
+	return format != DXGI_FORMAT_UNKNOWN ? (int)format : -1;
+}
+
+static bool material_srgb(int format)
+{
+	switch (format) {
+	case DXGI_FORMAT_BC7_UNORM_SRGB:
+	case DXGI_FORMAT_BC1_UNORM_SRGB:
+	case DXGI_FORMAT_BC2_UNORM_SRGB:
+	case DXGI_FORMAT_BC3_UNORM_SRGB:
+	case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+	case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+		return true;
+	}
+	return false;
+}
+
+// For the report, with vk_dump_hashes: what the draw is of
+static std::string material_draw_place()
+{
+	const std::string overrides = texture_overrides_of_draw(scope->ib_hash, scope->first, scope->count);
+	const wchar_t *command = Profiling::Spike::command_line;
+	char text[160];
+
+	_snprintf_s(text, _TRUNCATE, "ib %08x first index %u, %u indices, texture_overrides=", scope->ib_hash, scope->first, scope->count);
+	return text + (overrides.empty() ? std::string("-") : clipped(overrides, 260))
+		+ (command && *command ? " command=" + clipped(to_utf8(command), 200) : std::string());
+}
+
+// Which of the game's textures of the material of the draw's pixel shader the
+// registers of the mod take the place of, -1 for none: the textures of
+// descriptor set 1 among the first eight the code samples, in that order, by
+// their formats. The first BC5 is the normal map. Main: the first other one
+// is the diffuse, after it the first BC7 (linear) the light map, and without a
+// BC5 the second BC7 the normal map. Shadow (diffuse and normal map only): the
+// first sRGB one is the diffuse, else the first other one. Once a scope.
+static const int* material_slots(const MaterialTextures *material, ShaderLayout *shader)
+{
+	static const size_t SAMPLED = 8;
+	static unsigned noted;
+	int *roles = scope->material_roles;
+	int spare = -1, other = -1, format;
+	std::string seen;
+	char part[96], there[96];
+	size_t n;
+	UINT v;
+
+	if (scope->material_known)
+		return roles;
+	scope->material_known = true;
+	roles[MATERIAL_DIFFUSE] = roles[MATERIAL_LIGHT_MAP] = roles[MATERIAL_NORMAL_MAP] = -1;
+
+	for (n = 0; n < shader->sampled.size() && n < SAMPLED; n++) {
+		v = shader->sampled[n];
+		if (v >= shader->views.size() || shader->views[v].set != 1 || view_dimension(&shader->views[v]) != D3D_SRV_DIMENSION_TEXTURE2D)
+			continue;
+		format = material_format(v);
+		if (G->vk_dump_hashes) {
+			describe_game_view(&shader->views[v], there, sizeof(there));
+			_snprintf_s(part, _TRUNCATE, " t%u:%s", v, there);
+			seen += part;
+		}
+
+		if (format == DXGI_FORMAT_BC5_UNORM) {
+			if (roles[MATERIAL_NORMAL_MAP] < 0)
+				roles[MATERIAL_NORMAL_MAP] = (int)v;
+		} else if (material->rule == material->MAIN) {
+			if (roles[MATERIAL_DIFFUSE] < 0)
+				roles[MATERIAL_DIFFUSE] = (int)v;
+			else if (format == DXGI_FORMAT_BC7_UNORM) {
+				if (roles[MATERIAL_LIGHT_MAP] < 0)
+					roles[MATERIAL_LIGHT_MAP] = (int)v;
+				else if (spare < 0)
+					spare = (int)v;
+			}
+		} else {
+			if (other < 0)
+				other = (int)v;
+			if (roles[MATERIAL_DIFFUSE] < 0 && material_srgb(format))
+				roles[MATERIAL_DIFFUSE] = (int)v;
+		}
+	}
+	if (material->rule == material->MAIN) {
+		if (roles[MATERIAL_NORMAL_MAP] < 0)
+			roles[MATERIAL_NORMAL_MAP] = spare;
+	} else {
+		roles[MATERIAL_LIGHT_MAP] = -1;
+		if (roles[MATERIAL_DIFFUSE] < 0)
+			roles[MATERIAL_DIFFUSE] = other;
+	}
+
+	const bool changed = memcmp(roles, shader->material_roles, sizeof(shader->material_roles)) != 0;
+	const bool first = shader->material_roles[0] == -2;
+	if (changed && !first)
+		stats.material_changes++;
+	if (changed)
+		memcpy(shader->material_roles, roles, sizeof(shader->material_roles));
+	if (!G->vk_dump_hashes)
+		return roles;
+
+	const UINT64 hash = scope->state.pipeline->shaders[DX12_STAGE_PS];
+	if (changed && noted < 600) {
+		std::string text;
+		noted++;
+		for (int r = 0; r < MATERIAL_ROLES; r++) {
+			if (material->reg[r] < 0)
+				continue;
+			_snprintf_s(part, _TRUNCATE, roles[r] >= 0 ? "%s t%d -> t%d" : "%s t%d -> none", text.empty() ? "" : ",",
+				material->reg[r], roles[r]);
+			text += part;
+		}
+		VkDumpNote("Mods: material textures of %016llx (%s, frame %u)%s:%s; sampled of set 1:%s; %s\n", hash,
+			material->rule == material->MAIN ? "main" : "shadow", mods_frame, first ? "" : ", changed", text.c_str(),
+			seen.empty() ? " none" : seen.c_str(), material_draw_place().c_str());
+	}
+	return roles;
+}
+
+// What collect_replaced puts in place of the game's textures of the material
+// for the registers of vk_material_textures the mod has set, by bit of the
+// register it was set at and of the one it is put on
+static bool material_replaced(const ShimStageState *state, ShaderLayout *shader, Replaced *replaced, UINT *count,
+		UINT taken[], UINT put[])
+{
+	const ID3D11ShaderResourceView *ini_params = dx12_shim->hacker_device->mIniResourceView;
+	const MaterialTextures *material = material_textures_of(scope->state.pipeline->shaders[DX12_STAGE_PS]);
+	const int *roles = NULL;
+	float when;
+	int r, reg, slot;
+
+	if (!material)
+		return false;
+	for (r = 0; r < MATERIAL_ROLES; r++) {
+		reg = material->reg[r];
+		if (reg >= 0 && (UINT)reg >= shader->views.size() && (state->srv_mask[reg / 32] & 1u << reg % 32) && state->srvs[reg] != ini_params)
+			break;
+	}
+	if (r == MATERIAL_ROLES)
+		return false;
+	// As a D3D11 shader RabbitFX patched does: not while that is 0
+	if ((size_t)material->when_reg >= G->iniParams.size())
+		return false;
+	const DirectX::XMFLOAT4 &param = G->iniParams[material->when_reg];
+	when = material->when_component == 0 ? param.x : material->when_component == 1 ? param.y
+		: material->when_component == 2 ? param.z : param.w;
+	if (when == 0)
+		return false;
+
+	for (r = 0; r < MATERIAL_ROLES; r++) {
+		ShimView *view;
+
+		reg = material->reg[r];
+		if (reg < 0 || (UINT)reg < shader->views.size() || !(state->srv_mask[reg / 32] & 1u << reg % 32) || state->srvs[reg] == ini_params)
+			continue;
+		taken[reg / 32] |= 1u << reg % 32;
+		if (!roles)
+			roles = material_slots(material, shader);
+		slot = roles[r];
+		view = ShimViewOf(state->srvs[reg]);
+		if (slot < 0 || (UINT)slot >= SHIM_SRV_SLOTS || shader->views[slot].kind != SPIRV_TEXTURE || !view) {
+			stats.material_no_slot++;
+			continue;
+		}
+		if (*count == MAX_REPLACED || (put[slot / 32] & 1u << slot % 32))
+			continue;
+		replaced[*count].view = bring_texture(view, &shader->views[slot]);
+		if (G->vk_dump_hashes)
+			note_mod_texture((UINT)slot, shader, view, replaced[*count].view != VK_NULL_HANDLE);
+		if (!replaced[*count].view) {
+			// The slot is as it would be without
+			stats.material_pending++;
+			continue;
+		}
+		stats.textures_set++;
+		stats.material_put++;
+		put[slot / 32] |= 1u << slot % 32;
+		replaced[(*count)++].slot = &shader->views[slot];
+	}
+	return true;
+}
+
 // What the mod has set for the stages before the pixel shader goes with its
 // mesh: the bones of a skeleton it put together itself, say, which its
 // vertices name by their place in that. Drawn with the game's instead, such a
@@ -7679,8 +7912,16 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 				note_game_views(shader);
 		}
 
+		// The registers of vk_material_textures the mod has set, and the
+		// textures of the game's they were put in place of, which they take
+		// before what the mod set there itself (as on D3D11, where the
+		// shader reads those registers instead)
+		UINT material_taken[ARRAYSIZE(state->srv_mask)] = {}, material_put[ARRAYSIZE(state->srv_mask)] = {};
+		if (stage == DX12_STAGE_PS && shader)
+			material_replaced(state, game->pipeline->layouts[stage], replaced, count, material_taken, material_put);
+
 		for (word = 0; shader && word < ARRAYSIZE(state->srv_mask); word++) {
-			for (srvs = state->srv_mask[word]; _BitScanForward(&slot, srvs); srvs &= srvs - 1) {
+			for (srvs = state->srv_mask[word] & ~material_taken[word] & ~material_put[word]; _BitScanForward(&slot, srvs); srvs &= srvs - 1) {
 				ShimView *view;
 
 				i = word * 32 + slot;
@@ -7690,7 +7931,7 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 				if (stage == DX12_STAGE_PS) {
 					view = ShimViewOf(state->srvs[i]);
 					if (i >= shader->views.size() || shader->views[i].kind != SPIRV_TEXTURE || !view || *count == MAX_REPLACED) {
-						if (G->vk_dump_hashes && i < 64)
+						if (G->vk_dump_hashes)
 							note_mod_texture(i, shader, view, false);
 						continue;
 					}
@@ -8631,6 +8872,12 @@ static void patching_reloaded()
 {
 	retire_patching();
 
+	material_groups.clear();
+	for (const auto &entry : shader_regex_groups) {
+		if (entry.second.vk_material.rule != MaterialTextures::NONE)
+			material_groups.emplace_back(entry.second.filter_index, entry.second.vk_material);
+	}
+
 	patching.read = true;
 	patching.any = false;
 	patching.declarations.clear();
@@ -9051,6 +9298,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	opened.first = first;
 	opened.vertex_offset = vertex_offset;
 	opened.ib_hash = 0;
+	opened.material_known = false;
 	mod_draws.clear();
 	scope = &opened;
 	Dx12OpenForeignScope();
@@ -9246,6 +9494,10 @@ static void report()
 		image_blocks.size(), stats.apart_draws, stats.textures_shown, (int)images_hashed, (int)images_not_mapped,
 		(int)images_mapped_here.done, (long long)(images_mapped_here.bytes >> 20), images_mapped_here.ticks * 1000.0 / frequency.QuadPart,
 		images_mapped_here.longest * 1000.0 / frequency.QuadPart, (int)images_mapped_here.refused);
+	if (!material_groups.empty())
+		VkDumpNote("  Textures of materials (vk_material_textures): %u put in place of the game's, %u left out as the shader has none "
+			"for the role, %u not brought yet; what a shader's registers are put on changed %u times\n", stats.material_put,
+			stats.material_no_slot, stats.material_pending, stats.material_changes);
 	VkDeviceSize buffer_bytes = 0, buffer_taken = 0, image_bytes = 0, image_taken = 0, transient_bytes = 0;
 	for (const MirrorBlock *block : mirror_blocks) {
 		buffer_bytes += block->size;
