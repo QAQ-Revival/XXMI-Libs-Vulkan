@@ -29,6 +29,15 @@ for name in "${names[@]}"; do
 		notes_are='the mod draws with a shader of its own'
 		report_has=("Mod draw not made x[1-9][0-9]*: reason=the mod draws with a shader of its own \| ib=f9cebfae first_index=0 index_count=6 .*texture_overrides=\[TextureOverride.Test.ModularOwnVSNull.HarnessBody\]")
 		;;
+	test_modular_vbregion)
+		# The hash of the region of the game's vb2 (4 vertices from the base vertex of 5, 48 bytes of a stream
+		# bound at an offset, which makes 1056768 from the start of the buffer) is taken, and found as it was
+		# in the frames after the first. The report has what the mod can set against its LODIdentity.ini
+		frames=310
+		report_has=("Mods: vb2 region hash 6b2f42af, a stride of 12, 48 bytes from 1056768 of the buffer, of a draw of the index buffer region hash f9cebfae"
+			"Regions of vertex buffers of the game hashed for mods: hashed [1-9][0-9]*, found as they were [1-9][0-9]*, not mapped 0"
+			"Mods: the index buffer region hash f9cebfae \(first index 0, 6 indices\) is drawn with vb0 stride 16, vb1 stride 16, vb2 stride 12, for \[TextureOverride.Test.ModularVbRegion.HarnessBody\]")
+		;;
 	test_modular_nativevb|test_modular_nativevb_map2)
 		# The game's vertex buffer is shown, read for the copy, and drawn with again once the
 		# mod has put it back

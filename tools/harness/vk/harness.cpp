@@ -9,7 +9,7 @@
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay]] [--reload 1|2|3] [--profile]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--cbring N] [--modular [--modular-vs file]] [--bigpool]
+//               [--frames N [--min-seconds N]] [--cbring N] [--modular [--modular-vs file] [--vertex-offset N]] [--bigpool]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
@@ -206,6 +206,11 @@ int main(int argc, char **argv)
 	// --modular-vs <file>: the vertex shader of --modular, which has to take the same streams and
 	// have its blocks and buffers in the same places (modular_cbsize.vert does)
 	const char *modular_vs_file = "modular_vs.spv";
+	// --vertex-offset <N>: the draw of --modular has a base vertex of N, and the streams are bound
+	// N vertices before where the vertices are, so that it draws the same. The 48 bytes of the
+	// stream of bone indices are then (n * 7 + 3) & 255, which no shader makes anything of, for a
+	// hash of the region of the draw to be taken of (make_modular.py has it).
+	int vertex_offset = 0;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -254,6 +259,8 @@ int main(int argc, char **argv)
 			modular = pool_path = true;
 		else if (!strcmp(argv[i], "--modular-vs") && i + 1 < argc)
 			modular_vs_file = argv[++i];
+		else if (!strcmp(argv[i], "--vertex-offset") && i + 1 < argc)
+			vertex_offset = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -1213,6 +1220,10 @@ int main(int argc, char **argv)
 			memcpy((char*)pool_mapped + MODULAR_STREAMS + 4096 + n * 16, vertices[n].color, 16);
 		}
 		memset((char*)pool_mapped + MODULAR_STREAMS + 8192, 0, 48);
+		if (vertex_offset) {
+			for (int n = 0; n < 48; n++)
+				((unsigned char*)pool_mapped)[MODULAR_STREAMS + 8192 + n] = (unsigned char)(n * 7 + 3);
+		}
 		if (unmapped || map2 || gpufilled) {
 			VkDeviceMemory positions_memory;
 			char positions[64] = {};
@@ -1444,7 +1455,8 @@ int main(int argc, char **argv)
 		vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modular ? modular_layout : layout, 0, 2, descriptor_sets, 1, &constants_offset);
 		if (modular) {
 			VkBuffer streams[3] = { modular_positions, pool_buffer, pool_buffer };
-			VkDeviceSize stream_offsets[3] = { modular_positions_offset, MODULAR_STREAMS + 4096, MODULAR_STREAMS + 8192 };
+			VkDeviceSize stream_offsets[3] = { modular_positions_offset - 16 * vertex_offset, MODULAR_STREAMS + 4096 - 16 * vertex_offset,
+				MODULAR_STREAMS + 8192 - 12 * vertex_offset };
 			vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modular_layout, 2, 1, &modular_set, 1, &modular_instance_offset);
 			vk.CmdBindVertexBuffers(cmd, 0, 3, streams, stream_offsets);
 			vk.CmdBindIndexBuffer(cmd, pool_buffer, pool_ib, VK_INDEX_TYPE_UINT16);
@@ -1456,7 +1468,7 @@ int main(int argc, char **argv)
 			vk.CmdBindIndexBuffer(cmd, ib, 0, VK_INDEX_TYPE_UINT16);
 		}
 		for (int n = 0; n < draws; n++)
-			vk.CmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+			vk.CmdDrawIndexed(cmd, 6, 1, 0, modular ? vertex_offset : 0, 0);
 		vk.CmdEndRenderPass(cmd);
 		if (last) {
 			VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };

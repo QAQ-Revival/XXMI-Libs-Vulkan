@@ -67,3 +67,31 @@ write('menu_icon.buf', png(16, 16, (255, 255, 0, 128)))
 write('synth_container.buf', png(64, 64, (0, 0, 0, 255)))
 write('synth_a.buf', png(16, 16, (200, 40, 40, 255)))
 write('synth_b.buf', png(16, 16, (40, 40, 200, 255)))
+
+
+def crc32c(data):
+    # What the DLL takes the hash of a region of a buffer by (crc32c_hw with a seed of 0)
+    crc = 0xffffffff
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return ~crc & 0xffffffff
+
+
+# The region of the vertex stream of bone indices (stride 12) of the game's draw of 6 indices that
+# a D3D11 hash is of: from the vertex the draw starts at, for (3 * indices + 10) / 20 + 3 vertices,
+# which here are the 4 vertices that there are. With --vertex-offset (harness.cpp) its bytes are
+# (n * 7 + 3) & 255, and test_modular_vbregion.ini has the hash of them in its sections.
+region = bytes((n * 7 + 3) & 255 for n in range(12 * ((3 * 6 + 10) // 20 + 3)))
+assert len(region) == 48
+region_hash = '%08x' % crc32c(region)
+assert crc32c(struct.pack('<6H', 0, 1, 2, 0, 2, 3)) == 0xf9cebfae
+ini = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'case', 'tests', 'test_modular_vbregion.ini')
+if os.path.exists(ini):
+    with open(ini) as f:
+        text = f.read()
+    other_hash = '%08x' % (int(region_hash, 16) ^ 1)
+    assert 'hash = ' + region_hash in text and 'hash = ' + other_hash in text, (
+        'test_modular_vbregion.ini has not the hash %s of the region and %s' % (region_hash, other_hash))
+print('the hash of the region of vb2 in test_modular_vbregion: ' + region_hash)
