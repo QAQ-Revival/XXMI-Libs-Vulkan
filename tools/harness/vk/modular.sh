@@ -46,11 +46,18 @@ for name in "${names[@]}"; do
 			"made with what it bound: [1-9][0-9]*, of which 0 could not be"
 			"Mods: the game's draw \(ib f9cebfae first index 0, 6 indices, frame [0-9]+\) is made with what a mod bound for it, which neither draws nor skips it: texture_overrides=\[TextureOverride.Mods.test.ini.HarnessRegion\]")
 		;;
-	test_modular_bindonly_cs|test_modular_bindonly_none)
-		# Nothing the game's draw is made with is the mod's: the game's, as it is
+	test_modular_bindonly_cs|test_modular_bindonly_none|test_modular_bindonly_region)
+		# Nothing the game's draw is made with is the mod's: the game's, as it is. Also where the
+		# mod binds the game's constant buffer again with a range of all of it
 		frames=310
 		report_has=("the engine saw [1-9][0-9]* draws and skipped 0, mods drew 0 times"
 			"made with what it bound: 0, of which 0 could not be")
+		;;
+	test_modular_bindonly_part)
+		# A range of part of it is another buffer than the game's
+		frames=310
+		report_has=("the engine saw [0-9]+ draws and skipped ([1-9][0-9]*), mods drew \1 times of which 0 could not be made"
+			"made with what it bound: [1-9][0-9]*, of which 0 could not be")
 		;;
 	test_modular_bindonly_two)
 		# The draw of the second section has the first's texture, and is the only one

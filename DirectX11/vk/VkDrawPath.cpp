@@ -7911,6 +7911,19 @@ static bool material_replaced(const ShimStageState *state, ShaderLayout *shader,
 	return true;
 }
 
+// Whether a constant buffer a mod has set at a slot is the game's own there,
+// set again: the buffer the engine was given for it (VkScopeConstantBuffer), all
+// of it, as a mod does that puts back what it saved, with a range from the start
+// that reaches the end of it (->Region(0, its size)) or without one
+static bool game_constants_again(const ShimStageState *state, int stage, unsigned long slot)
+{
+	const ShimBuffer *buffer = static_cast<const ShimBuffer*>(state->cbs[slot]);
+
+	if (!(scope->cbs_asked[stage] & 1u << slot) || state->cbs[slot] != scope->cbs[stage][slot] || state->cb_first[slot])
+		return false;
+	return !state->cb_count[slot] || !buffer || (UINT64)state->cb_count[slot] * 16 >= buffer->mDesc.ByteWidth;
+}
+
 // What the mod has set for the stages before the pixel shader goes with its
 // mesh: the bones of a skeleton it put together itself, say, which its
 // vertices name by their place in that. Drawn with the game's instead, such a
@@ -7937,8 +7950,7 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 			bool taken = false;
 
 			// The game's own, set again by the mod
-			if ((scope->cbs_asked[stage] & 1u << slot) && state->cbs[slot] == scope->cbs[stage][slot]
-			    && !state->cb_first[slot] && !state->cb_count[slot])
+			if (game_constants_again(state, stage, slot))
 				continue;
 			// Nothing reads it
 			if (!shader || slot >= shader->cbs.size() || !shader->cbs[slot].bytes)
@@ -9181,8 +9193,7 @@ static bool mod_binds_for_game_draw(const ShimState *mod)
 		if (!shader)
 			continue;
 		for (bits = state->cb_mask; _BitScanForward(&slot, bits); bits &= bits - 1) {
-			if ((scope->cbs_asked[stage] & 1u << slot) && state->cbs[slot] == scope->cbs[stage][slot]
-			    && !state->cb_first[slot] && !state->cb_count[slot])
+			if (game_constants_again(state, stage, slot))
 				continue;
 			if (slot < shader->cbs.size() && shader->cbs[slot].bytes)
 				return true;
