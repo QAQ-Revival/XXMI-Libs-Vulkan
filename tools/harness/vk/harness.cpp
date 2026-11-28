@@ -166,6 +166,10 @@ int main(int argc, char **argv)
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
 	// the copy to the texture; the CPU never maps it
 	bool gpufilled = false;
+	// With --modular, each of the three also has the positions of the draw in
+	// a buffer of their own, filled that way: through memory unmapped before
+	// the first frame, mapped with vkMapMemory2KHR, or by the GPU into memory
+	// the CPU never maps
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
@@ -1171,6 +1175,9 @@ int main(int argc, char **argv)
 	VkPipeline modular_pipeline = VK_NULL_HANDLE;
 	VkPipelineLayout modular_layout = VK_NULL_HANDLE;
 	VkDescriptorSet modular_set = VK_NULL_HANDLE;
+	// Where the positions are, see --unmapped
+	VkBuffer modular_positions = pool_buffer;
+	VkDeviceSize modular_positions_offset = MODULAR_STREAMS;
 	if (modular) {
 		VkShaderModule modular_vs, modular_ps;
 		VkDescriptorSetLayoutBinding instance_binding = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT };
@@ -1191,6 +1198,45 @@ int main(int argc, char **argv)
 			memcpy((char*)pool_mapped + MODULAR_STREAMS + 4096 + n * 16, vertices[n].color, 16);
 		}
 		memset((char*)pool_mapped + MODULAR_STREAMS + 8192, 0, 48);
+		if (unmapped || map2 || gpufilled) {
+			VkDeviceMemory positions_memory;
+			char positions[64] = {};
+			void *at;
+
+			for (int n = 0; n < 4; n++)
+				memcpy(positions + n * 16, vertices[n].pos, 12);
+			// 256 bytes in, which is the offset of the binding
+			modular_positions_offset = 256;
+			modular_positions = make_buffer(4096, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | (gpufilled ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
+				gpufilled ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+				&positions_memory);
+			if (gpufilled) {
+				VkDeviceMemory source_memory;
+				VkBuffer source = make_buffer(4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &source_memory);
+				VkBufferCopy fill = { 256, 256, sizeof(positions) };
+
+				CHECK(vk.MapMemory(device, source_memory, 0, VK_WHOLE_SIZE, 0, &at));
+				memcpy((char*)at + 256, positions, sizeof(positions));
+				CHECK(vk.BeginCommandBuffer(cmd, &begin));
+				vk.CmdCopyBuffer(cmd, source, modular_positions, 1, &fill);
+				CHECK(vk.EndCommandBuffer(cmd));
+				CHECK(vk.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+				CHECK(vk.QueueWaitIdle(queue));
+			} else if (map2) {
+				PFN_vkMapMemory2KHR map_memory2 = (PFN_vkMapMemory2KHR)vk.GetDeviceProcAddr(device, "vkMapMemory2KHR");
+				VkMemoryMapInfoKHR map_info = { VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR };
+
+				map_info.memory = positions_memory;
+				map_info.size = VK_WHOLE_SIZE;
+				CHECK(map_memory2(device, &map_info, &at));
+				memcpy((char*)at + 256, positions, sizeof(positions));
+			} else {
+				CHECK(vk.MapMemory(device, positions_memory, 0, VK_WHOLE_SIZE, 0, &at));
+				memcpy((char*)at + 256, positions, sizeof(positions));
+				vk.UnmapMemory(device, positions_memory);
+			}
+		}
 		// The instance the game draws is the second of its block: bones from the third on,
 		// no placement, and a colour no vertex shader reads, for the mods to find
 		memset((char*)pool_mapped + MODULAR_INSTANCES, 0, 2 * 65536);
@@ -1378,8 +1424,8 @@ int main(int argc, char **argv)
 		vk.CmdSetScissor(cmd, 0, 1, &scissor);
 		vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modular ? modular_layout : layout, 0, 2, descriptor_sets, 1, &constants_offset);
 		if (modular) {
-			VkBuffer streams[3] = { pool_buffer, pool_buffer, pool_buffer };
-			VkDeviceSize stream_offsets[3] = { MODULAR_STREAMS, MODULAR_STREAMS + 4096, MODULAR_STREAMS + 8192 };
+			VkBuffer streams[3] = { modular_positions, pool_buffer, pool_buffer };
+			VkDeviceSize stream_offsets[3] = { modular_positions_offset, MODULAR_STREAMS + 4096, MODULAR_STREAMS + 8192 };
 			vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, modular_layout, 2, 1, &modular_set, 1, &modular_instance_offset);
 			vk.CmdBindVertexBuffers(cmd, 0, 3, streams, stream_offsets);
 			vk.CmdBindIndexBuffer(cmd, pool_buffer, pool_ib, VK_INDEX_TYPE_UINT16);

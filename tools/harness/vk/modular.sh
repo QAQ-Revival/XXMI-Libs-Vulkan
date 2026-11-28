@@ -29,6 +29,17 @@ for name in "${names[@]}"; do
 		notes_are='the mod draws with a shader of its own'
 		report_has=("Mod draw not made x[1-9][0-9]*: reason=the mod draws with a shader of its own \| ib=f9cebfae first_index=0 index_count=6 .*texture_overrides=\[TextureOverride.Test.ModularOwnVSNull.HarnessBody\]")
 		;;
+	test_modular_nativevb|test_modular_nativevb_map2)
+		# The game's vertex buffer is shown, and drawn with again once the mod has put it back
+		frames=310
+		report_has=("Vertex buffers of the game: shown [1-9][0-9]* times, not shown 0; set again by draws of mods [1-9]")
+		;;
+	test_modular_nativevb_unmapped|test_modular_nativevb_gpufilled)
+		# It is not, and the report says why and where
+		frames=310
+		report_has=("Mods: vb0 is a vertex buffer with a stride of 16, .*NOT SHOWN: the game does not have the memory of the buffer mapped"
+			"Vertex buffer not shown x[1-9][0-9]*: reason=vb0 the game does not have the memory of the buffer mapped \| ib=f9cebfae first_index=0 index_count=6 .*texture_overrides=\[TextureOverride.Test.ModularNativeVB.HarnessBody\]")
+		;;
 	esac
 	[ "${CHECK_FRAMES:-60}" -gt "$frames" ] && frames=${CHECK_FRAMES}
 	cp "../case/tests/$name.ini" Mods/test.ini || { echo "no $name"; ok=0; continue; }
@@ -51,7 +62,7 @@ for name in "${names[@]}"; do
 		echo "pass  $name: $picture"
 	else
 		echo "FAIL  $name${bad}: $picture"
-		grep '^\*\*\*\|^Mods: a mod.s vertex shader\|^  Mod draw not made\|^  Draws of mods' vk_report.txt 2>/dev/null | cut -c1-300 | sed 's/^/        /'
+		grep '^\*\*\*\|^Mods: a mod.s vertex shader\|^  Mod draw not made\|^  Draws of mods\|^Mods: vb[0-9]\|^  Vertex buffer' vk_report.txt 2>/dev/null | cut -c1-300 | sed 's/^/        /'
 		ok=0
 	fi
 done
