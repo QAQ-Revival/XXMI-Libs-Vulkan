@@ -9171,7 +9171,10 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 // Whether a draw of a mod made with what the mod has bound now would be other
 // than the game's draw: what bind_for_mod, collect_replaced and patch_for_mod
 // would put in place of the game's, leaving out what they leave out and what
-// is the game's own set again, as by a mod that puts back what it saved
+// is the game's own set again, as by a mod that puts back what it saved. Not
+// where the draw of a mod cannot be made at all, with a shader of its own for
+// any stage but the vertex shader: the game's is the draw then, and there is
+// nothing to try.
 static bool mod_binds_for_game_draw(const ShimState *mod)
 {
 	const ID3D11ShaderResourceView *ini_params = dx12_shim->hacker_device->mIniResourceView;
@@ -9189,7 +9192,7 @@ static bool mod_binds_for_game_draw(const ShimState *mod)
 			continue;
 		// A vertex shader alone is left out, any other gives the draw up
 		if ((state->shader || state->shader_unbound) && !(stage == DX12_STAGE_VS && state->shader && !state->shader_unbound))
-			return true;
+			return false;
 		if (!shader)
 			continue;
 		for (bits = state->cb_mask; _BitScanForward(&slot, bits); bits &= bits - 1) {
