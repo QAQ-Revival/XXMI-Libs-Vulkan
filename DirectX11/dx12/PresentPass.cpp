@@ -464,6 +464,7 @@ static void boundary_pass(uint64_t ticks)
 		custom_resource_undo_log = &snapshot.resources;
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
 			&snapshot.pre, CommandListPass::BOUNDARY);
+		PublishActivityChannel();
 		if (!by_submission)
 			G->frame_no++;
 		snapshot.post = command_list_frame();
