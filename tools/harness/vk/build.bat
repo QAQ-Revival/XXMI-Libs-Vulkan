@@ -13,5 +13,5 @@ set "glslang=%VULKAN_SDK%\Bin\glslangValidator.exe"
 "%glslang%" -V -S frag -o bin\efmi_ps.spv efmi.frag >nul || exit /b 1
 "%glslang%" -V -S vert -o bin\modular_vs.spv modular.vert >nul || exit /b 1
 "%glslang%" -V -S vert -o bin\modular_cbsize_vs.spv modular_cbsize.vert >nul || exit /b 1
-for %%s in (main_v2 main_v4 shadow_v2 material) do "%glslang%" -V -S frag -o bin\rabbitfx_%%s.spv rabbitfx\%%s.frag >nul || exit /b 1
+for %%s in (main_v2 main_v4 shadow_v2 material dither_v2) do "%glslang%" -V -S frag -o bin\rabbitfx_%%s.spv rabbitfx\%%s.frag >nul || exit /b 1
 cl /nologo /std:c++23 /Zc:__cplusplus /O2 /EHsc /W3 /Zi /I..\..\..\Vulkan-Headers\include /Fe:bin\harness.exe /Fo:bin\ /Fd:bin\harness.pdb harness.cpp user32.lib

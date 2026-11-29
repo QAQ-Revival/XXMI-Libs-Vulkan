@@ -26,10 +26,14 @@ COMMANDS = r'''
 ;   SetTextures or by a mod itself, take the place of the game's own textures
 ;   of the material in a draw of a mod: vk_material_textures of those two
 ;   groups says so, and the Vulkan DLL finds which of the game's they are for.
-; - Glow / HSV / brightness (t60) and the FX cutout (t61) are SPIR-V patches.
-; Not on Vulkan yet: censor (w172, no modular mod uses it); RainMap (t74) and
-; DiscardMap (t73), which need the game's SPIR-V to tell their slots apart; the
-; one-output shadow patterns (SimpleShadow, SimpleHairShadow, LOD outline etc.).
+; - Glow / HSV / brightness (t60), the FX cutout (t61) and the censor (w172) are
+;   SPIR-V patches. They are in the draws of mods only: the Vulkan DLL never
+;   makes a draw of the game's own with a patched shader, so what no mod draws
+;   still fades with the censor off.
+; Not on Vulkan yet: RainMap (t74) and DiscardMap (t73), which need the game's
+; SPIR-V to tell their slots apart; the one-output shadow patterns
+; (SimpleShadow, SimpleHairShadow etc.), but for the censor, which is for any
+; pixel shader that discards by the noise.
 
 ; Which of the game's pixel shaders are Main and which of the shadow family, by
 ; their colour outputs as the Vulkan DLL declares them (DX11 ShaderCache of
@@ -298,8 +302,50 @@ OpReturn\\n
 '''
 
 
+CENSOR = r'''
+; Censor (w172): the game fades a character out by discarding pixels by a noise
+; of the pixel's place, fract(52.9829 * fract(dot(place, ...))). With w172 not
+; 0 that discard is left out (DX11: "if_z ${ini}.w" around ${discard} of Main,
+; the shadows and the LOD patterns). In the game's SPIR-V the discard is the
+; first test for less than 0 after that product that leads to OpKill, with
+; nothing but values made in between; a shader that fades by its alpha instead
+; has none and is left as it is. The group declares no texture, so every draw
+; of a mod whose pixel shader a group of this file patches is made with the
+; patched one, whatever the mod has set.
+[ShaderRegexRabbitFXCensorVulkan]
+shader_model = ps_5_0
+temps = c0 c172 f0 was cip cini cw coff
+
+[ShaderRegexRabbitFXCensorVulkan.InsertDeclarations]
+dcl_resource_texture1d (float,float,float,float) t120
+
+[ShaderRegexRabbitFXCensorVulkan.SpirvPatternA]
+^@zz_globals$
+
+[ShaderRegexRabbitFXCensorVulkan.SpirvPatternA.Replace]
+${c0} = OpConstant %zz_int 0\n
+${c172} = OpConstant %zz_int 172\n
+${f0} = OpConstant %zz_float 0\n
+@zz_globals
+
+[ShaderRegexRabbitFXCensorVulkan.SpirvPatternB]
+(?s)\A(?=.*?^(?<k52>%\d+) = OpConstant %zz_float 52\.98\d*$)
+(?<prefix>.*?^%\d+ = OpFMul %zz_float (?:\k<k52> %\d+|%\d+ \k<k52>)\n(?:%\d+ = (?!OpLabel)[^\n]*\n){1,40}?)
+(?<cond>%\d+) = OpFOrdLessThan %zz_bool (?<val>%\d+) (?<zero>%\d+)\n
+(?=OpSelectionMerge (?<merge>%\d+) None\nOpBranchConditional \k<cond> (?<kill>%\d+) \k<merge>\n\k<kill> = OpLabel\nOpKill\n)
+
+[ShaderRegexRabbitFXCensorVulkan.SpirvPatternB.Replace]
+${prefix}${was} = OpFOrdLessThan %zz_bool ${val} ${zero}\n
+${cip} = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${c0} ${c172}\n
+${cini} = OpLoad %zz_v4float ${cip}\n
+${cw} = OpCompositeExtract %zz_float ${cini} 3\n
+${coff} = OpFOrdEqual %zz_bool ${cw} ${f0}\n
+${cond} = OpLogicalAnd %zz_bool ${was} ${coff}\n
+'''
+
+
 def vulkan_part():
-    text = COMMANDS
+    text = COMMANDS + CENSOR
     for w in ('V2', 'V4'):
         text += cutout_group(w)
     for w in ('V2', 'V4'):

@@ -122,6 +122,12 @@ CASES = {
     # Only t70 and y172 set for the game's draw, which the mod neither draws nor skips: the game's
     # mesh with the mod's diffuse
     'bindonly70': ('main_v2', 'diffuse', '    ps-t70 = ref ResourceRfxDiffuse\n    y172 = 1\n', None),
+    # The censor: a shader that discards by the game's noise has nothing drawn, as where the
+    # cutout discards ...
+    'dither': ('dither_v2', 'cut', ''),
+    # ... and with the censor on it draws what the shader without the discard does, in a draw
+    # the mod has set nothing of RabbitFX for
+    'dither_censor': ('dither_v2', 'none', '    $\\QAQM\\Persist\\Bridge_f42d98925953\\censor = 1\n'),
 }
 
 BRIDGE = 'namespace = QAQM\\Persist\\Bridge_f42d98925953\n\n[Constants]\nglobal $censor = 0\n'

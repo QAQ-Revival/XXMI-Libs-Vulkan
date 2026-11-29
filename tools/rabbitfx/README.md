@@ -42,6 +42,15 @@ that draw, whether `SetTextures` set it or the mod itself, so setting one again,
 back and setting back what was there or nothing all hold as on D3D11. t60 (glow) and t61 (FX
 mask) are read by the SPIR-V patches of the other groups. t73 and t74 have no place yet.
 
+The censor (`w172`, the key of `[KeyCensor]`) is the SPIR-V patch of
+`[ShaderRegexRabbitFXCensorVulkan]`: in a pixel shader of the game that fades by discarding
+pixels by the noise of their place, that discard is left out while w172 is not 0. The group
+declares no texture, so with it every draw of a mod whose pixel shader a group of the file
+patches is made with the patched shader, not only the draws with a glow or FX map set. As all
+SPIR-V patches it is in the draws of mods only: a character no mod draws still fades. Its
+pattern was made from the game's two-output and five-output shaders; of the shaders without a
+colour output it patches those that have the discard in the same form.
+
 ## Try it
 
 ```
