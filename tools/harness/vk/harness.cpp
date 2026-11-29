@@ -10,7 +10,8 @@
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts]]
 //               [--reload 1|2|3] [--profile] [--d3d11 N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--cbring N] [--modular [--modular-vs file] [--vertex-offset N]] [--bigpool]
+//               [--frames N [--min-seconds N]] [--cbring N] [--bigpool]
+//               [--modular [--modular-vs file] [--modular-ps file] [--vertex-offset N]]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
@@ -269,6 +270,9 @@ int main(int argc, char **argv)
 	// --modular-vs <file>: the vertex shader of --modular, which has to take the same streams and
 	// have its blocks and buffers in the same places (modular_cbsize.vert does)
 	const char *modular_vs_file = "modular_vs.spv";
+	// --modular-ps <file>: the pixel shader of --modular, with the bindings of shader.frag, in place
+	// of ps.spv (uniform.frag reads all of the texture)
+	const char *modular_ps_file = NULL;
 	// --vertex-offset <N>: the draw of --modular has a base vertex of N, and the streams are bound
 	// N vertices before where the vertices are, so that it draws the same. The 48 bytes of the
 	// stream of bone indices are then (n * 7 + 3) & 255, which no shader makes anything of, for a
@@ -322,6 +326,8 @@ int main(int argc, char **argv)
 			modular = pool_path = true;
 		else if (!strcmp(argv[i], "--modular-vs") && i + 1 < argc)
 			modular_vs_file = argv[++i];
+		else if (!strcmp(argv[i], "--modular-ps") && i + 1 < argc)
+			modular_ps_file = argv[++i];
 		else if (!strcmp(argv[i], "--vertex-offset") && i + 1 < argc)
 			vertex_offset = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--pool"))
@@ -1437,8 +1443,9 @@ int main(int argc, char **argv)
 		module_info.codeSize = modular_vs_code.size() * 4;
 		module_info.pCode = modular_vs_code.data();
 		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &modular_vs));
-		module_info.codeSize = ps_code.size() * 4;
-		module_info.pCode = ps_code.data();
+		std::vector<uint32_t> modular_ps_code = modular_ps_file ? load(modular_ps_file) : ps_code;
+		module_info.codeSize = modular_ps_code.size() * 4;
+		module_info.pCode = modular_ps_code.data();
 		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &modular_ps));
 
 		instance_set_info.bindingCount = 2;
