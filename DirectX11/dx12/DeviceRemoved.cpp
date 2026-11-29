@@ -314,7 +314,7 @@ void Dx12EventNote(const char *format, ...)
 // Two hours of six lines every ten seconds
 void Dx12PerfNote(const char *format, ...)
 {
-	static NoteFile perf = { L"vk_perf.txt", 4320, 6 * 1024 * 1024 };
+	static NoteFile perf = { L"vk_perf.txt", 5760, 6 * 1024 * 1024 };
 	va_list args;
 
 	va_start(args, format);

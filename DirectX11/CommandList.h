@@ -86,8 +86,10 @@ unsigned CommandListPerfNamespace(const std::wstring &ini_namespace);
 std::string CommandListPerfTop(double ms_per_tick);
 // The kinds of commands that took the most time in the frames timed since the
 // last call, one frame in 64, each without what the commands it runs took: as
-// text, in milliseconds and runs for a frame.
-std::string CommandListPerfKinds(double ms_per_tick);
+// lines of text, in milliseconds and runs for a frame. The first is by the
+// class of the command, those after it by what the commands of a class are of.
+// None if no frame was timed.
+std::vector<std::string> CommandListPerfKinds(double ms_per_tick);
 
 class CommandListState {
 public:
@@ -203,7 +205,7 @@ public:
 	unsigned perf_namespace = 0;
 	UINT64 perf_ticks = 0;
 	// Which kind of command it is, as CommandListPerfKinds numbers them:
-	// 0 until it first runs in a frame that is timed
+	// 0 until it has first run in a frame that is timed
 	unsigned short perf_kind = 0;
 
 	virtual ~CommandListCommand() {};

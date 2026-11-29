@@ -399,6 +399,14 @@ struct Dx12Perf {
 	UINT64 constants_bytes, storage_bytes, uploaded_bytes;
 	// Commands of command lists run, whatever for
 	UINT64 commands;
+	// The command lists run from outside of any other: how many, and the time
+	// in them and the commands run in them by whether the frame was one that
+	// CommandListPerfKinds has timed ([1]) or not ([0]), which tells what the
+	// timing takes for a command. Of the draws the engine was run for alone:
+	// how many lists, and the time in them, the rest of DX12_PERF_DRAWS being
+	// what a draw takes outside of any command.
+	UINT64 lists, list_ticks[2], list_commands[2];
+	UINT64 draw_lists, draw_list_ticks;
 	// Of the draws the engine was run for: why they were stopped for, by
 	// SlowReason of vk/VkDrawPath.cpp, those no mod skipped or drew anything
 	// for, and the time in the command lists before and after the draw

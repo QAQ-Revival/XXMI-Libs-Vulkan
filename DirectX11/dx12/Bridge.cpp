@@ -1958,9 +1958,24 @@ static void perf_line()
 			(now.timed[1] - last.timed[1]) * ms, (now.timed_count[1] - last.timed_count[1]) * each,
 			(now.timed[2] - last.timed[2]) * ms, (now.timed_count[2] - last.timed_count[2]) * each);
 
-		const std::string kinds = CommandListPerfKinds(tick_ms);
-		if (!kinds.empty())
-			Dx12PerfNote("  Commands of command lists by kind, each without what it runs, for a frame: %s", kinds.c_str());
+		for (const std::string &kinds : CommandListPerfKinds(tick_ms))
+			Dx12PerfNote("  %s", kinds.c_str());
+
+		// What timing the commands by kind takes shows in the frames that
+		// have it against those that do not, and what a draw takes that is
+		// in no command in what its lists leave of the engine's time for it
+		const UINT64 timed_commands = now.list_commands[1] - last.list_commands[1];
+		const UINT64 other_commands = now.list_commands[0] - last.list_commands[0];
+		const double timed_ns = timed_commands ? (now.list_ticks[1] - last.list_ticks[1]) * tick_ms * 1e6 / timed_commands : 0;
+		const double other_ns = other_commands ? (now.list_ticks[0] - last.list_ticks[0]) * tick_ms * 1e6 / other_commands : 0;
+		const UINT64 draw_list_ticks = now.draw_list_ticks - last.draw_list_ticks;
+		Dx12PerfNote("  A command of a command list took %.0f ns in the frames timed by kind (%llu commands) and %.0f ns in the "
+			"others (%llu), so timing one takes about %.0f ns. Of the engine's time for draws, for a frame: %.2f ms in the "
+			"commands of %.0f lists, which leaves %.1f microseconds a draw that are in no command",
+			timed_ns, timed_commands, other_ns, other_commands, timed_commands && other_commands ? timed_ns - other_ns : 0,
+			draw_list_ticks * ms, (now.draw_lists - last.draw_lists) * each,
+			d.count[DX12_PERF_DRAWS] && d.ticks[DX12_PERF_DRAWS] > draw_list_ticks
+				? (d.ticks[DX12_PERF_DRAWS] - draw_list_ticks) * tick_ms * 1000 / d.count[DX12_PERF_DRAWS] : 0);
 
 		const std::string top = CommandListPerfTop(tick_ms);
 		if (!top.empty())
@@ -1994,7 +2009,7 @@ static void perf_line()
 // loading does not present either, which the lines cannot tell from one that
 // hangs. Once for each time the presents stop, STALL_NOTES_MAX times in a run.
 const ULONGLONG STALL_MS = 5000;
-const unsigned STALL_NOTES_MAX = 5;
+const unsigned STALL_NOTES_MAX = 20;
 static std::atomic<ULONGLONG> stall_beat;
 static std::atomic<DWORD> stall_beat_thread;
 static HMODULE stall_watch_module;

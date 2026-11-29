@@ -9790,6 +9790,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	if (timed)
 		times[1] = ticks();
 	perf_start = __rdtsc();
+	const UINT64 lists_before = dx12_perf.lists;
+	const UINT64 list_ticks_before = dx12_perf.list_ticks[0] + dx12_perf.list_ticks[1];
 
 	forget_dead_buffers();
 	Dx12WorkOutFilter(&state->pipeline->filter, state->pipeline->shaders);
@@ -9899,6 +9901,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	}
 	dx12_perf.ticks[DX12_PERF_DRAWS] += __rdtsc() - perf_start;
 	dx12_perf.count[DX12_PERF_DRAWS]++;
+	dx12_perf.draw_lists += dx12_perf.lists - lists_before;
+	dx12_perf.draw_list_ticks += dx12_perf.list_ticks[0] + dx12_perf.list_ticks[1] - list_ticks_before;
 	Dx12ShimUnlock();
 	return true;
 }

@@ -247,16 +247,22 @@ static std::unordered_map<std::wstring, unsigned> perf_namespace_numbers;
 // For CommandListPerfKinds: whether the commands run from this boundary to the
 // next are timed, the frames that were, and what each kind took in them. A
 // command that runs others has what they took noted in perf_children while it
-// runs, to be left out of its own.
+// runs, to be left out of its own. A kind is the class of the command (group)
+// and, for the classes that take the most, what of the command does not change
+// from one run to the next: what a copy is from and to, what a draw calls, what
+// a condition has to ask. Working that out, the first time a command is timed,
+// is counted in perf_naming and left out of what any command took.
 struct PerfKind {
-	std::string name;
+	std::string name, group;
 	UINT64 ticks, runs;
 };
 static bool perf_kinds_timed;
 static unsigned perf_kind_frames;
-static UINT64 perf_children;
+static UINT64 perf_children, perf_naming;
 static std::vector<PerfKind> perf_kinds(1);
 static std::unordered_map<std::string, unsigned short> perf_kind_numbers;
+// Lists run from outside of any other that are running now
+static unsigned perf_lists_running;
 
 void CommandListBoundaryPassBegins()
 {
@@ -269,50 +275,206 @@ void CommandListBoundaryPassBegins()
 	perf_children = 0;
 }
 
-static PerfKind& perf_kind_of(CommandListCommand *command)
+// A target as the ini names it, without the number of the slot
+static std::string perf_target_name(const ResourceCopyTarget &target)
 {
-	if (!command->perf_kind) {
-		const char *name = typeid(*command).name();
-		auto found = perf_kind_numbers.find(name);
+	const char *slots;
 
-		if (found == perf_kind_numbers.end()) {
-			perf_kinds.push_back({ !strncmp(name, "class ", 6) ? name + 6 : name, 0, 0 });
-			found = perf_kind_numbers.emplace(name, (unsigned short)(perf_kinds.size() - 1)).first;
-		}
-		command->perf_kind = found->second;
+	switch (target.type) {
+		case ResourceCopyTargetType::EMPTY: return "null";
+		case ResourceCopyTargetType::CONSTANT_BUFFER: slots = "cb"; break;
+		case ResourceCopyTargetType::SHADER_RESOURCE: slots = "t"; break;
+		case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW: slots = "u"; break;
+		case ResourceCopyTargetType::VERTEX_BUFFER: return "vb";
+		case ResourceCopyTargetType::INDEX_BUFFER: return "ib";
+		case ResourceCopyTargetType::STREAM_OUTPUT: return "so";
+		case ResourceCopyTargetType::RENDER_TARGET: return "o";
+		case ResourceCopyTargetType::DEPTH_STENCIL_TARGET: return "oD";
+		case ResourceCopyTargetType::CUSTOM_RESOURCE:
+			if (target.custom_resource_pool)
+				return "Pool[]";
+			// One with a file is a texture or a mesh a mod came with
+			return target.StaticCustomResource() && !target.StaticCustomResource()->filename.empty()
+				? "ResourceOfFile" : "Resource";
+		case ResourceCopyTargetType::POOL: return "Pool";
+		case ResourceCopyTargetType::THIS_RESOURCE: return "this";
+		case ResourceCopyTargetType::INI_PARAMS: return "IniParams";
+		default: return "other";
 	}
-	return perf_kinds[command->perf_kind];
+	return std::string(1, (char)target.shader_type) + "s-" + slots;
 }
 
-std::string CommandListPerfKinds(double ms_per_tick)
+// What evaluating an operand takes: nothing to speak of for a value or a
+// variable (0), reading what the engine has at hand (1), or asking what is
+// bound or what a resource is (2), for which asked says what of
+static int perf_operand_asks(CommandListOperand *operand, std::string *asked)
 {
-	const size_t SHOWN = 14;
-	std::vector<const PerfKind*> order;
+	const wchar_t *member;
+
+	if (!operand) {
+		*asked = "other";
+		return 2;
+	}
+	switch (operand->type) {
+		case ParamOverrideType::VALUE:
+		case ParamOverrideType::VARIABLE:
+			return 0;
+		case ParamOverrideType::TEXTURE:
+			*asked = perf_target_name(operand->texture_filter_target);
+			if (operand->texture_filter_target.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE) {
+				member = lookup_enum_name(ResourceCopyTargetEvaluationModeNames, operand->texture_filter_target.evaluation_mode);
+				*asked += "->";
+				for (; member && *member; member++)
+					*asked += (char)*member;
+			}
+			return 2;
+		case ParamOverrideType::SHADER:
+			*asked = "shader";
+			return 2;
+		case ParamOverrideType::RESOURCE_FILTER:
+			*asked = "filter";
+			return 2;
+		case ParamOverrideType::RT_WIDTH:
+		case ParamOverrideType::RT_HEIGHT:
+			*asked = "rt size";
+			return 2;
+	}
+	return 1;
+}
+
+// The most any operand of the expression takes, and the first asked of those
+static std::string perf_expression_name(CommandListExpression &expression)
+{
+	std::string asked, first;
+	int most = 0, asks;
+
+	if (expression.steps.empty()) {
+		// A lone operand, or a tree too deep to tell
+		if (!expression.evaluatable || !expression.evaluatable->as_operand)
+			return "of a tree";
+		most = perf_operand_asks(expression.evaluatable->as_operand, &first);
+	}
+	for (const ExpressionStep &step : expression.steps) {
+		if (step.kind != ExpressionStep::Kind::CALL)
+			continue;
+		asks = perf_operand_asks(step.evaluatable->as_operand, &asked);
+		if (asks == 2 && first.empty())
+			first = asked;
+		most = max(most, asks);
+	}
+	return most == 2 ? "asking " + first : most ? "of values" : "of variables";
+}
+
+static std::string perf_kind_name(CommandListCommand *command, const std::string &group)
+{
+	static const char *const DRAWS[] = {
+		"invalid", "Draw", "DrawAuto", "DrawIndexed", "DrawIndexedInstanced", "DrawIndexedInstancedIndirect",
+		"DrawInstanced", "DrawInstancedIndirect", "Dispatch", "DispatchIndirect",
+		"from_caller", "draw auto", "drawindexed auto", "drawindexedinstanced auto",
+	};
+
+	if (auto *copy = dynamic_cast<ResourceCopyOperation*>(command)) {
+		// As the line of the ini reads. Nothing is copied or referenced
+		// where the source is null, whatever the options were left as.
+		const std::string line = perf_target_name(copy->dst) + " = "
+			+ (copy->src.type == ResourceCopyTargetType::EMPTY ? ""
+				: (copy->options & ResourceCopyOptions::COPY_MASK) ? "copy "
+				: (copy->options & ResourceCopyOptions::REFERENCE) ? "ref " : "")
+			+ perf_target_name(copy->src)
+			+ (copy->src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_REGION ? "->Region" : "");
+
+		return group == "ResourceCopyOperation" ? line : group + " " + line;
+	}
+	if (auto *draw = dynamic_cast<DrawCommand*>(command))
+		return group + " " + ((size_t)draw->type < ARRAYSIZE(DRAWS) ? DRAWS[(size_t)draw->type] : "other");
+	if (auto *condition = dynamic_cast<IfCommand*>(command))
+		return group + " " + perf_expression_name(condition->expression);
+	if (auto *assignment = dynamic_cast<AssignmentCommand*>(command))
+		return group + " " + perf_expression_name(assignment->expression);
+	if (auto *check = dynamic_cast<CheckTextureOverrideCommand*>(command))
+		return group + " " + perf_target_name(check->target);
+	return group;
+}
+
+// Once for a command, the first time it has run in a frame that is timed
+static void perf_note_kind(CommandListCommand *command)
+{
+	const char *type = typeid(*command).name();
+	const std::string group = !strncmp(type, "class ", 6) ? type + 6 : type;
+	const std::string name = perf_kind_name(command, group);
+	auto found = perf_kind_numbers.find(name);
+
+	if (found == perf_kind_numbers.end()) {
+		perf_kinds.push_back({ name, group, 0, 0 });
+		found = perf_kind_numbers.emplace(name, (unsigned short)(perf_kinds.size() - 1)).first;
+	}
+	command->perf_kind = found->second;
+}
+
+static void perf_kinds_listed(std::string *text, const std::vector<const PerfKind*> &order, size_t first, size_t count,
+		double ms_per_tick)
+{
 	char number[96];
-	std::string text;
-	UINT64 all = 0, runs = 0;
 	size_t i;
 
+	for (i = first; i < order.size() && i < first + count; i++) {
+		sprintf_s(number, " %.2f (%.0f)", order[i]->ticks * ms_per_tick, (double)order[i]->runs / perf_kind_frames);
+		*text += (i > first ? ", " : "") + order[i]->name + number;
+	}
+}
+
+std::vector<std::string> CommandListPerfKinds(double ms_per_tick)
+{
+	const size_t GROUPS_SHOWN = 14, KINDS_SHOWN = 24, KINDS_A_LINE = 12;
+	const auto more = [](const PerfKind *a, const PerfKind *b) { return a->ticks > b->ticks; };
+	std::unordered_map<std::string, PerfKind> groups;
+	std::vector<const PerfKind*> order, group_order;
+	std::vector<std::string> lines;
+	char number[160];
+	std::string text;
+	UINT64 all = 0, runs = 0;
+	size_t first;
+
 	if (!perf_kind_frames)
-		return text;
+		return lines;
 	for (const PerfKind &kind : perf_kinds) {
-		if (kind.runs)
-			order.push_back(&kind);
+		if (!kind.runs)
+			continue;
+		order.push_back(&kind);
+		PerfKind &group = groups[kind.group];
+		group.name = kind.group;
+		group.ticks += kind.ticks;
+		group.runs += kind.runs;
 		all += kind.ticks;
 		runs += kind.runs;
 	}
-	std::sort(order.begin(), order.end(), [](const PerfKind *a, const PerfKind *b) { return a->ticks > b->ticks; });
+	for (const auto &group : groups)
+		group_order.push_back(&group.second);
+	std::sort(order.begin(), order.end(), more);
+	std::sort(group_order.begin(), group_order.end(), more);
 	ms_per_tick /= perf_kind_frames;
-	sprintf_s(number, "%.2f ms in %.0f runs over %u frames; the most: ", all * ms_per_tick, (double)runs / perf_kind_frames, perf_kind_frames);
+
+	sprintf_s(number, "Commands of command lists by kind, each without what it runs, for a frame: %.2f ms in %.0f runs over "
+		"%u frames; the most: ", all * ms_per_tick, (double)runs / perf_kind_frames, perf_kind_frames);
 	text = number;
-	for (i = 0; i < order.size() && i < SHOWN; i++) {
-		sprintf_s(number, " %.2f (%.0f)", order[i]->ticks * ms_per_tick, (double)order[i]->runs / perf_kind_frames);
-		text += (i ? ", " : "") + order[i]->name + number;
+	perf_kinds_listed(&text, group_order, 0, GROUPS_SHOWN, ms_per_tick);
+	lines.push_back(text);
+
+	for (first = 0; first < order.size() && first < KINDS_SHOWN; first += KINDS_A_LINE) {
+		if (first)
+			sprintf_s(number, "and after those: ");
+		else
+			sprintf_s(number, "The same by what the commands are of, the %zu of %zu kinds that took the most: ",
+				min(order.size(), KINDS_SHOWN), order.size());
+		text = number;
+		perf_kinds_listed(&text, order, first, KINDS_A_LINE, ms_per_tick);
+		lines.push_back(text);
 	}
+
 	for (PerfKind &kind : perf_kinds)
 		kind.ticks = kind.runs = 0;
 	perf_kind_frames = 0;
-	return text;
+	return lines;
 }
 
 unsigned CommandListPerfNamespace(const std::wstring &ini_namespace)
@@ -461,11 +623,20 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			if (perf_top)
 				(*i)->perf_ticks += taken;
 			if (perf_kind) {
-				PerfKind &kind = perf_kind_of(i->get());
+				UINT64 naming = 0;
+
+				if (!(*i)->perf_kind) {
+					perf_note_kind(i->get());
+					naming = __rdtsc() - perf_start - taken;
+					perf_naming += naming;
+				}
+				PerfKind &kind = perf_kinds[(*i)->perf_kind];
 
 				kind.ticks += taken - min(taken, perf_children);
 				kind.runs++;
-				perf_children = perf_outer + taken;
+				// Naming it took none of the time of the command
+				// that ran it either
+				perf_children = perf_outer + taken + naming;
 			}
 		}
 		state->pass = pass;
@@ -778,7 +949,21 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	if (!post && !state.input_layout_overrides.empty())
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
 
+	// For vk_perf.txt: the time in the commands of the list and of all they
+	// run, by whether the frame has them timed by kind, which is what tells
+	// what that timing takes. Only of a list that no command of another runs.
+	const bool outermost = !perf_lists_running++;
+	const UINT64 perf_commands = dx12_perf.commands, perf_named = perf_naming, perf_start = __rdtsc();
+
 	_RunCommandList(command_list, &state);
+	if (outermost) {
+		const UINT64 taken = __rdtsc() - perf_start, naming = perf_naming - perf_named;
+
+		dx12_perf.lists++;
+		dx12_perf.list_ticks[perf_kinds_timed] += taken - min(taken, naming);
+		dx12_perf.list_commands[perf_kinds_timed] += dx12_perf.commands - perf_commands;
+	}
+	perf_lists_running--;
 	CommandListFlushState(&state);
 }
 
