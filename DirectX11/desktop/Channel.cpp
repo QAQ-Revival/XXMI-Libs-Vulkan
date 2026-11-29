@@ -174,8 +174,10 @@ void set_vars(const Inbound &in)
 		if (CommandListVariable *var = find_variable(a.name)) {
 			// A locked variable is not assigned to from an ini either
 			if (!(var->flags & VariableFlags::LOCKED) && var->fval != a.value) {
+				const float before = var->fval;
 				LogVariableWrite(&var->fval);
 				var->fval = a.value;
+				TraceVariableWrite(var, before);
 				if (var->flags & VariableFlags::PERSIST)
 					G->user_config_dirty = true;
 			}

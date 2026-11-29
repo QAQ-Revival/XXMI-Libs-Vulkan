@@ -78,6 +78,12 @@ enum class CommandListPass : uint8_t {
 };
 // Before the boundary pass of a frame
 void CommandListBoundaryPassBegins();
+// The commands the boundary pass has left for the presentation pass since: with
+// none left, a frame that no picture is presented for has all of its [Present]
+// done
+unsigned CommandListBoundaryPassLeft();
+// The first of them as the ini has it, for a note: "" with none left
+const wchar_t* CommandListBoundaryPassLeftFirst();
 // For vk_perf.txt. The number an ini has in CommandListCommand::perf_namespace,
 // and which of them the commands of [Present] took the most time for in the
 // boundary passes timed since the last call, one in eight: as text, in
@@ -239,6 +245,9 @@ public:
 	VariableFlags flags;
 	float persist_saved_value = 0;
 	bool persist_queued = false;
+	// Its name has a text of [Rendering] dx12_trace_variables: told when the
+	// variable is declared, so that a write only has this to look at
+	bool traced = false;
 
 	// Alternative d3dx_user.ini key derived from the path of the ini file
 	// that declared the variable. Only set for persistent variables declared
@@ -307,6 +316,42 @@ static inline void LogVariableWrite(float *fval)
 		if (variable_keep_log && presentation_owned_depth)
 			variable_keep_log->push_back(fval);
 	}
+}
+
+// [Rendering] dx12_trace_variables = <text>, or several with | between them: a
+// line in vk_events.txt for every write of a variable whose name has one of the
+// texts (what it held and holds, the frame, which run of [Present] or what else
+// wrote it, the command list, and whether the write is put back after), for
+// every time dx12/PresentPass.cpp puts such a variable back or keeps it, and
+// the same for the custom resources named so. 2000 lines in a run. Not set,
+// which is the default, a write has variable_trace to look at and nothing more;
+// set, a write of a variable that is not named looks at its flag as well.
+extern bool variable_trace;
+// Before the variables and resources of a configuration are declared
+void CommandListTraceConfigure(const std::wstring &texts);
+bool CommandListTraceNamed(const std::wstring &name);
+// For a variable that CommandListTraceNamed
+void CommandListTraceDeclared(CommandListVariable *variable);
+void CommandListTraceWritten(CommandListVariable *variable, float before);
+static inline void TraceVariableWrite(CommandListVariable *variable, float before)
+{
+	if (variable_trace && variable->traced)
+		CommandListTraceWritten(variable, before);
+}
+// Which run of [Present] the commands are of, for the lines: NULL outside of
+// one. undone is set for a run whose writes are put back when it is over, but
+// for those of the commands only it runs (variable_keep_log)
+extern const char *command_list_trace_run;
+extern bool command_list_trace_undone;
+// What dx12/PresentPass.cpp is doing while it sets variables and custom
+// resources itself: NULL while the commands run
+extern const char *command_list_trace_step;
+void CommandListTraceSet(float *fval, float value);
+// Before a variable is given a value apart from any command
+static inline void TraceVariableSet(float *fval, float value)
+{
+	if (variable_trace)
+		CommandListTraceSet(fval, value);
 }
 
 // The scope object is used to declare local variables in a command list. The
@@ -914,6 +959,8 @@ public:
 	bool is_null;
 	// See SaveCustomResourceForUndo
 	unsigned saved_in_undo_epoch = 0;
+	// Its name has a text of [Rendering] dx12_trace_variables
+	bool traced = false;
 
 	D3D11_BIND_FLAG bind_flags;
 	D3D11_RESOURCE_MISC_FLAG misc_flags;

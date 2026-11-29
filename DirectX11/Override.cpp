@@ -682,8 +682,10 @@ void OverrideTransition::UpdateTransitions(HackerDevice *wrapper)
 		for (j = vars.begin(); j != vars.end();) {
 			float val = _UpdateTransition(&j->second, now);
 			if (j->first->fval != val) {
+				const float before = j->first->fval;
 				LogVariableWrite(&j->first->fval);
 				j->first->fval = val;
+				TraceVariableWrite(j->first, before);
 				if (j->first->flags & VariableFlags::PERSIST)
 					MarkPersistentVariableDirty(j->first);
 			}

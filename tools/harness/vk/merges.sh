@@ -1,5 +1,5 @@
 #!/bin/bash
-# merges.sh [same] [faults] [dispatch]: [Rendering] dx12_check_merges, in the run folder setup.sh makes
+# merges.sh [same] [faults] [dispatch] [present]: [Rendering] dx12_check_merges, in the run folder setup.sh makes
 # (default: all). check.sh and modular.sh run with the key off; this runs the harness with it on and
 # reads what vk_events.txt then says of the textures a mod puts together. Exits with 1 when a run
 # does not say what it is to.
@@ -17,6 +17,19 @@
 #            the same at every step, the ones it puts together every 8 frames (or twice in one, when
 #            [Present] runs again before the frame is counted) the same right after the copy for the
 #            first three times and left alone after that. No line with ***.
+#   present  case/tests/present_block.ini with the key at 1, for 700 frames: a character that comes
+#            into view in frame 40, two modules of which each put a texture together once, in
+#            that frame, and clear the variable that asks for it. Each texture has to be put
+#            together once, in frame 40 or 41, and shown (the picture), whenever the picture of
+#            that frame is presented: at once; late, with the frame boundary kept busy for more
+#            than a quarter of a second ($burn), also with 1 and with 3 generated presents, the
+#            latter by an overlay thread, and with the frame drawn by 6 submissions; and not at
+#            all before the next frame ends (dx12_present_fault = 1). vk_events.txt has to say
+#            that the picture came late, or that the frame had none. With dx12_present_fault = 2,
+#            which leaves all that as it was before it was looked after, neither texture is to
+#            be there with the picture late: the case has to tell. With dx12_trace_variables,
+#            vk_events.txt has to have the writes of the two variables and of the two textures,
+#            each with the pass of [Present] it is in and what becomes of it after.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
 grep -q "^;dx12_check_merges *=" d3dx.ini || { echo "d3dx.ini has no dx12_check_merges: run setup.sh again"; exit 1; }
@@ -155,12 +168,108 @@ run_dispatch() {
 	verdict
 }
 
-for what in ${@:-same faults dispatch}; do
+# present_run <label> <burn> <arguments of the harness> [key=value of [Rendering]...]: present_block.ini
+# with $burn as given. The picture is left in $shown.
+present_run() {
+	local burn=$2 arguments=$3 setting out status
+	what=$1
+	shift 3
+	bad=
+	cp ../case/tests/present_block.ini Mods/test.ini || { echo "no present_block"; ok=0; return 1; }
+	sed -i 's/^global \$burn = .*/global $burn = '"$burn"'/' Mods/test.ini
+	cp d3dx.ini d3dx.ini.merges
+	for setting in dx12_check_merges=1 "$@"; do
+		sed -i "s/^;\{0,1\}${setting%%=*} *=.*/${setting%%=*} = ${setting#*=}/" d3dx.ini
+	done
+	rm -f vk_events.txt
+	out=$(./harness.exe --frames 700 --min-seconds 4 --pool $arguments 2>&1); status=$?
+	mv -f d3dx.ini.merges d3dx.ini
+	[ $status = 0 ] || bad="$bad, exit $status"
+	shown=$(echo "$out" | grep "^middle\|^corner" | tr -d '\r' | tr '\n' ' ')
+}
+
+run_present() {
+	local shown both="middle: 120 150 200 255 corner: 128 128 128 255 "
+	local one='  Merge check [0-9]+, \[resource\\test\\presentblock\\oneresult\]'
+	local two='  Merge check [0-9]+, \[resource\\test\\presentblock\\tworesult\]'
+	local late='The first picture after the end of the game.s frame 4[01] came [0-9]+ ms after it: \[Present\] is run for it as for one that comes at once'
+	local none='The game.s frame 4[01] had no picture presented when the next ended: the [0-9]+ commands \[Present\] had left for one are run without, the first of them \[commandlist\\test\\presentblock\\two\] ps-t90 = null'
+	local of='\[Present\] of Test\\PresentBlock, in \[Present\] if \$active >= 1'
+	local whole="frame 4[01], the boundary pass, in a block the boundary pass runs whole, $of; it stays"
+	local variable='Trace [0-9]+: \$\\test\\presentblock\\recalculate' resource='Trace [0-9]+: \[resource\\test\\presentblock\\'
+	# there [the frames two may be put together in]: without a picture that is as the next frame ends
+	there() {
+		[ "$shown" = "$both" ] || bad="$bad, the picture is not \"$both\" but \"$shown\""
+		hasnt "\*\*\* .*Merge check"
+		count "$one" 1
+		count "$two" 1
+		has "$one .* put together in frame 4[01] of cs-t40 \[.*onebase\], cs-t41 \[.*oneover\]; .*: $steps and $device"
+		has "$two .* put together in frame ${1:-4[01]} of cs-t40 \[.*twobase\]; .*: $steps and $device"
+	}
+
+	present_run "present, the picture at once" 0 "" || return
+	there
+	hasnt "$late"
+	verdict
+
+	present_run "present, the picture late" 1 "" || return
+	there
+	has "$late"
+	verdict
+
+	present_run "present, the picture late, 1 generated present" 1 "--generated 1" || return
+	there
+	has "$late"
+	verdict
+
+	present_run "present, the picture late, 3 generated presents by an overlay thread" 1 "--generated 3 --overlay" || return
+	there
+	has "$late"
+	verdict
+
+	present_run "present, the picture late, a frame of 6 submissions" 1 "--submits 6" || return
+	there
+	has "$late"
+	verdict
+
+	present_run "present, no picture before the next frame ends (dx12_present_fault = 1)" 0 "" dx12_present_fault=1 || return
+	there "4[12]"
+	has "$none"
+	verdict
+
+	present_run "present, no picture before the next frame ends, 3 generated presents" 0 "--generated 3" dx12_present_fault=1 || return
+	there "4[12]"
+	has "$none"
+	verdict
+
+	# What was lost before: the variables are cleared, the textures are not there
+	present_run "present, the picture late as it was left before (dx12_present_fault = 2): neither texture" 1 "" dx12_present_fault=2 || return
+	[ "$shown" != "$both" ] || bad="$bad, the picture is \"$both\" all the same"
+	hasnt "$one"
+	hasnt "$two"
+	hasnt "$late"
+	verdict
+
+	present_run "present, the picture late, with dx12_trace_variables" 1 "" "dx12_trace_variables=recalculate|result" || return
+	there
+	has 'Variables and custom resources whose names have "recalculate\|result" are traced'
+	has "${resource}oneresult\] assigned a resource \(the one it has\), it held null \(a resource is kept for it\), $whole"
+	count "${variable}one written, 1 -> 0, $whole" 1
+	count "${variable}two written, 1 -> 0, frame 4[01], the boundary pass, $of; it stays" 1
+	has "${variable}two set apart from any command, 0 -> 1, frame 4[01]: as at the boundary of the game.s frame, for \[Present\] to run for a picture"
+	has "${resource}tworesult\] assigned a resource \(the one it has\), it held null \(a resource is kept for it\), frame 4[01], the presentation pass, the first picture of the frame, by a command only the pictures run, $of; it is kept when the run is over"
+	has "${variable}two written, 1 -> 0, frame 4[01], the presentation pass, the first picture of the frame, $of; it is put back when the run is over"
+	has "${resource}tworesult\] set apart from any command, from null \(a resource is kept for it\) to a resource, frame 4[01]: as a command that only the pictures run left it in \[Present\] for the first picture of the frame, which is kept"
+	verdict
+}
+
+for what in ${@:-same faults dispatch present}; do
 	case $what in
 	same) run_same ;;
 	faults) run_faults ;;
 	dispatch) run_dispatch ;;
-	*) sed -n '2,19p' "$0"; exit 1 ;;
+	present) run_present ;;
+	*) sed -n '2,32p' "$0"; exit 1 ;;
 	esac
 done
 [ $ok = 1 ] && echo "MERGES OK" || { echo "MERGES FAILED"; exit 1; }

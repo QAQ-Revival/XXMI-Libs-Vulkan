@@ -22,6 +22,7 @@
 #include "ShimPipeline.h"
 #include "HashDump.h"
 #include "MergeCheck.h"
+#include "PresentTimeline.h"
 #include "ResourceTracker.h"
 
 #include "util.h"
@@ -2072,12 +2073,15 @@ static void perf_line()
 			"Keys, between [Present] and its post commands, wrote %llu variables since the last line, %llu of which stayed "
 			"as the key left them where a command of the pictures alone had written them in [Present]. "
 			"Submissions with draws of mods the GPU could not wait for, for a frame: %.2f by vkQueueSubmit2, %.2f of more "
-			"than one batch, %.2f with semaphore values of the game's own",
+			"than one batch, %.2f with semaphore values of the game's own. Frames of the game since the last line whose "
+			"first picture came more than %u ms after their end: %llu; that had none when the next ended, and had what "
+			"[Present] left for one run without: %llu",
 			(int)G->dx12_note_written_variables, (now.written_noted - last.written_noted) * each,
 			now.written_checked, now.written_differed, dx12_perf_differed[0] ? ", the first " : "", dx12_perf_differed,
 			now.written_overflowed, now.input_written - last.input_written, now.input_stayed - last.input_stayed,
 			(now.submit2_unchained - last.submit2_unchained) * each, (now.submit_many - last.submit_many) * each,
-			(now.submit_valued - last.submit_valued) * each);
+			(now.submit_valued - last.submit_valued) * each, (unsigned)(PresentTimeline::RECENT_TICKS / 1000),
+			now.pictures_late - last.pictures_late, now.pictures_none - last.pictures_none);
 
 		Dx12PerfNote("  Of the engine's time for draws, for a frame: %.2f ms telling it what the game has bound (%.0f times), "
 			"%.2f ms bringing what the mods draw with to the game's device (%.0f times), %.2f ms recording their draws (%.0f times)",

@@ -44,6 +44,8 @@ static bool pending_interrupted;
 static UINT phase_buffer = UINT_MAX;
 // While the boundary pass runs, which has no buffer of the swap chain to use
 static bool boundary_commands;
+// See Dx12ShimNoPicture
+static bool no_picture;
 static void invalidate_replay();
 static void invalidate_snapshot();
 // Mods that draw to the screen from [Present] count on the viewport the game
@@ -86,6 +88,11 @@ ID3D11Resource* Dx12ShimBackBuffer()
 
 	back_buffers[index]->AddRef();
 	return back_buffers[index];
+}
+
+bool Dx12ShimNoPicture()
+{
+	return no_picture;
 }
 
 static bool needs_present_state(const ShimTexture2D *buffer)
@@ -346,8 +353,13 @@ struct BoundarySnapshot {
 	std::vector<float*> input_written;
 	bool presented = false;
 	bool left_buffers = false;
+	// The commands the boundary pass left for the presentation pass
+	unsigned left = 0;
+	// A present has come since, whatever was run for it
+	bool awaited = false;
 };
 static BoundarySnapshot snapshot;
+int dx12_present_fault;
 // Moved on with each time the configuration is read, which makes new
 // variables, pools and command lists
 static unsigned config_generation = 1;
@@ -402,10 +414,35 @@ static void invalidate_snapshot()
 	ReleaseCustomResourceStates(snapshot.resources);
 }
 
+// A present is of the frame the last boundary ended while that boundary is
+// recent: a game that stops reporting its frames, as some do in a menu, has
+// [Present] run by the presents again. The first present after a boundary is
+// of its frame however long it took to come, though. The boundary pass has
+// written the variables of the frame by then and left the rest of [Present]
+// to that present: a mod that puts a texture together once and clears the
+// variable that asks for it would be left with the variable cleared and no
+// texture, were the present taken for one with no frame to it. It comes late
+// when the boundary pass itself takes long, loading what a character that
+// has just come into view computes with, or when the thread recording the
+// next frame keeps the lock for as long, loading what its draws need.
 static RenderFrameStamp external_boundary(uint64_t ticks)
 {
-	if (boundary_stamp.number && PresentTimeline::IsRecent(ticks, boundary_stamp.ticks))
+	if (!boundary_stamp.number)
+		return {};
+	if (PresentTimeline::IsRecent(ticks, boundary_stamp.ticks))
 		return boundary_stamp;
+	if (snapshot.number == boundary_stamp.number && snapshot.awaited && dx12_present_fault != 2) {
+		static unsigned noted;
+
+		dx12_perf.pictures_late++;
+		if (noted < 20) {
+			noted++;
+			Dx12EventNote("The first picture after the end of the game's frame %u came %llu ms after it: [Present] is run "
+				"for it as for one that comes at once (%llu such pictures so far, the first 20 are noted)",
+				snapshot.pre.number, (ticks - boundary_stamp.ticks) / 1000, dx12_perf.pictures_late);
+		}
+		return boundary_stamp;
+	}
 	return {};
 }
 
@@ -495,6 +532,8 @@ static void take_snapshot()
 	snapshot.generation = config_generation;
 	snapshot.presented = false;
 	snapshot.left_buffers = false;
+	snapshot.left = 0;
+	snapshot.awaited = true;
 }
 
 // The keys, presets and transitions of the game's frame, where a present of
@@ -513,7 +552,9 @@ static void boundary_input()
 	variable_write_log = &writes;
 	// What a key runs is not a command of the boundary pass
 	boundary_commands = false;
+	command_list_trace_run = "the keys, presets and transitions at the frame boundary";
 	boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
+	command_list_trace_run = NULL;
 	boundary_commands = true;
 	variable_write_log = NULL;
 
@@ -523,6 +564,35 @@ static void boundary_input()
 	snapshot.input_written.erase(std::unique(snapshot.input_written.begin(), snapshot.input_written.end()),
 		snapshot.input_written.end());
 	dx12_perf.input_written += snapshot.input_written.size();
+}
+
+static void presentation_pass(bool picture);
+
+// Before the boundary of the next frame takes the place of the last: a frame
+// that no picture was presented of still has the commands its boundary pass
+// left for one. They are run now, without a buffer of the swap chain, as
+// they would have been for a picture: the boundary pass has written the
+// variables as if they had run, and nothing runs them later.
+static void settle_frame()
+{
+	static unsigned noted;
+
+	if (!snapshot.number || snapshot.presented || !snapshot.left || dx12_present_fault == 2)
+		return;
+	dx12_perf.pictures_none++;
+	if (noted < 20) {
+		noted++;
+		// Of the boundary pass that noted the snapshot, the last to run
+		const wchar_t *line = CommandListBoundaryPassLeftFirst();
+		char first[400];
+		const int length = WideCharToMultiByte(CP_UTF8, 0, line, (int)min(wcslen(line), (size_t)120), first, sizeof(first) - 1, NULL, NULL);
+
+		first[max(length, 0)] = 0;
+		Dx12EventNote("The game's frame %u had no picture presented when the next ended: the %u commands [Present] had left "
+			"for one are run without, the first of them %s (%llu such frames so far, the first 20 are noted)",
+			snapshot.pre.number, snapshot.left, first, dx12_perf.pictures_none);
+	}
+	presentation_pass(false);
 }
 
 // The end of a frame of the game, apart from the presents: what [Present]
@@ -560,6 +630,10 @@ static void boundary_pass(uint64_t ticks)
 	};
 
 	if (G->gConfigInitialized && !dx12_mods_disabled) {
+		doing.Now("running [Present] for a frame that had no picture");
+		settle_frame();
+		part_over(DX12_PERF_BOUNDARY_REST);
+		doing.Now("noting the variables at a frame boundary");
 		take_snapshot();
 		part_over(DX12_PERF_BOUNDARY_SNAPSHOT);
 		CommandListBoundaryPassBegins();
@@ -568,8 +642,10 @@ static void boundary_pass(uint64_t ticks)
 		pool_undo_log = &snapshot.pools;
 		custom_resource_undo_log = &snapshot.resources;
 		doing.Now("running [Present] at a frame boundary");
+		command_list_trace_run = "the boundary pass";
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
 			&snapshot.pre, CommandListPass::BOUNDARY);
+		command_list_trace_run = NULL;
 		part_over(DX12_PERF_BOUNDARY_PRESENT);
 		PublishActivityChannel();
 		part_over(DX12_PERF_BOUNDARY_ACTIVITY);
@@ -580,8 +656,11 @@ static void boundary_pass(uint64_t ticks)
 			G->frame_no++;
 		snapshot.post = command_list_frame();
 		doing.Now("running the post commands of [Present] at a frame boundary");
+		command_list_trace_run = "the boundary pass, the post commands";
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
 			&snapshot.post, CommandListPass::BOUNDARY);
+		command_list_trace_run = NULL;
+		snapshot.left = CommandListBoundaryPassLeft();
 		pool_undo_log = NULL;
 		custom_resource_undo_log = NULL;
 		boundary_commands = false;
@@ -654,7 +733,9 @@ static void run_present_list_for_frame()
 	pre_frame = command_list_frame();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
+	command_list_trace_run = "[Present] at a present, with no frame boundary known";
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false);
+	command_list_trace_run = NULL;
 	PublishActivityChannel();
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
@@ -692,10 +773,13 @@ static void repeat_present_list()
 	pool_undo_log = &pool_states;
 
 	// The first value noted for a variable is the one from before
+	command_list_trace_step = "as before [Present] of the game's frame, for it to run again for a picture frame generation added";
 	for (auto write = frame_writes.rbegin(); write != frame_writes.rend(); ++write) {
 		LogVariableWrite(write->first);
+		TraceVariableSet(write->first, write->second);
 		*write->first = write->second;
 	}
+	command_list_trace_step = NULL;
 	for (auto &pool : frame_pools) {
 		pool.first->SaveStateForUndo();
 		pool.first->RestoreState(pool.second);
@@ -711,14 +795,22 @@ static void repeat_present_list()
 	// Post right away too: the draws of the game must not see the
 	// variables of the repeat, and the lock is let go of for the present.
 	// What it sets free of resources, such as references, is kept.
+	command_list_trace_run = "[Present] run again for a picture frame generation added, with no frame boundary known";
+	command_list_trace_undone = true;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false, &pre);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, &post);
+	command_list_trace_run = NULL;
+	command_list_trace_undone = false;
 
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
-	for (auto write = repeat_writes.rbegin(); write != repeat_writes.rend(); ++write)
+	command_list_trace_step = "as before [Present] ran again for a picture frame generation added";
+	for (auto write = repeat_writes.rbegin(); write != repeat_writes.rend(); ++write) {
+		TraceVariableSet(write->first, write->second);
 		*write->first = write->second;
+	}
+	command_list_trace_step = NULL;
 	for (auto pool = pool_states.rbegin(); pool != pool_states.rend(); ++pool)
 		pool->first->RestoreState(pool->second);
 	set_params(params_kept);
@@ -728,8 +820,10 @@ static void repeat_present_list()
 // frame: run as it would have at the boundary, with the variables, ini params
 // and pool slots of the snapshot, and undone after. What the commands that
 // only this pass runs write to variables at the first picture of a frame is
-// kept, so that it has its effect once per frame.
-static void presentation_pass()
+// kept, so that it has its effect once per frame. Without a picture, for a
+// frame that none was presented of (settle_frame): the same with no buffer of
+// the swap chain to use.
+static void presentation_pass(bool picture)
 {
 	static VariableWriteLog writes;
 	static PoolUndoLog pools;
@@ -739,11 +833,15 @@ static void presentation_pass()
 	static std::vector<std::pair<float*, float>> kept;
 	static std::vector<DirectX::XMFLOAT4> params_kept;
 
+	// A present has come for the frame, whatever is run for it
+	snapshot.awaited = false;
 	if (dx12_mods_disabled || !snapshot.number || snapshot.generation != config_generation
 	    || snapshot.params.size() != G->iniParams.size() || !presentation_needed())
 		return;
 	// What the variables were at the boundary is not known in full
 	if (variable_boundary_log_overflowed)
+		return;
+	if (picture && dx12_present_fault == 1 && snapshot.left && !snapshot.presented)
 		return;
 	if (snapshot.presented && snapshot.left_buffers) {
 		skip_present_list();
@@ -769,16 +867,19 @@ static void presentation_pass()
 	// the commands write from here on is noted there like any other write,
 	// for the next picture of the frame to have put back too: the writes
 	// are undone below, but for those that are kept.
+	command_list_trace_step = "as at the boundary of the game's frame, for [Present] to run for a picture";
 	for (size_t noted = since_boundary.size(); noted--;) {
 		const std::pair<float*, float> write = since_boundary[noted];
 
 		if (*write.first != write.second) {
+			TraceVariableSet(write.first, write.second);
 			writes.emplace_back(write.first, *write.first);
 			*write.first = write.second;
 		}
 	}
 	for (auto &value : snapshot.values) {
 		if (*value.first != value.second) {
+			TraceVariableSet(value.first, value.second);
 			writes.emplace_back(value.first, *value.first);
 			*value.first = value.second;
 		}
@@ -812,6 +913,7 @@ static void presentation_pass()
 		SaveCustomResourceForUndo(resource.custom_resource);
 		RestoreCustomResource(resource);
 	}
+	command_list_trace_step = NULL;
 	params_kept = G->iniParams;
 	set_params(snapshot.params);
 
@@ -821,12 +923,23 @@ static void presentation_pass()
 	pre.limit_frame = post.limit_frame = presentation_serial;
 	variable_keep_log = first ? &keep : NULL;
 	custom_resource_keep_log = first ? &keep_resources : NULL;
+	// Without a picture there is no buffer of the swap chain either
+	const bool boundary_commands_before = boundary_commands;
+	if (!picture)
+		boundary_commands = no_picture = true;
+	command_list_trace_run = !picture ? "the presentation pass without a picture, for a frame none was presented of"
+		: first ? "the presentation pass, the first picture of the frame" : "the presentation pass, a later picture of the frame";
+	command_list_trace_undone = true;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
 		&pre, CommandListPass::PRESENTATION);
 	const size_t kept_before_input = keep.size();
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
 		&post, CommandListPass::PRESENTATION);
+	command_list_trace_run = NULL;
+	command_list_trace_undone = false;
+	boundary_commands = boundary_commands_before;
+	no_picture = false;
 	variable_keep_log = NULL;
 	custom_resource_keep_log = NULL;
 	variable_write_log = NULL;
@@ -846,19 +959,26 @@ static void presentation_pass()
 	}
 	for (CustomResource *resource : keep_resources)
 		resources_kept.push_back(SaveCustomResourceState(resource));
-	for (auto write = writes.rbegin(); write != writes.rend(); ++write)
+	command_list_trace_step = "as before [Present] ran for the picture, now that it has";
+	for (auto write = writes.rbegin(); write != writes.rend(); ++write) {
+		TraceVariableSet(write->first, write->second);
 		*write->first = write->second;
+	}
 	for (auto pool = pools.rbegin(); pool != pools.rend(); ++pool)
 		pool->first->RestoreState(pool->second);
 	for (auto resource = resources.rbegin(); resource != resources.rend(); ++resource)
 		RestoreCustomResource(*resource);
 	ReleaseCustomResourceStates(resources);
 	set_params(params_kept);
-	for (auto &variable : kept)
+	command_list_trace_step = "as a command that only the pictures run left it in [Present] for the first picture of the frame, which is kept";
+	for (auto &variable : kept) {
+		TraceVariableSet(variable.first, variable.second);
 		*variable.first = variable.second;
+	}
 	for (auto &resource : resources_kept)
 		RestoreCustomResource(resource);
 	ReleaseCustomResourceStates(resources_kept);
+	command_list_trace_step = NULL;
 
 	if (first) {
 		snapshot.presented = true;
@@ -980,7 +1100,7 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 			frame_actions(by_submission, external, ticks);
 		}
 		if (external) {
-			presentation_pass();
+			presentation_pass(true);
 		} else if (!new_frame && !dx12_mods_disabled && present_seen_valid && params_seen.size() == G->iniParams.size()) {
 			if (present_left_buffers)
 				skip_present_list();
@@ -1039,7 +1159,9 @@ void Dx12PresentEnd(Dx12SwapChain *swap_chain, uint64_t serial, HRESULT result)
 			post_frame = command_list_frame();
 			variable_write_log = frame_writes_open ? &frame_writes : NULL;
 			pool_undo_log = frame_writes_open ? &frame_pools : NULL;
+			command_list_trace_run = "the post commands of [Present] after a present, with no frame boundary known";
 			RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true);
+			command_list_trace_run = NULL;
 			variable_write_log = NULL;
 			pool_undo_log = NULL;
 			if (frame_writes_open && back_buffer_used())

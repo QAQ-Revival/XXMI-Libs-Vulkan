@@ -75,10 +75,14 @@ void SaveCustomResourceForUndo(CustomResource *custom_resource)
 	custom_resource_undo_log->push_back(SaveCustomResourceState(custom_resource));
 }
 
+static void trace_resource_restored(const CustomResourceSavedState &state);
+
 void RestoreCustomResource(const CustomResourceSavedState &state)
 {
 	CustomResource *custom_resource = state.custom_resource;
 
+	if (variable_trace && custom_resource->traced)
+		trace_resource_restored(state);
 	if (custom_resource->view != state.view) {
 		if (custom_resource->view)
 			custom_resource->view->Release();
@@ -236,6 +240,9 @@ static inline void profile_command_list_cmd_end(CommandListCommand *cmd, Command
 static void forget_active_check_texture_bindings(CommandListState *state, const CommandListCommand *command = nullptr);
 static bool command_is_frame_work(CommandListCommand *command);
 static unsigned frame_work_serial = 1;
+// See CommandListBoundaryPassLeft
+static unsigned boundary_left;
+static const CommandListCommand *boundary_left_first;
 
 // Whether the boundary pass now running has the commands of [Present] timed
 // one by one, and how many have been since CommandListPerfTop
@@ -273,7 +280,210 @@ void CommandListBoundaryPassBegins()
 	perf_kinds_timed = !(frame_work_serial & 63);
 	perf_kind_frames += perf_kinds_timed;
 	perf_children = 0;
+	boundary_left = 0;
+	boundary_left_first = nullptr;
 }
+
+unsigned CommandListBoundaryPassLeft()
+{
+	return boundary_left;
+}
+
+const wchar_t* CommandListBoundaryPassLeftFirst()
+{
+	return boundary_left_first ? boundary_left_first->ini_line.c_str() : L"";
+}
+
+#pragma region VariableTrace
+
+bool variable_trace;
+const char *command_list_trace_run;
+bool command_list_trace_undone;
+const char *command_list_trace_step;
+static std::vector<std::wstring> trace_texts;
+// The variables that are traced by where their values are, which is all that
+// the logs of writes have of them
+static std::unordered_map<const float*, CommandListVariable*> traced_variables;
+// A bit for where each of them is, for the variables that are not traced to be
+// told as such without looking them up
+static UINT64 traced_places[64];
+static inline size_t traced_place(const float *fval)
+{
+	return ((uintptr_t)fval >> 3) & 4095;
+}
+static unsigned trace_lines;
+const unsigned TRACE_LINES_MAX = 2000;
+// While a pass of [Present] runs (CommandListPass): the command of [Present]
+// itself that is running, how deep in commands the boundary pass runs whole,
+// and how deep in those that the presentation pass only runs again for their
+// variables
+static const CommandListCommand *trace_top_command;
+static unsigned trace_whole_depth, trace_again_depth;
+
+// A name of the configuration for a line, which is written as UTF-8
+static std::string trace_name(const std::wstring &name)
+{
+	char text[400];
+	const int length = WideCharToMultiByte(CP_UTF8, 0, name.c_str(), (int)min(name.size(), (size_t)120), text, sizeof(text), NULL, NULL);
+
+	return std::string(text, max(length, 0));
+}
+
+void CommandListTraceConfigure(const std::wstring &texts)
+{
+	size_t start = 0;
+
+	traced_variables.clear();
+	memset(traced_places, 0, sizeof(traced_places));
+	trace_texts.clear();
+	while (start <= texts.size()) {
+		size_t end = texts.find(L'|', start);
+		if (end == std::wstring::npos)
+			end = texts.size();
+		std::wstring one = texts.substr(start, end - start);
+		const size_t first = one.find_first_not_of(L" \t"), last = one.find_last_not_of(L" \t");
+		if (first != std::wstring::npos) {
+			one = one.substr(first, last - first + 1);
+			std::transform(one.begin(), one.end(), one.begin(), ::towlower);
+			trace_texts.push_back(one);
+		}
+		start = end + 1;
+	}
+	variable_trace = !trace_texts.empty();
+	if (variable_trace) {
+		Dx12EventNote("Variables and custom resources whose names have \"%s\" are traced (dx12_trace_variables): a line for each write "
+			"and for each time one is put back or kept around [Present], %u lines in a run of which %u are written",
+			trace_name(texts).c_str(), TRACE_LINES_MAX, trace_lines);
+	}
+}
+
+bool CommandListTraceNamed(const std::wstring &name)
+{
+	if (!variable_trace)
+		return false;
+	std::wstring lower(name);
+	std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+	for (const std::wstring &one : trace_texts) {
+		if (lower.find(one) != std::wstring::npos)
+			return true;
+	}
+	return false;
+}
+
+void CommandListTraceDeclared(CommandListVariable *variable)
+{
+	const size_t place = traced_place(&variable->fval);
+
+	variable->traced = true;
+	traced_variables[&variable->fval] = variable;
+	traced_places[place >> 6] |= 1ull << (place & 63);
+}
+
+// Whether there is a line left for it, which is counted then
+static bool trace_line()
+{
+	if (trace_lines >= TRACE_LINES_MAX)
+		return false;
+	if (++trace_lines == TRACE_LINES_MAX)
+		Dx12EventNote("Trace: this run has its %u lines with the next, and no more after it", TRACE_LINES_MAX);
+	return true;
+}
+
+// Where a write comes from: which run of [Present] and which of its commands,
+// or the command list a draw of the game or a key runs
+static std::string trace_where()
+{
+	char text[1200];
+
+	if (command_list_trace_run) {
+		const char *how = "";
+
+		if (trace_whole_depth)
+			how = ", in a block the boundary pass runs whole";
+		else if (trace_again_depth)
+			how = ", in a block the boundary pass ran whole, of which this pass only runs what writes variables";
+		else if (presentation_owned_depth)
+			how = ", by a command only the pictures run";
+		if (trace_top_command) {
+			const unsigned number = trace_top_command->perf_namespace;
+
+			_snprintf_s(text, _TRUNCATE, "%s%s, [Present] of %s, in %s", command_list_trace_run, how,
+				number < perf_namespaces.size() && !perf_namespaces[number].empty() ? trace_name(perf_namespaces[number]).c_str() : "d3dx.ini",
+				trace_name(trace_top_command->ini_line).c_str());
+		} else {
+			_snprintf_s(text, _TRUNCATE, "%s%s", command_list_trace_run, how);
+		}
+	} else {
+		const wchar_t *list = dx12_shim_list;
+
+		_snprintf_s(text, _TRUNCATE, "%s, the command list of [%s]", Dx12InDrawScope() ? "a draw of the game" : "outside of [Present] and of the draws",
+			list ? trace_name(list).c_str() : "?");
+	}
+	return text;
+}
+
+// What becomes of a write when the run it is in is over
+static const char* trace_fate()
+{
+	if (!command_list_trace_undone || !variable_write_log)
+		return "it stays";
+	if (variable_keep_log && presentation_owned_depth)
+		return "it is kept when the run is over";
+	return "it is put back when the run is over";
+}
+
+void CommandListTraceWritten(CommandListVariable *variable, float before)
+{
+	if (!trace_line())
+		return;
+	Dx12EventNote("Trace %u: %s written, %g -> %g%s, frame %u, %s; %s", trace_lines, trace_name(variable->name).c_str(), before, variable->fval,
+		before == variable->fval ? " (as it was)" : "", G->frame_no, trace_where().c_str(), trace_fate());
+}
+
+void CommandListTraceSet(float *fval, float value)
+{
+	const size_t place = traced_place(fval);
+
+	if (!(traced_places[place >> 6] >> (place & 63) & 1) || *fval == value)
+		return;
+	auto found = traced_variables.find(fval);
+	if (found == traced_variables.end() || !trace_line())
+		return;
+	Dx12EventNote("Trace %u: %s set apart from any command, %g -> %g, frame %u: %s", trace_lines, trace_name(found->second->name).c_str(),
+		*fval, value, G->frame_no, command_list_trace_step ? command_list_trace_step : "?");
+}
+
+static const char* trace_holds(const ID3D11Resource *resource, bool is_null)
+{
+	return !resource ? "nothing" : is_null ? "null (a resource is kept for it)" : "a resource";
+}
+
+// Before a custom resource that is traced is assigned to by a command
+static void trace_resource_assigned(const CustomResource *custom_resource, const ID3D11Resource *resource)
+{
+	if (!trace_line())
+		return;
+	Dx12EventNote("Trace %u: [%s] assigned %s%s, it held %s, frame %u, %s; %s", trace_lines, trace_name(custom_resource->name).c_str(),
+		resource ? "a resource" : "null", resource && resource == custom_resource->resource ? " (the one it has)" : "",
+		trace_holds(custom_resource->resource, custom_resource->is_null), G->frame_no, trace_where().c_str(),
+		!command_list_trace_undone || !custom_resource_undo_log ? "it stays"
+		: custom_resource_keep_log && presentation_owned_depth ? "it is kept when the run is over" : "it is put back when the run is over");
+}
+
+// Before one is given what it held at another time
+static void trace_resource_restored(const CustomResourceSavedState &state)
+{
+	const CustomResource *custom_resource = state.custom_resource;
+
+	if ((custom_resource->resource == state.resource && custom_resource->is_null == state.is_null) || !trace_line())
+		return;
+	Dx12EventNote("Trace %u: [%s] set apart from any command, from %s to %s%s, frame %u: %s", trace_lines,
+		trace_name(custom_resource->name).c_str(), trace_holds(custom_resource->resource, custom_resource->is_null),
+		trace_holds(state.resource, state.is_null), state.resource && state.resource != custom_resource->resource ? " (another)" : "",
+		G->frame_no, command_list_trace_step ? command_list_trace_step : "?");
+}
+
+#pragma endregion VariableTrace
 
 // A target as the ini names it, without the number of the slot
 static std::string perf_target_name(const ResourceCopyTarget &target)
@@ -602,6 +812,8 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 		}
 
 		bool presentation_owned = false;
+		// For the lines of dx12_trace_variables
+		unsigned *trace_depth = nullptr;
 		const CommandListPass pass = state->pass;
 		if (pass == CommandListPass::STATE_ONLY) {
 			if (!(*i)->frame_state)
@@ -609,16 +821,21 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 		} else if (pass != CommandListPass::NORMAL) {
 			// The commands of [Present] itself are of one mod after
 			// another: what one left out says nothing for the next
-			if (command_list == state->pass_top)
+			if (command_list == state->pass_top) {
 				state->boundary_skips = 0;
+				trace_top_command = i->get();
+			}
 			if (pass == CommandListPass::BOUNDARY) {
 				if (!state->boundary_skips && command_is_frame_work(i->get())) {
 					// All of it, in its place among the commands
 					// that write variables
 					(*i)->frame_work_serial = frame_work_serial;
 					state->pass = CommandListPass::NORMAL;
+					trace_depth = &trace_whole_depth;
 				} else if (!(*i)->frame_state) {
 					state->boundary_skips++;
+					if (!boundary_left++)
+						boundary_left_first = i->get();
 					continue;
 				}
 			} else if ((*i)->frame_work_serial == frame_work_serial) {
@@ -626,11 +843,14 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 				if (!(*i)->frame_state)
 					continue;
 				state->pass = CommandListPass::STATE_ONLY;
+				trace_depth = &trace_again_depth;
 			} else if (!(*i)->frame_state) {
 				presentation_owned = true;
 				presentation_owned_depth++;
 			}
 		}
+		if (trace_depth)
+			++*trace_depth;
 		profile_command_list_cmd_start(i->get(), &profiling_state);
 		Profiling::Spike::CommandScope spike_command(Profiling::Spike::threshold && dx12_shim, (*i)->ini_line.c_str());
 		const bool perf_top = perf_timed && pass == CommandListPass::BOUNDARY && command_list == state->pass_top;
@@ -666,6 +886,8 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 		state->pass = pass;
 		if (presentation_owned)
 			presentation_owned_depth--;
+		if (trace_depth)
+			--*trace_depth;
 	}
 	dx12_perf.commands += ran;
 
@@ -987,6 +1209,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		dx12_shim_list = command_list->ini_section.c_str();
 	}
 	_RunCommandList(command_list, &state);
+	if (state.pass_top)
+		trace_top_command = nullptr;
 	if (list_noted)
 		dx12_shim_list = NULL;
 	if (outermost) {
@@ -1246,6 +1470,8 @@ bool declare_local_variable(const wchar_t* section, wstring& name,
 
 	pre_command_list->static_vars.emplace_front(name, 0.0f, VariableFlags::NONE);
 	pre_command_list->scope->front()[name] = &pre_command_list->static_vars.front();
+	if (CommandListTraceNamed(name))
+		CommandListTraceDeclared(&pre_command_list->static_vars.front());
 
 	return true;
 }
@@ -2864,8 +3090,10 @@ bool StoreCommand::TryReadValueFromCache(ID3D11Resource* resource, UINT64 byte_o
 void StoreCommand::SetOutputValue(CommandListState* state, float value)
 {
 	CommandListVariable* dst_var = var ? var : pool_var.GetPoolVariable(state, true);
+	const float before = dst_var->fval;
 	LogVariableWrite(&dst_var->fval);
 	dst_var->fval = value;
+	TraceVariableWrite(dst_var, before);
 }
 
 void SkipCommand::run(CommandListState *state)
@@ -7605,6 +7833,7 @@ void VariableAssignment::run(CommandListState *state)
 
 	LogVariableWrite(&var->fval);
 	var->fval = expression.evaluate(state);
+	TraceVariableWrite(var, orig);
 
 	COMMAND_LIST_LOG(state, "  = %f\n", var->fval);
 
@@ -10381,6 +10610,7 @@ void CustomResourcePool::InitializeResource(size_t pool_index)
 		element.resource = &customResources[resource_id];
 
 		element.resource->name = resource_id;
+		element.resource->traced = CommandListTraceNamed(resource_id);
 		element.resource->pool = this;
 		element.resource->pool_index = pool_index;
 	}
@@ -10399,9 +10629,11 @@ void CustomResourcePool::InitializeVariable(size_t pool_index)
 			element.variable->persist_path_name = L"$" + persist_path_name + L"[" + std::to_wstring(pool_index) + L"]";
 	}
 	else {
+		const float before = element.variable->fval;
 		LogVariableWrite(&element.variable->fval);
 		element.variable->fval = variable_template->fval;
 		element.variable->flags = variable_template->flags;
+		TraceVariableWrite(element.variable, before);
 	}
 }
 
@@ -10462,8 +10694,10 @@ void CustomResourcePool::ResetVariable(CommandListVariable* variable)
 	if (!variable)
 		return;
 
+	const float before = variable->fval;
 	LogVariableWrite(&variable->fval);
 	variable->fval = variable_template->fval;
+	TraceVariableWrite(variable, before);
 }
 
 void CustomResourcePool::ResetElement(size_t pool_index, PoolElement::ResetType reset_type)
@@ -12308,6 +12542,7 @@ void PoolVariableOperation::SetVariableValue(CommandListState* state, CommandLis
 
 	LogVariableWrite(&dst->fval);
 	dst->fval = value;
+	TraceVariableWrite(dst, orig);
 
 	COMMAND_LIST_LOG(state, "  = %f\n", dst->fval);
 
@@ -13573,6 +13808,8 @@ void ResourceCopyTarget::SetResource(
 			if (custom_resource_keep_log && presentation_owned_depth)
 				custom_resource_keep_log->push_back(custom_resource);
 		}
+		if (variable_trace && custom_resource->traced)
+			trace_resource_assigned(custom_resource, res);
 		custom_resource->stride = stride;
 		custom_resource->offset = offset;
 		custom_resource->format = format;
@@ -16533,6 +16770,12 @@ void ResourceCopyOperation::run(CommandListState *state)
 		SetOrDeferResource(state, NULL, NULL, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
 		return;
 	}
+	// There is none to keep, and null is not what the mod asked to be kept
+	if ((src.type == ResourceCopyTargetType::SWAP_CHAIN || src.type == ResourceCopyTargetType::REAL_SWAP_CHAIN
+	     || src.type == ResourceCopyTargetType::FAKE_SWAP_CHAIN)
+	    && (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE || dst.type == ResourceCopyTargetType::POOL)
+	    && Dx12ShimNoPicture())
+		return;
 
 	ID3D11Resource* src_resource = NULL;
 	ID3D11View* src_view = NULL;
@@ -17076,6 +17319,25 @@ static bool is_frame_work_target(const ResourceCopyTarget &target)
 		&& !target.slot_expression && !target.range_start && !target.range_end && !target.slot_filter;
 }
 
+// One of the copies of a batch. A chain of conditions the optimiser folded
+// into one of them (ConditionalSlotCopyOperation) names nothing itself: it is
+// what its branches are, as the chain was before, each with its condition.
+static bool is_frame_work_copy(const ResourceCopyOperation *operation)
+{
+	if (auto folded = dynamic_cast<const ConditionalSlotCopyOperation *>(operation)) {
+		if (dx12_present_fault == 2)
+			return false;
+		for (const ConditionalSlotBranch &branch : folded->branches) {
+			if (branch.condition && !is_frame_state_expression(branch.condition->evaluatable.get()))
+				return false;
+			if (branch.op && !is_frame_work_copy(branch.op.get()))
+				return false;
+		}
+		return true;
+	}
+	return is_frame_work_target(operation->src) && is_frame_work_target(operation->dst);
+}
+
 static bool is_frame_work_list(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen);
 static bool is_frame_work_call(CommandListCommand *command, unsigned depth, std::unordered_set<CommandList*> &seen);
 
@@ -17138,7 +17400,7 @@ static bool is_frame_work_list(CommandList *list, unsigned depth, std::unordered
 			continue;
 		} else if (auto batch = dynamic_cast<ShaderResourceBatch *>(command)) {
 			for (const auto &operation : batch->operations) {
-				if (!is_frame_work_target(operation->src) || !is_frame_work_target(operation->dst))
+				if (!is_frame_work_copy(operation.get()))
 					return false;
 			}
 		} else if (auto clear = dynamic_cast<ClearViewCommand *>(command)) {
@@ -17943,6 +18205,7 @@ void ConstantAssignmentBatch::run(CommandListState *state)
 
 			LogVariableWrite(&assignment.var->fval);
 			assignment.var->fval = assignment.val;
+			TraceVariableWrite(assignment.var, orig);
 
 			if ((assignment.var->flags & VariableFlags::PERSIST) && assignment.val != orig)
 				MarkPersistentVariableDirty(assignment.var);

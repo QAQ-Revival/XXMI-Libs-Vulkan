@@ -127,12 +127,18 @@ their existing duration defaults.
   `track_texture_updates = 1` and `match_lower_mip_textures = 1`.
 - `try.sh <test> [args]`: runs one test ini and prints the summary from
   `vk_report.txt`.
-- `merges.sh [same] [faults] [dispatch]`: runs `case/tests/merges_check.ini`
-  and `test_modular_dispatch_state.ini` with `[Rendering] dx12_check_merges`
-  on, which the other checks leave off, and reads `vk_events.txt`. Textures
-  put together by a compute shader have to be reported the same at every
-  step, and each `dx12_check_merges_fault` has to be reported with its
-  step, its squares and what they hold.
+- `merges.sh [same] [faults] [dispatch] [present]`: runs
+  `case/tests/merges_check.ini`, `test_modular_dispatch_state.ini` and
+  `present_block.ini` with `[Rendering] dx12_check_merges` on, which the
+  other checks leave off, and reads `vk_events.txt`. Textures put together
+  by a compute shader have to be reported the same at every step, and each
+  `dx12_check_merges_fault` has to be reported with its step, its squares
+  and what they hold. `present` has a character come into view whose
+  modules each put a texture together once and clear the variable that
+  asks for it: both textures have to be there whether the picture of that
+  frame is presented at once, late or not at all before the next frame
+  ends (`dx12_present_fault = 1`), neither with `dx12_present_fault = 2`,
+  and `dx12_trace_variables` has to tell each write.
 
 Run the other harness options by hand and read their output. These are
 `--overlay`, `--bonetick`, `--unmapped`, `--map2`, `--gpufilled`, `--reload`

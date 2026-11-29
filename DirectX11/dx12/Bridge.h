@@ -359,6 +359,16 @@ void Dx12ShimFramePresented();
 // the one before it. Started over once it has grown to a quarter of a megabyte.
 void Dx12EventNote(const char *format, ...);
 
+// [Rendering] dx12_present_fault, for trying what dx12/PresentPass.cpp does
+// for a frame of the game that no picture is presented of: with 1, the
+// presents that come for a frame whose [Present] left commands for a picture
+// are taken as not having come. With 2, a frame whose first picture comes
+// late or not at all is left as it was before either was looked after, and a
+// chain of conditions folded into a batch of copies keeps its block from
+// running whole at the frame boundary, as it did then: what a mod loses by
+// that is to be seen again, with dx12_trace_variables. For development.
+extern int dx12_present_fault;
+
 // Where the time of the engine goes, summed for a line of vk_perf.txt next to
 // the DLL. One is written every ten seconds for as long as the D3D12 swap
 // chain presents, whatever log_level is: a frame rate that has dropped is to be
@@ -419,6 +429,11 @@ struct Dx12Perf {
 	// command only the pictures run wrote in [Present] as well, where the
 	// write of the key stays
 	UINT64 input_written, input_stayed;
+	// Frames of the game whose first picture came later after their end than
+	// a present is otherwise taken to be of the frame before it, and frames
+	// that had no picture at all when the next ended, with commands of
+	// [Present] left for one (dx12/PresentPass.cpp)
+	UINT64 pictures_late, pictures_none;
 	// By any thread, with InterlockedIncrement64: submissions of the game
 	// with draws of mods that could not have the GPU wait for the D3D12
 	// device, by why: vkQueueSubmit2, more than one VkSubmitInfo, and

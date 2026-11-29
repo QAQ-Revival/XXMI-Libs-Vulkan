@@ -30,3 +30,8 @@ bool Dx12DrawOverlay();
 // What "bb" is in a command list: the buffer that will be presented next,
 // with a reference. NULL if nothing is being presented through us.
 ID3D11Resource* Dx12ShimBackBuffer();
+// While [Present] runs for a frame of the game that no picture was presented
+// of, which has no such buffer: a command that would keep it in a custom
+// resource leaves the resource as it is, as it was left when such a frame
+// had none of this run.
+bool Dx12ShimNoPicture();
