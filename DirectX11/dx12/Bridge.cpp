@@ -5,6 +5,8 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <wrl/client.h>
@@ -994,15 +996,23 @@ static ULONGLONG evicted_time;
 // again last failed
 static UINT presents = 1, failed_present;
 
+// For vk_perf.txt: how many resources were made for mods and let go of
+static LONG resources_made, resources_gone;
+static LONG64 resources_made_bytes, resources_gone_bytes;
+
 void Dx12ShimTrackResidency(ShimResource *resource, bool tracked)
 {
 	if (tracked) {
 		resource->residency_index = residents.size();
 		resource->used_time = present_time;
 		residents.push_back(resource);
+		resources_made++;
+		resources_made_bytes += resource->allocated;
 		return;
 	}
 
+	resources_gone++;
+	resources_gone_bytes += resource->allocated;
 	residents.back()->residency_index = resource->residency_index;
 	residents[resource->residency_index] = residents.back();
 	residents.pop_back();
@@ -1707,6 +1717,56 @@ void Dx12ShimPinsAbandoned(std::vector<IUnknown*> *pins, bool executed)
 	pins->clear();
 }
 
+// What the memory of the mods is made up of: the resources there are by what
+// they are, those of the same kind as one, the kinds that take the most first.
+// A buffer by its size, a texture by its size, levels and format; "written"
+// for what a shader or a draw can write.
+static std::string resource_kinds()
+{
+	struct Kind {
+		UINT count, evicted;
+		UINT64 bytes;
+	};
+	const size_t KINDS_SHOWN = 14;
+	std::map<std::tuple<int, UINT64, UINT, UINT, int, int>, Kind> kinds;
+	std::vector<std::pair<UINT64, const std::pair<const std::tuple<int, UINT64, UINT, UINT, int, int>, Kind>*>> order;
+	std::string text;
+	char part[160];
+
+	for (const ShimResource *resource : residents) {
+		const D3D12_RESOURCE_DESC &desc = resource->desc;
+		Kind &kind = kinds[std::make_tuple((int)desc.Dimension, desc.Width, desc.Height, (UINT)desc.MipLevels,
+			(int)desc.Format, (int)desc.Flags)];
+
+		kind.count++;
+		kind.evicted += resource->evicted;
+		kind.bytes += resource->allocated;
+	}
+	for (const auto &kind : kinds)
+		order.push_back({ kind.second.bytes, &kind });
+	std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+
+	for (size_t i = 0; i < order.size() && i < KINDS_SHOWN; i++) {
+		const auto &key = order[i].second->first;
+		const Kind &kind = order[i].second->second;
+		const bool written = !!(std::get<5>(key) & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+			| D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+
+		if (std::get<0>(key) == D3D12_RESOURCE_DIMENSION_BUFFER) {
+			sprintf_s(part, "%s%u buffers of %llu KB%s, %llu MB (%u evicted)", i ? "; " : "", kind.count,
+				std::get<1>(key) >> 10, written ? " written" : "", kind.bytes >> 20, kind.evicted);
+		} else {
+			sprintf_s(part, "%s%u textures %llux%u with %u levels of format %d%s, %llu MB (%u evicted)", i ? "; " : "",
+				kind.count, std::get<1>(key), std::get<2>(key), std::get<3>(key), std::get<4>(key),
+				written ? " written" : "", kind.bytes >> 20, kind.evicted);
+		}
+		text += part;
+	}
+	sprintf_s(part, "; %zu kinds in all", kinds.size());
+	text += part;
+	return text;
+}
+
 // What dx12_perf has summed since the last line, for a frame of the game: one
 // its Vulkan device presented, or one of the D3D12 swap chain where the game
 // draws with D3D12.
@@ -1720,6 +1780,8 @@ static void perf_line()
 	static UINT last_presents, last_vk_frame, last_frame_no;
 	static LONG last_evictions, last_restores;
 	static LONG64 last_eviction_bytes, last_restore_ticks;
+	static LONG last_made, last_gone;
+	static LONG64 last_made_bytes, last_gone_bytes;
 	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
 	LARGE_INTEGER counter, frequency;
 	double seconds, tick_ms, ms, each, frames;
@@ -1807,6 +1869,12 @@ static void perf_line()
 			unloaded_resources, file_resources_loaded_again, idle_copies_released,
 			vk_shared, vk_shared_bytes >> 20);
 
+		Dx12PerfNote("  The resources of mods on the D3D12 device: %ld textures (%lld MB) and %ld buffers (%lld MB); since the last "
+			"line %ld were made (%lld MB) and %ld let go of (%lld MB); the most by kind: %s",
+			dx12_memory.textures, dx12_memory.texture_bytes >> 20, dx12_memory.buffers, dx12_memory.buffer_bytes >> 20,
+			resources_made - last_made, (resources_made_bytes - last_made_bytes) >> 20,
+			resources_gone - last_gone, (resources_gone_bytes - last_gone_bytes) >> 20, resource_kinds().c_str());
+
 		Dx12PerfNote("  Noting the variables at a frame boundary: %.2f ms for %zu global ones, %.2f ms for %zu local ones of "
 			"[Present], %.2f ms for %zu ini params, %.2f ms letting go of what was noted of %zu pools and %zu custom resources",
 			(now.snapshot[0] - last.snapshot[0]) * ms, now.snapshot_globals,
@@ -1849,6 +1917,10 @@ static void perf_line()
 	last_restores = dx12_memory.restores;
 	last_eviction_bytes = dx12_memory.eviction_bytes;
 	last_restore_ticks = dx12_memory.restore_ticks;
+	last_made = resources_made;
+	last_gone = resources_gone;
+	last_made_bytes = resources_made_bytes;
+	last_gone_bytes = resources_gone_bytes;
 }
 
 void Dx12ShimFramePresented()
