@@ -7741,22 +7741,90 @@ bail:
 
 #pragma region ResourcePool
 
+CopyPoolStats copy_pool_stats;
+
 ResourcePool::~ResourcePool()
 {
-	ResourcePoolCache::iterator i;
-
-	for (i = cache.begin(); i != cache.end(); i++) {
-		if (i->second.first)
-			i->second.first->Release();
-	}
-	cache.clear();
+	clear();
 }
 
-void ResourcePool::emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device)
+void ResourcePool::emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device,
+		UINT buffer_bytes, bool trimmable, ULONGLONG now)
 {
 	if (resource)
 		resource->AddRef();
-	cache.emplace(hash, pair<ID3D11Resource*, ID3D11Device*>{resource, device});
+	if (!cache.emplace(hash, ResourcePoolEntry{resource, device, buffer_bytes, trimmable, now}).second || !buffer_bytes)
+		return;
+	copy_pool_stats.buffers[of_custom_resource]++;
+	copy_pool_stats.buffer_bytes[of_custom_resource] += buffer_bytes;
+}
+
+ResourcePoolCache::iterator ResourcePool::release(ResourcePoolCache::iterator entry, bool trimmed)
+{
+	const ResourcePoolEntry &pooled = entry->second;
+
+	if (pooled.buffer_bytes) {
+		copy_pool_stats.buffers[of_custom_resource]--;
+		copy_pool_stats.buffer_bytes[of_custom_resource] -= pooled.buffer_bytes;
+		if (trimmed) {
+			copy_pool_stats.trimmed++;
+			copy_pool_stats.trimmed_bytes += pooled.buffer_bytes;
+		}
+	}
+	// Whatever it is still bound to, or was assigned to by reference, has
+	// references of its own
+	if (pooled.resource)
+		pooled.resource->Release();
+	return cache.erase(entry);
+}
+
+void ResourcePool::clear()
+{
+	while (!cache.empty())
+		release(cache.begin());
+}
+
+void ResourcePool::trim(ID3D11Resource *keep, ULONGLONG now)
+{
+	ResourcePoolCache::iterator i, oldest;
+	size_t buffers = 0;
+
+	for (i = cache.begin(); i != cache.end();) {
+		if (!i->second.trimmable) {
+			i++;
+		} else if (i->second.resource != keep && now - i->second.used_time >= COPY_POOL_IDLE_MS) {
+			i = release(i, true);
+		} else {
+			buffers++;
+			i++;
+		}
+	}
+
+	// Sizes that keep changing within the time, as many of them as there
+	// are draws: the one about to be made is not to be one more each time
+	while (buffers >= COPY_POOL_BUFFERS_MAX) {
+		oldest = cache.end();
+		for (i = cache.begin(); i != cache.end(); i++) {
+			if (i->second.trimmable && i->second.resource != keep
+			    && (oldest == cache.end() || i->second.used_time < oldest->second.used_time))
+				oldest = i;
+		}
+		if (oldest == cache.end())
+			break;
+		release(oldest, true);
+		buffers--;
+	}
+}
+
+static UINT pooled_buffer_bytes(const D3D11_BUFFER_DESC *desc)
+{
+	return desc->ByteWidth;
+}
+
+template <typename DescType>
+static UINT pooled_buffer_bytes(const DescType *desc)
+{
+	return 0;
 }
 
 template <typename ResourceType,
@@ -7773,12 +7841,16 @@ static ResourceType* GetResourceFromPool(
 		ResourcePool *resource_pool,
 		CommandListState *state,
 		DescType *desc,
-		bool *resource_ready)
+		bool *resource_ready,
+		// Whether the copy writes all of the resource, a buffer of the D3D12
+		// device of the shim: see ResourcePoolEntry::trimmable
+		bool overwritten = false)
 {
 	// NULL can mean either reuse of the current allocation or creation failure.
 	// Report readiness separately so callers retain the cached view on reuse
 	// while still refusing to copy into an incompatible old resource on failure.
 	*resource_ready = false;
+	const ULONGLONG now = overwritten ? GetTickCount64() : 0;
 	ResourceType *resource = NULL;
 	DescType old_desc;
 	uint32_t hash;
@@ -7795,12 +7867,16 @@ static ResourceType* GetResourceFromPool(
 
 	pool_i = Profiling::lookup_map(resource_pool->cache, hash, &Profiling::resource_pool_lookup_overhead);
 	if (pool_i != resource_pool->cache.end()) {
-		resource = (ResourceType*)pool_i->second.first;
-		old_device = pool_i->second.second;
+		resource = (ResourceType*)pool_i->second.resource;
+		old_device = pool_i->second.device;
 		if (!resource)
 			return NULL;
 
 		if (old_device == state->mOrigDevice1) {
+			if (overwritten)
+				pool_i->second.used_time = now;
+			else
+				pool_i->second.trimmable = false;
 			*resource_ready = true;
 			if (resource == dst_resource)
 				return NULL;
@@ -7812,9 +7888,11 @@ static ResourceType* GetResourceFromPool(
 		}
 
 		LogInfo("Device mismatch, discarding %S from resource pool\n", ini_line->c_str());
-		resource_pool->cache.erase(pool_i);
-		resource->Release();
+		resource_pool->release(pool_i);
 	}
+
+	if (overwritten)
+		resource_pool->trim(dst_resource, now);
 
 	LogInfo("Creating cached resource %S\n", ini_line->c_str());
 	Profiling::resources_created++;
@@ -7833,7 +7911,8 @@ static ResourceType* GetResourceFromPool(
 
 		return NULL;
 	}
-	resource_pool->emplace(hash, resource, state->mOrigDevice1);
+	resource_pool->emplace(hash, resource, state->mOrigDevice1, pooled_buffer_bytes(desc), overwritten, now);
+	copy_pool_stats.made += !!pooled_buffer_bytes(desc);
 	size = resource_pool->cache.size();
 	if (size > 1)
 		LogInfo("  NOTICE: cache now contains %Ii resources\n", size);
@@ -8213,6 +8292,8 @@ static ULONGLONG file_resource_clock;
 static std::vector<CustomResource*> loaded_file_resources;
 unsigned file_resources_loaded_again;
 unsigned idle_copies_released;
+unsigned idle_copy_resources;
+UINT64 idle_copy_bytes;
 static unsigned ReleaseIdleCopies(ULONGLONG now, ULONGLONG idle_ms, bool stale);
 
 CustomResource::CustomResource() :
@@ -8251,7 +8332,9 @@ CustomResource::CustomResource() :
 	height_multiply(1.0f),
 	initial_data(NULL),
 	initial_data_size(0)
-{}
+{
+	resource_pool.of_custom_resource = true;
+}
 
 CustomResource::~CustomResource()
 {
@@ -8390,6 +8473,7 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 
 	if (!filename.empty()) {
 		CustomResourceFileLoad load;
+		Dx12ShimDoing doing("reading the file of a resource of a mod");
 
 		LoadFile(mOrigDevice1, this->bind_flags, this->misc_flags, &load);
 		ApplyFileLoad(&load);
@@ -14266,10 +14350,14 @@ static ID3D11Buffer *RecreateCompatibleBuffer(
 		DXGI_FORMAT format,
 		UINT *buf_src_size,
 		UINT *buf_dst_size,
-		bool *resource_ready)
+		bool *resource_ready,
+		// Whether the copy is of the contents, not of the description alone
+		bool contents)
 {
 	D3D11_BUFFER_DESC new_desc;
 	ID3D11Buffer *buffer = NULL;
+	// See ResourcePoolEntry::trimmable
+	bool overwritten = contents && is_shim_device(state->mOrigDevice1);
 
 	// Preserve an explicitly requested copy size before the compatibility
 	// logic below adjusts the destination size. Zero means use the default size.
@@ -14391,6 +14479,8 @@ static ID3D11Buffer *RecreateCompatibleBuffer(
 	if (dst && dst->type == ResourceCopyTargetType::CUSTOM_RESOURCE) {
 		CustomResource* dst_custom_resource = dst->GetCustomResource(state, true);
 		dst_custom_resource->OverrideBufferDesc(&new_desc);
+		if (dst_custom_resource->override_byte_width != -1 || dst_custom_resource->override_array != -1)
+			overwritten = false;
 	}
 	// Overrides may use stride to calculate byte_width or array length. That
 	// metadata still reaches SetResource, but only structured allocations have
@@ -14400,7 +14490,7 @@ static ID3D11Buffer *RecreateCompatibleBuffer(
 		new_desc.StructureByteStride = 0;
 
 	return GetResourceFromPool<ID3D11Buffer, D3D11_BUFFER_DESC, &ID3D11Device::CreateBuffer>
-		(ini_line, src_resource, dst_resource, resource_pool, state, &new_desc, resource_ready);
+		(ini_line, src_resource, dst_resource, resource_pool, state, &new_desc, resource_ready, overwritten);
 }
 
 static DXGI_FORMAT MakeTypeless(DXGI_FORMAT fmt)
@@ -14693,7 +14783,8 @@ static bool RecreateCompatibleResource(
 	switch (src_dimension) {
 		case D3D11_RESOURCE_DIMENSION_BUFFER:
 			res = RecreateCompatibleBuffer(ini_line, src, dst, (ID3D11Buffer*)src_resource, (ID3D11Buffer*)*dst_resource,
-				resource_pool, src_view, bind_flags, misc_flags, state, stride, offset, format, buf_src_size, buf_dst_size, &resource_ready);
+				resource_pool, src_view, bind_flags, misc_flags, state, stride, offset, format, buf_src_size, buf_dst_size, &resource_ready,
+				!(options & ResourceCopyOptions::COPY_DESC));
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
 			res = RecreateCompatibleTexture<ID3D11Texture1D, D3D11_TEXTURE1D_DESC, &ID3D11Device::CreateTexture1D>
@@ -15640,11 +15731,15 @@ static unsigned ReleaseIdleCopies(ULONGLONG now, ULONGLONG idle_ms, bool stale)
 			operation->cached_view->Release();
 			operation->cached_view = NULL;
 		}
-		for (auto &pooled : operation->resource_pool.cache) {
-			if (pooled.second.first)
-				pooled.second.first->Release();
+		// cached_resource is one of these
+		for (const auto &pooled : operation->resource_pool.cache) {
+			if (!pooled.second.resource)
+				continue;
+			idle_copy_resources++;
+			if (is_shim_device(pooled.second.device))
+				idle_copy_bytes += ShimResourceOf(pooled.second.resource)->allocated;
 		}
-		operation->resource_pool.cache.clear();
+		operation->resource_pool.clear();
 		ForgetIdleCopy(operation);
 		released++;
 	}

@@ -768,16 +768,64 @@ extern ResourceFilters resourceFilters;
 // the description size of each resource type is unique - and it would be
 // highly unusual (though not forbidden) to mix different resource types in a
 // single pool anyway.
-typedef unordered_map<uint32_t, pair<ID3D11Resource*, ID3D11Device*>> ResourcePoolCache;
+//
+// On the D3D12 device of the shim a buffer of the game has the size from where
+// it is bound to its end (VkScopeVertexBuffer), which is another with every
+// place the game moves a mesh to: a pool asked for a copy of vb0 would grow by
+// a buffer for each for as long as the game runs. So the buffers of a pool
+// that a copy writes all of are let go of once no copy has asked for their
+// size for COPY_POOL_IDLE_MS, see trim().
+struct ResourcePoolEntry {
+	// NULL where the resource could not be made, which is not tried again
+	ID3D11Resource *resource;
+	ID3D11Device *device;
+	// Of a buffer, the size it was made with. 0 for a texture.
+	UINT buffer_bytes;
+	// Whether trim() may let go of it: a buffer every copy that asked for
+	// it writes in full, so that it holds nothing the next one to ask for
+	// its size would not write again. Not with copy_desc, which leaves what
+	// is in it to others, nor where the custom resource it is for sets a size
+	// of its own, which a copy may write only the start of.
+	bool trimmable;
+	// GetTickCount64 when a copy last asked for it, if trimmable
+	ULONGLONG used_time;
+};
+typedef unordered_map<uint32_t, ResourcePoolEntry> ResourcePoolCache;
+const ULONGLONG COPY_POOL_IDLE_MS = 2000;
+const size_t COPY_POOL_BUFFERS_MAX = 16;
 class ResourcePool
 {
 public:
 	ResourcePoolCache cache;
+	// Which of the two counts of copy_pool_stats its buffers are in
+	bool of_custom_resource = false;
 
 	~ResourcePool();
 
-	void emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device);
+	void emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device,
+			UINT buffer_bytes = 0, bool trimmable = false, ULONGLONG now = 0);
+	// Lets go of the entry. trimmed is for copy_pool_stats.
+	ResourcePoolCache::iterator release(ResourcePoolCache::iterator entry, bool trimmed = false);
+	void clear();
+	// Before a buffer is added: lets go of those no copy has asked for since
+	// COPY_POOL_IDLE_MS before now, and of the ones longest unused while
+	// there are COPY_POOL_BUFFERS_MAX. keep is what the destination has now,
+	// which stays.
+	void trim(ID3D11Resource *keep, ULONGLONG now);
 };
+
+// For vk_perf.txt, counted as the pools change. [0] is for the pools of the
+// commands that copy to a slot, [1] for those of custom resources.
+struct CopyPoolStats {
+	// The buffers the pools hold now
+	LONG buffers[2];
+	LONG64 buffer_bytes[2];
+	// Since the process started: buffers made for a size a pool had none
+	// of, and those trim() let go of
+	LONG made, trimmed;
+	LONG64 trimmed_bytes;
+};
+extern CopyPoolStats copy_pool_stats;
 
 class CustomResourcePool;
 
@@ -972,9 +1020,13 @@ extern CustomResources customResources;
 // With them go the copies a "slot = copy Resource" command keeps for itself
 // between its runs, counted in idle_copies_released: the next run copies all
 // of the source again, so only the making of the copy is saved by keeping it.
+// idle_copy_resources and idle_copy_bytes count the resources those commands
+// had kept.
 unsigned ReleaseIdleFileResources(ULONGLONG now, ULONGLONG idle_ms);
 extern unsigned file_resources_loaded_again;
 extern unsigned idle_copies_released;
+extern unsigned idle_copy_resources;
+extern UINT64 idle_copy_bytes;
 // Before customResources is cleared
 void ForgetLoadedFileResources();
 

@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 #include <wrl/client.h>
+#include <psapi.h>
 
 #include "DeviceRemoved.h"
 #include "Dx12CommandList.h"
@@ -212,6 +213,8 @@ static bool game_list_uses(IUnknown *object)
 
 static CRITICAL_SECTION shim_lock;
 static INIT_ONCE shim_lock_once = INIT_ONCE_STATIC_INIT;
+const char *volatile dx12_shim_doing;
+volatile ULONGLONG dx12_shim_doing_since;
 Dx12Perf dx12_perf;
 char dx12_perf_differed[160];
 // The time stamp counter when the lock was last taken by a thread that did not
@@ -1039,6 +1042,16 @@ bool Dx12ShimProcessMemory(DXGI_QUERY_VIDEO_MEMORY_INFO *info)
 	return adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, info));
 }
 
+// What the process has committed that is its own. A resource of the D3D12
+// device that was evicted is kept by Windows in memory of the system.
+static UINT64 process_private_bytes()
+{
+	PROCESS_MEMORY_COUNTERS_EX counters = { sizeof(counters) };
+
+	return GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&counters, sizeof(counters))
+		? counters.PrivateUsage : 0;
+}
+
 static void describe_resource(char *text, size_t size, const ShimResource *resource)
 {
 	if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
@@ -1188,11 +1201,12 @@ static void evict_idle()
 // command list has asked for it for dx12_unload_idle_seconds, or for
 // dx12_unload_pressure_seconds while the process is over the share of its
 // budget evict_idle goes by, and the next command list to ask loads the file
-// again (ReleaseIdleFileResources).
+// again (ReleaseIdleFileResources). Over all of the budget it is no less:
+// most of what went after 5 s then was asked for again at once, and its file
+// read on the thread running the command lists.
 const ULONGLONG SHARED_FILE_GRACE_MS = 10000;
 // Percent of the memory of the system in use
 const DWORD SYSTEM_MEMORY_LOAD_HIGH = 85;
-const ULONGLONG OVER_BUDGET_IDLE_MS = 5000;
 static LONG unloaded_resources;
 
 static void unload_idle()
@@ -1215,12 +1229,6 @@ static void unload_idle()
 			> memory.Budget / 100 * G->dx12_evict_budget_percent)
 	    || (GlobalMemoryStatusEx(&system) && system.dwMemoryLoad >= SYSTEM_MEMORY_LOAD_HIGH))
 		idle_ms = min(idle_ms, (ULONGLONG)G->dx12_unload_pressure_seconds * 1000);
-	// Over all of the budget, making anything resident starts to fail, and
-	// what a mod computes once with it is then wrong for good: whatever is
-	// not in use goes at once. Not less than a few sweeps, as the clock of a
-	// use is that of the sweep before it.
-	if (memory.Budget && memory.CurrentUsage > memory.Budget)
-		idle_ms = min(idle_ms, OVER_BUDGET_IDLE_MS);
 	// A view the context remembers keeps its resource
 	if (dx12_shim && dx12_shim->hacker_context)
 		dx12_shim->hacker_context->ExpireUnusedShaderResourceViews();
@@ -1303,6 +1311,7 @@ HRESULT Dx12ShimCreateResource(const D3D12_RESOURCE_DESC *desc, ID3D12Resource *
 {
 	D3D12_HEAP_PROPERTIES heap = {};
 	HRESULT hr;
+	Dx12ShimDoing doing("making a resource for a mod");
 
 	// A texture the game's Vulkan device may be to draw with is made so that
 	// that device can have an image in the same memory (make_shared_image of
@@ -1404,8 +1413,11 @@ void Dx12ShimResidencyWait(ID3D12CommandQueue *queue)
 {
 	UINT64 value = residency_asked;
 
-	if (value && residency_fence->GetCompletedValue() < value)
+	if (value && residency_fence->GetCompletedValue() < value) {
+		Dx12ShimDoing doing("having a queue wait for resources to be in the memory of the GPU");
+
 		queue->Wait(residency_fence, value);
+	}
 }
 
 bool Dx12ShimUseResource(ShimResource *resource)
@@ -1427,11 +1439,15 @@ bool Dx12ShimUseResource(ShimResource *resource)
 	}
 
 	QueryPerformanceCounter(&start);
-	hr = make_resident_again(pageable);
-	// With room made by evicting whatever else is not in use, short of
-	// what was used since the last present
-	if (FAILED(hr) && evict(resource->allocated, present_time - 1))
+	{
+		Dx12ShimDoing doing("bringing an evicted resource of a mod back into the memory of the GPU");
+
 		hr = make_resident_again(pageable);
+		// With room made by evicting whatever else is not in use, short
+		// of what was used since the last present
+		if (FAILED(hr) && evict(resource->allocated, present_time - 1))
+			hr = make_resident_again(pageable);
+	}
 	QueryPerformanceCounter(&end);
 	dx12_memory.restore_ticks += end.QuadPart - start.QuadPart;
 	if (FAILED(hr)) {
@@ -1788,6 +1804,8 @@ static void perf_line()
 	static LONG64 last_eviction_bytes, last_restore_ticks;
 	static LONG last_made, last_gone;
 	static LONG64 last_made_bytes, last_gone_bytes;
+	static CopyPoolStats last_pools;
+	MEMORYSTATUSEX system = { sizeof(system) };
 	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
 	LARGE_INTEGER counter, frequency;
 	double seconds, tick_ms, ms, each, frames;
@@ -1827,6 +1845,7 @@ static void perf_line()
 		ms = tick_ms / frames;
 		each = 1 / frames;
 		Dx12ShimProcessMemory(&memory);
+		GlobalMemoryStatusEx(&system);
 		UINT64 vk_textures, vk_buffers, vk_shared_bytes;
 		UINT vk_shared;
 		VkModsMemory(&vk_textures, &vk_buffers, &vk_shared, &vk_shared_bytes);
@@ -1842,8 +1861,10 @@ static void perf_line()
 			"%.0f KB; storage buffers %.2f ms, %.0f KB read, %.0f KB uploaded; the game's present calls %.2f ms. "
 			"GPU memory %llu of %llu MB, of mods %lld MB; mods evicted %ld (%lld MB), brought back %ld in %.1f ms; "
 			"%ld MB of that evicted now; on the game's device %llu MB for textures of mods and %llu MB for their meshes; "
-			"%ld unused resources of files let go of, %u loaded again, %u copies kept by commands let go of; "
-			"%u textures (%llu MB) read by the game's device where the D3D12 device has them",
+			"%ld unused resources of files let go of, %u loaded again, %u copies kept by commands let go of "
+			"(%u resources, %llu MB); "
+			"%u textures (%llu MB) read by the game's device where the D3D12 device has them; "
+			"%llu MB of private memory in the process, %llu MB of commit left in the system",
 			numbered / seconds, game_frames / seconds, shown / seconds,
 			d.ticks[DX12_PERF_LOCK_HELD] * ms, d.count[DX12_PERF_LOCK_HELD] * each,
 			d.ticks[DX12_PERF_LOCK_WAIT] * ms, d.count[DX12_PERF_LOCK_WAIT] * each,
@@ -1873,13 +1894,24 @@ static void perf_line()
 			evictions, eviction_bytes >> 20, restores, restore_ticks * 1000.0 / frequency.QuadPart,
 			(LONG)(dx12_memory.evicted_bytes >> 20), vk_textures >> 20, vk_buffers >> 20,
 			unloaded_resources, file_resources_loaded_again, idle_copies_released,
-			vk_shared, vk_shared_bytes >> 20);
+			idle_copy_resources, idle_copy_bytes >> 20,
+			vk_shared, vk_shared_bytes >> 20,
+			process_private_bytes() >> 20, system.ullAvailPageFile >> 20);
 
 		Dx12PerfNote("  The resources of mods on the D3D12 device: %ld textures (%lld MB) and %ld buffers (%lld MB); since the last "
 			"line %ld were made (%lld MB) and %ld let go of (%lld MB); the most by kind: %s",
 			dx12_memory.textures, dx12_memory.texture_bytes >> 20, dx12_memory.buffers, dx12_memory.buffer_bytes >> 20,
 			resources_made - last_made, (resources_made_bytes - last_made_bytes) >> 20,
 			resources_gone - last_gone, (resources_gone_bytes - last_gone_bytes) >> 20, resource_kinds().c_str());
+
+		Dx12PerfNote("  Buffers that copies keep for the sizes they were asked for: %ld (%lld MB) by commands that copy to a slot "
+			"and %ld (%lld MB) by custom resources; since the last line %ld were made for a size none was kept for and "
+			"%ld (%lld MB) let go of, unused for %llu s or more than %zu to a command or resource",
+			copy_pool_stats.buffers[0], copy_pool_stats.buffer_bytes[0] >> 20,
+			copy_pool_stats.buffers[1], copy_pool_stats.buffer_bytes[1] >> 20,
+			copy_pool_stats.made - last_pools.made, copy_pool_stats.trimmed - last_pools.trimmed,
+			(copy_pool_stats.trimmed_bytes - last_pools.trimmed_bytes) >> 20,
+			COPY_POOL_IDLE_MS / 1000, COPY_POOL_BUFFERS_MAX);
 
 		static UINT last_missed[4], last_unshared, last_shown_evicted, last_shown_stale;
 		static LONG last_unwaited;
@@ -1949,12 +1981,110 @@ static void perf_line()
 	last_gone = resources_gone;
 	last_made_bytes = resources_made_bytes;
 	last_gone_bytes = resources_gone_bytes;
+	last_pools = copy_pool_stats;
+}
+
+// Whether it is the engine, the GPU or the memory that holds a game up shows
+// only while it is held up, and the thread that could say is the one waiting.
+// So a thread of its own looks once a second for the last present, and once
+// there has been none for STALL_MS it writes to vk_events.txt who has the
+// locks, where the fences are and what memory is left. It takes neither lock
+// and waits for nothing: what it reads other threads write meanwhile, so the
+// numbers of a line may be of two moments. A game that is paused, minimised or
+// loading does not present either, which the lines cannot tell from one that
+// hangs. Once for each time the presents stop, STALL_NOTES_MAX times in a run.
+const ULONGLONG STALL_MS = 5000;
+const unsigned STALL_NOTES_MAX = 5;
+static std::atomic<ULONGLONG> stall_beat;
+static std::atomic<DWORD> stall_beat_thread;
+static HMODULE stall_watch_module;
+
+static void note_stall(ULONGLONG beat, ULONGLONG now, unsigned note)
+{
+	MEMORYSTATUSEX system = { sizeof(system) };
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
+	const DWORD shim_owner = (DWORD)(ULONG_PTR)shim_lock.OwningThread;
+	const DWORD engine_owner = (DWORD)(ULONG_PTR)G->mCriticalSection.OwningThread;
+	const char *doing = dx12_shim_doing;
+	const ULONGLONG doing_since = dx12_shim_doing_since;
+	char at[200] = "";
+
+	if (doing)
+		sprintf_s(at, ", which has been %s for %llu ms", doing, now > doing_since ? now - doing_since : 0);
+	else if (shim_owner)
+		strcpy_s(at, ", at nothing that is noted");
+	// What can take no time first: a call into the driver may not come back
+	Dx12EventNote("*** Nothing presented for %.1f s, which a game that is paused, minimised or loading does not do either "
+		"(stall %u of the %u noted in a run). The last present was by thread %lu. The lock of the D3D12 shim is held by "
+		"thread %lu%s; the lock of the engine by thread %lu (0: by none)",
+		(now - beat) / 1000.0, note, STALL_NOTES_MAX, stall_beat_thread.load(), shim_owner, at, engine_owner);
+
+	GlobalMemoryStatusEx(&system);
+	Dx12EventNote("***   Memory: %lu%% of the system's in use, %llu of %llu MB of commit left; %llu MB of private memory in the "
+		"process; of mods on the D3D12 device %lld MB, %lld MB of that evicted",
+		system.dwMemoryLoad, system.ullAvailPageFile >> 20, system.ullTotalPageFile >> 20, process_private_bytes() >> 20,
+		(dx12_memory.texture_bytes + dx12_memory.buffer_bytes) >> 20, dx12_memory.evicted_bytes >> 20);
+
+	Dx12EventNote("***   The fence of the D3D12 shim has reached %llu of the %llu signalled; of the resources asked to be "
+		"brought into the memory of the GPU %llu of %llu are there; the last submission of the game made to wait for the "
+		"fence on the GPU waits for %llu",
+		fence->GetCompletedValue(), fence_signalled, residency_fence ? residency_fence->GetCompletedValue() : 0,
+		residency_asked.load(), VkModsChainedFence());
+
+	if (Dx12ShimProcessMemory(&memory))
+		Dx12EventNote("***   GPU memory: %llu of %llu MB", memory.CurrentUsage >> 20, memory.Budget >> 20);
+}
+
+static DWORD WINAPI stall_watch_thread(void *param)
+{
+	ULONGLONG noted = 0;
+	unsigned notes = 0;
+
+	while (notes < STALL_NOTES_MAX) {
+		Sleep(1000);
+
+		const ULONGLONG beat = stall_beat, now = GetTickCount64();
+
+		if (beat == noted || now < beat + STALL_MS)
+			continue;
+		noted = beat;
+		note_stall(beat, now, ++notes);
+	}
+	FreeLibraryAndExitThread(stall_watch_module, 0);
+}
+
+// With the first present
+static void watch_stalls()
+{
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory;
+	HANDLE thread;
+
+	// Which looks the adapter up, before there is another thread to ask
+	Dx12ShimProcessMemory(&memory);
+	// The thread holds a reference on this DLL until it exits, as that of
+	// Dx12WatchDevice does
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&stall_watch_thread, &stall_watch_module))
+		return;
+	thread = CreateThread(NULL, 0, stall_watch_thread, NULL, 0, NULL);
+	if (!thread) {
+		FreeLibrary(stall_watch_module);
+		return;
+	}
+	CloseHandle(thread);
 }
 
 void Dx12ShimFramePresented()
 {
+	static bool watching;
+
 	release_retired();
 	present_time = GetTickCount64();
+	stall_beat.store(present_time, std::memory_order_relaxed);
+	stall_beat_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+	if (!watching) {
+		watching = true;
+		watch_stalls();
+	}
 	perf_line();
 	if (!upload_big_idle.empty())
 		release_idle_upload_buffers(fence->GetCompletedValue(), present_time);
@@ -2396,6 +2526,7 @@ HRESULT Dx12ShimSubmitAndWait()
 	if (SUCCEEDED(hr)) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_GPU_WAIT, L"for a mod to read back or a swap chain to resize");
 		Dx12PerfScope perf(DX12_PERF_GPU_WAIT);
+		Dx12ShimDoing doing("waiting for the GPU to reach the fence of the D3D12 shim");
 
 		hr = fence->SetEventOnCompletion(fence_signalled, fence_event);
 		if (SUCCEEDED(hr)) {
@@ -2427,6 +2558,8 @@ HRESULT Dx12ShimSubmitAndWait()
 	if (SUCCEEDED(hr))
 		hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 	Dx12LogInfo("*** Gave up waiting for the GPU to reach fence value %llu (0x%x)\n", fence_signalled, hr);
+	Dx12EventNote("*** Gave up waiting for the GPU, which the thread with the lock of the D3D12 shim did for 10 s unless the wait "
+		"itself failed (0x%x): its fence has reached %llu of the %llu signalled", hr, completed, fence_signalled);
 	return hr;
 }
 

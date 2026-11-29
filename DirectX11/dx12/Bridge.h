@@ -121,6 +121,36 @@ void Dx12ShimUnlock();
 // By the calling thread
 bool Dx12ShimLockHeld();
 
+// What the thread that holds the lock is at where it may wait for long, and
+// since when by GetTickCount64: for the lines vk_events.txt gets once nothing
+// has been presented for a while (stall_watch_thread), from a thread that can
+// take no lock to ask. Around the wait, by the thread with the lock; a thread
+// without it changes nothing.
+extern const char *volatile dx12_shim_doing;
+extern volatile ULONGLONG dx12_shim_doing_since;
+struct Dx12ShimDoing {
+	const char *previous;
+	ULONGLONG previous_since;
+	bool held;
+
+	Dx12ShimDoing(const char *what) : held(Dx12ShimLockHeld())
+	{
+		if (!held)
+			return;
+		previous = dx12_shim_doing;
+		previous_since = dx12_shim_doing_since;
+		dx12_shim_doing_since = GetTickCount64();
+		dx12_shim_doing = what;
+	}
+	~Dx12ShimDoing()
+	{
+		if (!held)
+			return;
+		dx12_shim_doing = previous;
+		dx12_shim_doing_since = previous_since;
+	}
+};
+
 // The result of a list's Close(), of the game's or ours
 void Dx12LogCloseFailure(ID3D12GraphicsCommandList *list, HRESULT hr);
 

@@ -239,6 +239,9 @@ void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 // shown is whether any of the command buffers has draws the engine was shown,
 // see VkModsCommandsShown: no other submission is one to wait.
 VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown);
+// The value of the last such fence a submission was made to wait for, 0 before
+// any. From any thread, without a lock: for a note of where things stand.
+UINT64 VkModsChainedFence();
 
 // Draws recorded to the command buffer that VkModsDraw does not see: the
 // indirect ones, at most as many as the call may make

@@ -3144,6 +3144,11 @@ static void destroy_shim_semaphores()
 // it waits for on the GPU, for VkModsDeviceLost
 static UINT64 chained_value;
 
+UINT64 VkModsChainedFence()
+{
+	return chained_value;
+}
+
 // With the lock of dx12/Bridge.h held
 static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 {
@@ -3155,6 +3160,7 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_TRANSFERS, L"copies on the CPU", transfers.size());
 	Dx12PerfScope perf(DX12_PERF_TRANSFERS);
+	Dx12ShimDoing doing("bringing what the mods made to the game's device before a submission of the game");
 	start = ticks();
 	// Nothing the CPU has to copy once the GPU is done
 	if (value && dx12_shim && transfers.empty() && copies_pending) {
