@@ -1199,15 +1199,21 @@ static void evict_idle()
 // its own copy of what a mod had it draw with, which stays where it is. So
 // what came from a file and nothing else is let go of altogether once no
 // command list has asked for it for dx12_unload_idle_seconds, or for
-// dx12_unload_pressure_seconds while the process is over the share of its
-// budget evict_idle goes by, and the next command list to ask loads the file
-// again (ReleaseIdleFileResources). Over all of the budget it is no less:
-// most of what went after 5 s then was asked for again at once, and its file
-// read on the thread running the command lists.
+// dx12_unload_pressure_seconds while memory is short, and the next command
+// list to ask loads the file again (ReleaseIdleFileResources), reading it on
+// the thread that runs the command lists. Over all of the budget it is no
+// less: most of what went after 5 s then was asked for again at once.
 const ULONGLONG SHARED_FILE_GRACE_MS = 10000;
 // Percent of the memory of the system in use
 const DWORD SYSTEM_MEMORY_LOAD_HIGH = 85;
+// What is evicted has gone to the memory of the system, where it would stay
+// for all of dx12_unload_idle_seconds, with the copies of meshes kept for a
+// Vulkan game's device there too
+const LONG64 UNLOAD_EVICTED_BYTES_HIGH = 2ll << 30;
 static LONG unloaded_resources;
+// For vk_perf.txt: the times unload_idle looked, one a second, and those it
+// found memory short
+static LONG unload_looks, unload_looks_short;
 
 static void unload_idle()
 {
@@ -1220,15 +1226,21 @@ static void unload_idle()
 		return;
 	unloaded_time = present_time;
 	idle_ms = (ULONGLONG)G->dx12_unload_idle_seconds * 1000;
-	// What was evicted counts as in use: evicting it is what brought the
-	// usage down, and it has gone to the memory of the system, where it
-	// would stay for all of dx12_unload_idle_seconds otherwise. That memory
-	// runs short as well, with the copies of meshes kept for a Vulkan
-	// game's device in it too.
-	if ((Dx12ShimProcessMemory(&memory) && memory.CurrentUsage + (UINT64)max(dx12_memory.evicted_bytes, (LONG64)0)
-			> memory.Budget / 100 * G->dx12_evict_budget_percent)
-	    || (GlobalMemoryStatusEx(&system) && system.dwMemoryLoad >= SYSTEM_MEMORY_LOAD_HIGH))
+	// Short is over dx12_unload_budget_percent of the budget, more evicted
+	// than UNLOAD_EVICTED_BYTES_HIGH, or the memory of the system nearly
+	// full. The use plus what was evicted against the share of the budget
+	// evict_idle goes by, as it was before, held nearly all the time at
+	// 3840x2160: the game alone took 59 to 81% of a budget that moves with
+	// the system, so some 2 GB of mods was enough, and a run with 1.9 to
+	// 3.9 GB of them let go of 1187 resources in its first minutes and read
+	// 249 back. 90% and 2 GB are set by those two runs and no more than that.
+	unload_looks++;
+	if ((Dx12ShimProcessMemory(&memory) && memory.CurrentUsage > memory.Budget / 100 * G->dx12_unload_budget_percent)
+	    || dx12_memory.evicted_bytes > UNLOAD_EVICTED_BYTES_HIGH
+	    || (GlobalMemoryStatusEx(&system) && system.dwMemoryLoad >= SYSTEM_MEMORY_LOAD_HIGH)) {
+		unload_looks_short++;
 		idle_ms = min(idle_ms, (ULONGLONG)G->dx12_unload_pressure_seconds * 1000);
+	}
 	// A view the context remembers keeps its resource
 	if (dx12_shim && dx12_shim->hacker_context)
 		dx12_shim->hacker_context->ExpireUnusedShaderResourceViews();
@@ -1249,11 +1261,28 @@ static ID3D12Fence *residency_fence;
 static std::mutex residency_lock;
 static std::atomic<UINT64> residency_asked;
 // For vk_perf.txt: the submissions that had nothing of the mods to execute
-// while a resource was still on its way back into the memory of the GPU. No
-// queue waits for it then, and whatever was to wait for the submission does
-// not either: a draw of a Vulkan game's that reads a texture where this
-// device has it (show_shared of vk/VkDrawPath.cpp) records nothing here.
-static LONG residency_unwaited;
+// while a resource was still on its way into the memory of the GPU, and that
+// another device was to wait for before reading there (Dx12ShimSubmit with
+// read_elsewhere), which had the queue wait for the resource and signal the
+// fence for that alone. And for how long the fence was held up by it: from
+// the submission to the first call that found the fence there, so no less
+// than it took, and up to a frame more.
+static LONG residency_waits;
+static LONG64 residency_wait_ticks;
+// The value of the fence the last of them had signalled, 0 once it is reached
+static UINT64 residency_wait_fence;
+static LARGE_INTEGER residency_wait_start;
+
+static void residency_wait_over()
+{
+	LARGE_INTEGER now;
+
+	if (!residency_wait_fence || fence->GetCompletedValue() < residency_wait_fence)
+		return;
+	QueryPerformanceCounter(&now);
+	residency_wait_ticks += now.QuadPart - residency_wait_start.QuadPart;
+	residency_wait_fence = 0;
+}
 
 static HRESULT enqueue_make_resident(ID3D12Pageable *pageable, Dx12ResourceCreationTiming *timing = nullptr)
 {
@@ -1805,6 +1834,7 @@ static void perf_line()
 	static LONG last_made, last_gone;
 	static LONG64 last_made_bytes, last_gone_bytes;
 	static CopyPoolStats last_pools;
+	static LONG last_looks, last_looks_short;
 	MEMORYSTATUSEX system = { sizeof(system) };
 	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
 	LARGE_INTEGER counter, frequency;
@@ -1864,7 +1894,8 @@ static void perf_line()
 			"%ld unused resources of files let go of, %u loaded again, %u copies kept by commands let go of "
 			"(%u resources, %llu MB); "
 			"%u textures (%llu MB) read by the game's device where the D3D12 device has them; "
-			"%llu MB of private memory in the process, %llu MB of commit left in the system",
+			"%llu MB of private memory in the process, %llu MB of commit left in the system; "
+			"memory was short for the unused resources of files at %ld of the %ld looks since the last line, one a second",
 			numbered / seconds, game_frames / seconds, shown / seconds,
 			d.ticks[DX12_PERF_LOCK_HELD] * ms, d.count[DX12_PERF_LOCK_HELD] * each,
 			d.ticks[DX12_PERF_LOCK_WAIT] * ms, d.count[DX12_PERF_LOCK_WAIT] * each,
@@ -1896,7 +1927,8 @@ static void perf_line()
 			unloaded_resources, file_resources_loaded_again, idle_copies_released,
 			idle_copy_resources, idle_copy_bytes >> 20,
 			vk_shared, vk_shared_bytes >> 20,
-			process_private_bytes() >> 20, system.ullAvailPageFile >> 20);
+			process_private_bytes() >> 20, system.ullAvailPageFile >> 20,
+			unload_looks_short - last_looks_short, unload_looks - last_looks);
 
 		Dx12PerfNote("  The resources of mods on the D3D12 device: %ld textures (%lld MB) and %ld buffers (%lld MB); since the last "
 			"line %ld were made (%lld MB) and %ld let go of (%lld MB); the most by kind: %s",
@@ -1914,20 +1946,25 @@ static void perf_line()
 			COPY_POOL_IDLE_MS / 1000, COPY_POOL_BUFFERS_MAX);
 
 		static UINT last_missed[4], last_unshared, last_shown_evicted, last_shown_stale;
-		static LONG last_unwaited;
+		static LONG last_waits;
+		static LONG64 last_wait_ticks;
 		UINT missed[4], unshared, shown_evicted, shown_stale, without_image;
 		VkModsTexturesMissed(missed, &unshared, &shown_evicted, &shown_stale, &without_image);
+		residency_wait_over();
 		Dx12PerfNote("  Draws left with the game's own texture where a mod had set one, since the last line: %u for a resource "
 			"without memory, %u for a texture no image could be made of, %u for an image yet to be filled, %u for one the "
 			"D3D12 device could not make ready; %u textures have no image now. Of the textures read where the D3D12 device "
 			"has them, since the last line: %u were given an image of their own for being written again, %u times one was "
 			"shown to a draw while evicted there, %u times one could not be made ready and was shown as it was; %ld "
-			"submissions had nothing of the mods to execute while a resource was still being brought back, which nothing "
-			"waited for",
+			"submissions had nothing of the mods to execute while a resource was still being brought back, and had the "
+			"game's submission wait for it by the fence of the D3D12 device all the same, which held that fence up for "
+			"%.1f ms in all, each from the submission to the first look that found it reached%s",
 			missed[0] - last_missed[0], missed[1] - last_missed[1], missed[2] - last_missed[2], missed[3] - last_missed[3],
 			without_image, unshared - last_unshared, shown_evicted - last_shown_evicted, shown_stale - last_shown_stale,
-			residency_unwaited - last_unwaited);
-		last_unwaited = residency_unwaited;
+			residency_waits - last_waits, (residency_wait_ticks - last_wait_ticks) * 1000.0 / frequency.QuadPart,
+			residency_wait_fence ? "; one is still waited for" : "");
+		last_waits = residency_waits;
+		last_wait_ticks = residency_wait_ticks;
 		memcpy(last_missed, missed, sizeof(missed));
 		last_unshared = unshared;
 		last_shown_evicted = shown_evicted;
@@ -1997,6 +2034,8 @@ static void perf_line()
 	last_made_bytes = resources_made_bytes;
 	last_gone_bytes = resources_gone_bytes;
 	last_pools = copy_pool_stats;
+	last_looks = unload_looks;
+	last_looks_short = unload_looks_short;
 }
 
 // Whether it is the engine, the GPU or the memory that holds a game up shows
@@ -2093,6 +2132,7 @@ void Dx12ShimFramePresented()
 	static bool watching;
 
 	release_retired();
+	residency_wait_over();
 	present_time = GetTickCount64();
 	stall_beat.store(present_time, std::memory_order_relaxed);
 	stall_beat_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
@@ -2445,7 +2485,7 @@ void Dx12ShimBeforeSubmit(void (*callback)())
 	before_submit = callback;
 }
 
-void Dx12ShimSubmit()
+void Dx12ShimSubmit(bool read_elsewhere)
 {
 	ID3D12CommandList *lists[2];
 	UINT count = 0;
@@ -2453,12 +2493,27 @@ void Dx12ShimSubmit()
 
 	if (before_submit)
 		before_submit();
+	residency_wait_over();
 
 	if (!list_used) {
 		const UINT64 asked = residency_asked;
 
-		if (asked && residency_fence->GetCompletedValue() < asked)
-			residency_unwaited++;
+		// Nothing to execute is not nothing to wait for: a texture a Vulkan
+		// game's device reads where this device has it (show_shared of
+		// vk/VkDrawPath.cpp) is asked back into the memory of the GPU with
+		// nothing recorded for it, and the game's submission waits for the
+		// fence of this queue and no other. So the queue waits for what was
+		// asked for and signals the fence after, as it does around a list.
+		// What was noted for the submission being recorded goes by that
+		// value, as it would have with a list that came to nothing.
+		if (read_elsewhere && asked && residency_fence->GetCompletedValue() < asked) {
+			Dx12ShimResidencyWait(shim.queue);
+			signal_shim_queue(++fence_signalled);
+			residency_waits++;
+			if (!residency_wait_fence)
+				QueryPerformanceCounter(&residency_wait_start);
+			residency_wait_fence = fence_signalled;
+		}
 		// Nothing recorded since the last submission can be using
 		// what was retired since
 		if (!retired.empty() && fence->GetCompletedValue() >= fence_signalled) {
@@ -2527,9 +2582,9 @@ void Dx12ShimFlush()
 	Dx12ShimUnlock();
 }
 
-HRESULT Dx12ShimSubmitAndWait()
+HRESULT Dx12ShimSubmitAndWait(bool read_elsewhere)
 {
-	Dx12ShimSubmit();
+	Dx12ShimSubmit(read_elsewhere);
 
 	UINT64 completed = fence->GetCompletedValue();
 	if (completed == UINT64_MAX)
@@ -2541,7 +2596,9 @@ HRESULT Dx12ShimSubmitAndWait()
 	if (SUCCEEDED(hr)) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_GPU_WAIT, L"for a mod to read back or a swap chain to resize");
 		Dx12PerfScope perf(DX12_PERF_GPU_WAIT);
-		Dx12ShimDoing doing("waiting for the GPU to reach the fence of the D3D12 shim");
+		Dx12ShimDoing doing(residency_wait_fence == fence_signalled
+			? "waiting for the GPU to have a resource of a mod back in its memory, which nothing was recorded for"
+			: "waiting for the GPU to reach the fence of the D3D12 shim");
 
 		hr = fence->SetEventOnCompletion(fence_signalled, fence_event);
 		if (SUCCEEDED(hr)) {
@@ -2565,6 +2622,7 @@ HRESULT Dx12ShimSubmitAndWait()
 		}
 	}
 	completed = fence->GetCompletedValue();
+	residency_wait_over();
 	release_retired();
 	if (completed == UINT64_MAX || (FAILED(hr) && FAILED(shim.device->GetDeviceRemovedReason())))
 		return DXGI_ERROR_DEVICE_REMOVED;

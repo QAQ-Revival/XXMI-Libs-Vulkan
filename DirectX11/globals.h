@@ -528,6 +528,7 @@ struct Globals
 	bool dx12_unload_idle;
 	UINT dx12_unload_idle_seconds;
 	UINT dx12_unload_pressure_seconds;
+	UINT dx12_unload_budget_percent;
 	bool dx12_note_written_variables;
 	UINT dx12_defer_upload_hash;
 	bool vk_dump_hashes;
@@ -814,6 +815,7 @@ struct Globals
 		dx12_unload_idle(true),
 		dx12_unload_idle_seconds(300),
 		dx12_unload_pressure_seconds(30),
+		dx12_unload_budget_percent(90),
 		dx12_note_written_variables(true),
 		dx12_defer_upload_hash(1),
 		vk_dump_hashes(false),

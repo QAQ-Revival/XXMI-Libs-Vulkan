@@ -171,10 +171,14 @@ ID3D12GraphicsCommandList* Dx12ShimList();
 ID3D12GraphicsCommandList* Dx12ShimEarlyList();
 // Has Dx12ShimSubmit call the function first, with the lock held
 void Dx12ShimBeforeSubmit(void (*callback)());
-// Has the queue execute what was recorded, if anything
-void Dx12ShimSubmit();
+// Has the queue execute what was recorded, if anything. read_elsewhere is for
+// a submission that another device is to wait for by the fence before it
+// reads resources of the mods where this device has them: with nothing
+// recorded, the fence is then still signalled anew if any resource is on its
+// way into the memory of the GPU, once it is there.
+void Dx12ShimSubmit(bool read_elsewhere = false);
 // Waits for the submitted work to finish or returns a failure HRESULT.
-HRESULT Dx12ShimSubmitAndWait();
+HRESULT Dx12ShimSubmitAndWait(bool read_elsewhere = false);
 // The fence the queue signals after what was submitted, and the last value it
 // was told to. Shared where supported, for a Vulkan device to wait for.
 ID3D12Fence* Dx12ShimFence(UINT64 *signalled);

@@ -5348,6 +5348,7 @@ void LoadConfigFile()
 	G->dx12_unload_idle = GetIniBool(L"Rendering", L"dx12_unload_idle", true, NULL);
 	G->dx12_unload_idle_seconds = max(1, GetIniInt(L"Rendering", L"dx12_unload_idle_seconds", 300, NULL));
 	G->dx12_unload_pressure_seconds = max(1, GetIniInt(L"Rendering", L"dx12_unload_pressure_seconds", 30, NULL));
+	G->dx12_unload_budget_percent = min(max(0, GetIniInt(L"Rendering", L"dx12_unload_budget_percent", 90, NULL)), 1000);
 	G->dx12_note_written_variables = GetIniBool(L"Rendering", L"dx12_note_written_variables", true, NULL);
 	// 2 defers every upload, for testing the deferred path where uploads read fast
 	G->dx12_defer_upload_hash = min(max(0, GetIniInt(L"Rendering", L"dx12_defer_upload_hash", 1, NULL)), 2);

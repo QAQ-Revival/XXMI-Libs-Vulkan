@@ -2876,6 +2876,10 @@ static UINT sharing_retry_frame;
 // A list of the shim has copies to shared buffers that the game's command
 // buffers read
 static bool copies_pending;
+// A draw of the game reads a texture where the D3D12 device has it
+// (show_shared), which that device may only just have been asked to bring
+// back into the memory of the GPU, with nothing for a list of the shim to do
+static bool shared_shown;
 
 static VkDeviceSize shared_bytes_total()
 {
@@ -3162,11 +3166,14 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 	Dx12PerfScope perf(DX12_PERF_TRANSFERS);
 	Dx12ShimDoing doing("bringing what the mods made to the game's device before a submission of the game");
 	start = ticks();
-	// Nothing the CPU has to copy once the GPU is done
+	// Nothing the CPU has to copy once the GPU is done. With shared_shown the
+	// fence is signalled anew even if the shim has nothing to execute, once
+	// what is on its way back into the memory of the GPU is there: for the
+	// game's submission to wait for here, or this thread below
 	if (value && dx12_shim && transfers.empty() && copies_pending) {
 		semaphore = shim_semaphore(Dx12ShimFence(value));
 		if (semaphore) {
-			Dx12ShimSubmit();
+			Dx12ShimSubmit(shared_shown);
 			Dx12ShimFence(value);
 			chained_value = *value;
 			copies_pending = false;
@@ -3176,7 +3183,7 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 	if (dx12_shim && (!transfers.empty() || copies_pending)) {
 		ULONGLONG waited = GetTickCount64();
 
-		Dx12ShimSubmitAndWait();
+		Dx12ShimSubmitAndWait(shared_shown);
 		waited = GetTickCount64() - waited;
 		// A GPU that has stopped, which a lost device follows
 		if (waited >= 500)
@@ -3203,6 +3210,7 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 		Dx12ShimSubmitAndWait();
 	transfers.clear();
 	copies_pending = false;
+	shared_shown = false;
 	for (Readback &readback : readbacks)
 		readback.used = 0;
 	submit_uploads(queue, semaphore, semaphore ? *value : 0);
@@ -3813,7 +3821,8 @@ static VkImageView show_shared(ModTexture *texture, ShimResource *resource, cons
 {
 	// The D3D12 device has it out of the memory of the GPU, and is asked for
 	// it back below: the queue of that device waits for it to be there, the
-	// game's only for that queue
+	// game's only for that queue, which has nothing to execute for a resource
+	// already in the state asked for (shared_shown)
 	textures_shown_evicted += resource->evicted;
 	// So that what the engine has yet to write is written, and the resource
 	// is in the memory of the GPU
@@ -3834,6 +3843,7 @@ static VkImageView show_shared(ModTexture *texture, ShimResource *resource, cons
 		texture->changed_frame = max(mods_frame, 1u);
 	}
 	copies_pending = true;
+	shared_shown = true;
 	transfers_pending = true;
 	texture->filled = true;
 	texture->version = resource->version;
@@ -4285,6 +4295,7 @@ void VkModsForgetDevice(VkDevice device)
 		destroy_shim_semaphores();
 		destroy_fences();
 		copies_pending = false;
+		shared_shown = false;
 		destroy_mod_sets();
 		destroy_variants(true);
 		// What is still to be copied would be copied to memory that goes
