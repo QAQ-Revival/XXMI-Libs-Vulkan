@@ -1,6 +1,7 @@
 #include "ShimContext.h"
 
 #include "DrawPath.h"
+#include "MergeCheck.h"
 #include "ResourceTracker.h"
 #include "ShimDevice.h"
 #include "../profiling.h"
@@ -1428,8 +1429,12 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		return;
 	}
 
-	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
-	Dx12ShimList()->CopyResource(dst->resource, src->resource);
+	{
+		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
+		Dx12ShimList()->CopyResource(dst->resource, src->resource);
+	}
+	if (dx12_check_merges)
+		Dx12MergeCheckCopied(mState, pDstResource, pSrcResource);
 }
 
 #include "generated/ShimContext.stub.inl"

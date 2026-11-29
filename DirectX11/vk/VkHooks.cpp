@@ -1453,6 +1453,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 			: (PFN_vkGetMemoryWin32HandlePropertiesKHR)get(device, "vkGetMemoryWin32HandlePropertiesKHR"),
 			!external_semaphore ? NULL
 			: (PFN_vkImportSemaphoreWin32HandleKHR)get(device, "vkImportSemaphoreWin32HandleKHR"));
+		VkModsImageReadFunction(device, (PFN_vkCmdCopyImageToBuffer)get(device, "vkCmdCopyImageToBuffer"));
 
 		VkGpuTimingApi timing = {};
 		timing.GetPhysicalDeviceProperties = api.GetPhysicalDeviceProperties;

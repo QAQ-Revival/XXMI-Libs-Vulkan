@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "MergeCheck.h"
 #include "ShimDevice.h"
 #include "ShimPipeline.h"
 #include "../vk/VkScope.h"
@@ -133,6 +134,8 @@ void ShimDestroyResource(ShimResource *resource)
 	Dx12ShimForgetResource(resource);
 	if (resource->mirrored)
 		VkScopeForgetResource(resource);
+	if (dx12_merge_checks)
+		Dx12MergeCheckForget(resource);
 
 	if (resource->resource && !resource->foreign) {
 		Dx12ShimDeferRelease(resource->resource);

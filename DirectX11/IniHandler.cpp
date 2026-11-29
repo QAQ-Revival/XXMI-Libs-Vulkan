@@ -21,6 +21,7 @@
 #include "cursor.h"
 #include "dx12/Bridge.h"
 #include "dx12/HashDump.h"
+#include "dx12/MergeCheck.h"
 #include "dx12/PipelineRegistry.h"
 #include "desktop/Channel.h"
 #include <chrono>
@@ -5343,6 +5344,8 @@ void LoadConfigFile()
 	G->dx12_dred = GetIniBool(L"Rendering", L"dx12_dred", false, NULL);
 	G->dx12_stall_dump_seconds = max(0, GetIniInt(L"Rendering", L"dx12_stall_dump_seconds", 0, NULL));
 	G->dx12_stall_test_seconds = min(max(-600, GetIniInt(L"Rendering", L"dx12_stall_test_seconds", 0, NULL)), 600);
+	dx12_check_merges = min(max(0, GetIniInt(L"Rendering", L"dx12_check_merges", 0, NULL)), 2);
+	dx12_check_merges_fault = min(max(0, GetIniInt(L"Rendering", L"dx12_check_merges_fault", 0, NULL)), 4);
 	G->dx12_evict_idle = GetIniBool(L"Rendering", L"dx12_evict_idle", true, NULL);
 	G->dx12_evict_idle_seconds = max(0, GetIniInt(L"Rendering", L"dx12_evict_idle_seconds", 10, NULL));
 	G->dx12_evict_budget_percent = min(max(0, GetIniInt(L"Rendering", L"dx12_evict_budget_percent", 75, NULL)), 1000);

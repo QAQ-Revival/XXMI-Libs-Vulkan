@@ -21,6 +21,7 @@
 #include "ShimDevice.h"
 #include "ShimPipeline.h"
 #include "HashDump.h"
+#include "MergeCheck.h"
 #include "ResourceTracker.h"
 
 #include "util.h"
@@ -2554,6 +2555,9 @@ void Dx12ShimFramePresented()
 	}
 	if (G->dx12_stall_test_seconds)
 		stall_test();
+	// Before anything is evicted: what it has copied is on the list
+	if (dx12_check_merges || dx12_merge_checks)
+		Dx12MergeCheckFrame();
 	perf_line();
 	if (!upload_big_idle.empty())
 		release_idle_upload_buffers(fence->GetCompletedValue(), present_time);

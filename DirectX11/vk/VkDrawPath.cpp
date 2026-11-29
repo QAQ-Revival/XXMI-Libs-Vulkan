@@ -26,6 +26,7 @@
 #include "../dx12/DeviceRemoved.h"
 #include "../dx12/DrawPath.h"
 #include "../dx12/FrameBoundary.h"
+#include "../dx12/MergeCheck.h"
 #include "../dx12/PresentTimeline.h"
 #include "../dx12/ShimContext.h"
 #include "../dx12/ShimDevice.h"
@@ -3412,6 +3413,8 @@ struct ModTexture {
 	bool unshared;
 	// The frame what a shared one holds last changed, 0 if it has not
 	UINT changed_frame;
+	// Made while dx12_check_merges was 2, with the use VkModsReadImage takes
+	bool readable;
 };
 
 struct RetiredTexture {
@@ -3736,6 +3739,8 @@ static bool make_image(ModTexture *texture, const D3D12_RESOURCE_DESC *desc, VkF
 	info.samples = VK_SAMPLE_COUNT_1_BIT;
 	info.tiling = VK_IMAGE_TILING_OPTIMAL;
 	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if (dx12_check_merges >= 2)
+		info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	if (api.CreateImage(mods_device, &info, NULL, &texture->image) != VK_SUCCESS) {
@@ -3764,13 +3769,15 @@ static bool make_image(ModTexture *texture, const D3D12_RESOURCE_DESC *desc, VkF
 		return false;
 	}
 
+	texture->readable = !!(info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 	stats.textures_made++;
 	return true;
 }
 
 // Whether the game's device takes the memory of a D3D12 texture for an image
-// of this format
-static bool shared_format(VkFormat format)
+// of this format, readable for one that is to be copied out of as well
+// (dx12_check_merges = 2)
+static bool shared_format(VkFormat format, bool readable)
 {
 	static PFN_vkGetPhysicalDeviceImageFormatProperties2 get_properties = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
 		GetProcAddress(VkLoaderModule(), "vkGetPhysicalDeviceImageFormatProperties2");
@@ -3782,7 +3789,8 @@ static bool shared_format(VkFormat format)
 
 	if (!get_properties || !mods_physical_device)
 		return false;
-	auto found = known.find((int)format);
+	const int key = (int)format * 2 + readable;
+	auto found = known.find(key);
 	if (found != known.end())
 		return found->second;
 
@@ -3790,8 +3798,8 @@ static bool shared_format(VkFormat format)
 	info.format = format;
 	info.type = VK_IMAGE_TYPE_2D;
 	info.tiling = VK_IMAGE_TILING_OPTIMAL;
-	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-	return known[(int)format] = get_properties(mods_physical_device, &info, &properties) == VK_SUCCESS
+	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (readable ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+	return known[key] = get_properties(mods_physical_device, &info, &properties) == VK_SUCCESS
 		&& (shared.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
 }
 
@@ -3850,10 +3858,11 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 	HANDLE handle = NULL;
 	unsigned long index;
 	bool made = false;
+	const bool readable = dx12_check_merges >= 2;
 
 	// One layer, as the shader of the game samples it
 	if (!G->vk_share_textures || !handle_properties || !dx12_shim || resource->foreign || slot->dim != 1
-	    || desc->DepthOrArraySize != 1 || !shared_format(format))
+	    || desc->DepthOrArraySize != 1 || !shared_format(format, readable))
 		return false;
 	if (FAILED(resource->resource->GetHeapProperties(&heap, &heap_flags)) || !(heap_flags & D3D12_HEAP_FLAG_SHARED))
 		return false;
@@ -3875,7 +3884,7 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 	info.arrayLayers = 1;
 	info.samples = VK_SAMPLE_COUNT_1_BIT;
 	info.tiling = VK_IMAGE_TILING_OPTIMAL;
-	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (readable ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	if (api.CreateImage(mods_device, &info, NULL, &image) == VK_SUCCESS) {
@@ -3918,6 +3927,7 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 	texture->shared_bytes = needed.size;
 	texture->backing = resource->resource;
 	texture->backing->AddRef();
+	texture->readable = readable;
 	shared_textures++;
 	shared_texture_bytes += needed.size;
 	textures_shared[SHARED_GIVEN]++;
@@ -3960,6 +3970,8 @@ static VkImageView show_shared(ModTexture *texture, ShimResource *resource, cons
 	transfers_pending = true;
 	texture->filled = true;
 	texture->version = resource->version;
+	if (dx12_merge_checks)
+		Dx12MergeCheckShown(resource, true);
 	return texture->view;
 }
 
@@ -4066,6 +4078,8 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 		texture->version = resource->version;
 		for (i = 0; i < count; i++)
 			stats.textures_bytes += row_sizes[i] * rows[i];
+		if (dx12_merge_checks)
+			Dx12MergeCheckShown(resource, false);
 		return true;
 	}
 	// A row takes no more here than there, and a subresource starts at a
@@ -4125,6 +4139,8 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 	texture->filled = true;
 	texture->version = resource->version;
 	stats.textures_bytes += bytes;
+	if (dx12_merge_checks)
+		Dx12MergeCheckShown(resource, false);
 	return true;
 }
 
@@ -4344,6 +4360,249 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 	api.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
 }
 
+// -----------------------------------------------------------------------------
+// For dx12/MergeCheck with dx12_check_merges = 2: what the game's device has
+// in the image of a texture of a mod, copied to memory that is read here. The
+// image is one made with that key set (ModTexture::readable). The commands go
+// to the queue at the next present of a frame, after whatever the uploads of
+// that frame were, in a command buffer of their own that takes the first level
+// to the layout a copy reads and back to the one the shaders read it in.
+
+struct ImageRead {
+	UINT64 id;
+	VkImage image;
+	uint32_t width, height;
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	const BYTE *data;
+	// Of the buffer that are filled with zeros after the copy, for
+	// dx12_check_merges_fault = 3
+	VkDeviceSize zero_from, zero_bytes;
+	VkCommandPool pool;
+	VkCommandBuffer cmd;
+	VkFence fence;
+	// The commands were handed to a queue, could not be, or are no longer
+	// asked for and go once the GPU is done with them
+	bool submitted, failed, abandoned;
+};
+static std::vector<ImageRead> image_reads;
+static UINT64 image_read_ids;
+static PFN_vkCmdCopyImageToBuffer copy_image_to_buffer;
+
+void VkModsImageReadFunction(VkDevice device, PFN_vkCmdCopyImageToBuffer function)
+{
+	Dx12ShimLock();
+	if (device == mods_device)
+		copy_image_to_buffer = function;
+	Dx12ShimUnlock();
+}
+
+static void destroy_image_read(const ImageRead &read)
+{
+	if (read.fence)
+		api.DestroyFence(mods_device, read.fence, NULL);
+	if (read.cmd)
+		api.FreeCommandBuffers(mods_device, read.pool, 1, &read.cmd);
+	api.DestroyBuffer(mods_device, read.buffer, NULL);
+	api.FreeMemory(mods_device, read.memory, NULL);
+}
+
+UINT64 VkModsReadImage(ShimResource *resource, UINT64 version, UINT64 bytes, UINT64 zero_from, UINT64 zero_bytes, const char **why)
+{
+	const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	// Memory the CPU reads at the speed of its own, where there is such
+	const VkMemoryPropertyFlags wanted[] = { host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, host };
+	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	VkMemoryRequirements needed;
+	ImageRead read = {};
+	void *data = NULL;
+	uint32_t type;
+
+	*why = "the game has no Vulkan device that the mods draw on";
+	if (!mods_device || !copy_image_to_buffer)
+		return 0;
+	auto found = mod_textures.find(resource);
+	*why = "the game's device has no image of it";
+	if (found == mod_textures.end() || !found->second.view)
+		return 0;
+	*why = "the image the game's device has is of other contents by now";
+	if (!found->second.filled || found->second.version != version)
+		return 0;
+	*why = "its image on the game's device was made while dx12_check_merges was not 2, without the use a copy out of it takes";
+	if (!found->second.readable)
+		return 0;
+
+	*why = "no memory could be made for the game's device to copy it to";
+	info.size = bytes;
+	info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (api.CreateBuffer(mods_device, &info, NULL, &read.buffer) != VK_SUCCESS)
+		return 0;
+	api.GetBufferMemoryRequirements(mods_device, read.buffer, &needed);
+	allocate.allocationSize = needed.size;
+	for (VkMemoryPropertyFlags flags : wanted) {
+		for (type = 0; type < memory_properties.memoryTypeCount && !read.memory; type++) {
+			if (!(needed.memoryTypeBits & 1u << type)
+			    || (memory_properties.memoryTypes[type].propertyFlags & (flags | VK_MEMORY_PROPERTY_PROTECTED_BIT)) != flags)
+				continue;
+			allocate.memoryTypeIndex = type;
+			if (api.AllocateMemory(mods_device, &allocate, NULL, &read.memory) != VK_SUCCESS)
+				read.memory = VK_NULL_HANDLE;
+		}
+	}
+	if (!read.memory || api.MapMemory(mods_device, read.memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS
+	    || api.BindBufferMemory(mods_device, read.buffer, read.memory, 0) != VK_SUCCESS) {
+		api.DestroyBuffer(mods_device, read.buffer, NULL);
+		if (read.memory)
+			api.FreeMemory(mods_device, read.memory, NULL);
+		return 0;
+	}
+
+	read.id = ++image_read_ids;
+	read.image = found->second.image;
+	read.width = (uint32_t)resource->desc.Width;
+	read.height = resource->desc.Height;
+	read.data = (const BYTE*)data;
+	read.zero_from = zero_from;
+	read.zero_bytes = zero_from + zero_bytes <= bytes ? zero_bytes : 0;
+	image_reads.push_back(read);
+	*why = NULL;
+	return read.id;
+}
+
+int VkModsImageRead(UINT64 id, const BYTE **data)
+{
+	for (const ImageRead &read : image_reads) {
+		if (read.id != id)
+			continue;
+		if (read.failed)
+			return -1;
+		if (!read.submitted || api.GetFenceStatus(mods_device, read.fence) != VK_SUCCESS)
+			return 0;
+		*data = read.data;
+		return 1;
+	}
+	return -1;
+}
+
+void VkModsImageReadDone(UINT64 id)
+{
+	for (size_t i = 0; i < image_reads.size(); i++) {
+		ImageRead &read = image_reads[i];
+
+		if (read.id != id)
+			continue;
+		// What the GPU is yet to copy to goes once it has (submit_image_reads)
+		if (read.submitted && !read.failed && api.GetFenceStatus(mods_device, read.fence) != VK_SUCCESS) {
+			read.abandoned = true;
+			return;
+		}
+		destroy_image_read(read);
+		image_reads.erase(image_reads.begin() + i);
+		return;
+	}
+}
+
+// With the lock of dx12/Bridge.h held, by the one using the queue
+static void submit_image_reads(VkQueue queue)
+{
+	VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+	VkCommandBufferAllocateInfo cmd_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+	VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+	VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	VkCommandPool *pool;
+	size_t kept = 0;
+
+	for (const ImageRead &read : image_reads) {
+		if (read.abandoned && (!read.submitted || api.GetFenceStatus(mods_device, read.fence) == VK_SUCCESS)) {
+			destroy_image_read(read);
+			continue;
+		}
+		image_reads[kept++] = read;
+	}
+	image_reads.resize(kept);
+
+	auto family = queue_families.find(queue);
+	for (ImageRead &read : image_reads) {
+		VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		VkBufferImageCopy region = {};
+
+		if (read.submitted || read.failed || read.abandoned)
+			continue;
+		read.failed = true;
+		if (family == queue_families.end())
+			continue;
+		pool = &upload_pools[family->second];
+		pool_info.queueFamilyIndex = family->second;
+		cmd_info.commandBufferCount = 1;
+		cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		if ((!*pool && api.CreateCommandPool(mods_device, &pool_info, NULL, pool) != VK_SUCCESS)
+		    || (cmd_info.commandPool = *pool, api.AllocateCommandBuffers(mods_device, &cmd_info, &read.cmd) != VK_SUCCESS)) {
+			read.cmd = VK_NULL_HANDLE;
+			continue;
+		}
+		read.pool = *pool;
+		if (api.CreateFence(mods_device, &fence_info, NULL, &read.fence) != VK_SUCCESS) {
+			read.fence = VK_NULL_HANDLE;
+			continue;
+		}
+		if (api.BeginCommandBuffer(read.cmd, &begin) != VK_SUCCESS)
+			continue;
+
+		barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = read.image;
+		barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		barrier.subresourceRange.levelCount = 1;
+		barrier.subresourceRange.layerCount = 1;
+		api.CmdPipelineBarrier(read.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+			0, NULL, 0, NULL, 1, &barrier);
+
+		region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		region.imageSubresource.layerCount = 1;
+		region.imageExtent.width = read.width;
+		region.imageExtent.height = read.height;
+		region.imageExtent.depth = 1;
+		copy_image_to_buffer(read.cmd, read.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read.buffer, 1, &region);
+
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		api.CmdPipelineBarrier(read.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+			0, NULL, 0, NULL, 1, &barrier);
+		if (read.zero_bytes) {
+			VkBufferMemoryBarrier written = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+
+			written.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			written.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			written.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			written.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			written.buffer = read.buffer;
+			written.size = VK_WHOLE_SIZE;
+			api.CmdPipelineBarrier(read.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+				0, NULL, 1, &written, 0, NULL);
+			api.CmdFillBuffer(read.cmd, read.buffer, read.zero_from, read.zero_bytes, 0);
+		}
+		if (api.EndCommandBuffer(read.cmd) != VK_SUCCESS)
+			continue;
+
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &read.cmd;
+		if (api.QueueSubmit(queue, 1, &submit, read.fence) != VK_SUCCESS)
+			continue;
+		read.failed = false;
+		read.submitted = true;
+	}
+}
+
 void VkScopeForgetResource(ShimResource *resource)
 {
 	auto found = mirrors.find(resource);
@@ -4439,6 +4698,10 @@ void VkModsForgetDevice(VkDevice device)
 		}
 		mod_textures.clear();
 		destroy_retired_textures(true);
+		for (const ImageRead &read : image_reads)
+			destroy_image_read(read);
+		image_reads.clear();
+		copy_image_to_buffer = NULL;
 		for (auto &pool : upload_pools)
 			api.DestroyCommandPool(mods_device, pool.second, NULL);
 		upload_pools.clear();
@@ -10330,6 +10593,8 @@ void VkModsPresent(VkQueue queue)
 		finish_transfers(queue, NULL);
 		// With no copy to them pending
 		release_idle_readbacks();
+		if (!image_reads.empty())
+			submit_image_reads(queue);
 	}
 	if (frame_ended) {
 		if (frames_by_submission) {

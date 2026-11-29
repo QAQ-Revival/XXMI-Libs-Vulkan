@@ -6,6 +6,7 @@
 #include "Bridge.h"
 #include "Dx12Common.h"
 #include "HashDump.h"
+#include "MergeCheck.h"
 #include "ResourceTracker.h"
 
 #include "util.h"
@@ -306,6 +307,8 @@ void Dx12EventNote(const char *format, ...)
 	static NoteFile events = { L"vk_events.txt", 300, 256 * 1024 };
 	va_list args;
 
+	// What dx12_check_merges has to say of a run is most of what the run says
+	events.limit = dx12_check_merges ? 3000 : 300;
 	va_start(args, format);
 	note_line(&events, format, args);
 	va_end(args);

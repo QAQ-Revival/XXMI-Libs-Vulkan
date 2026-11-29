@@ -148,6 +148,21 @@ struct VkModsApi {
 void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
+
+// For dx12/MergeCheck with [Rendering] dx12_check_merges = 2, with the lock of
+// dx12/Bridge.h held but for the first, which is to follow VkModsDevice.
+void VkModsImageReadFunction(VkDevice device, PFN_vkCmdCopyImageToBuffer copy_image_to_buffer);
+// Has the game's device copy the first level of the image it has for a texture
+// of a mod, as that holds the version of its contents, to memory that is read
+// here: bytes of it, the rows one after the other, which is where they are by
+// some present after the next. zero_bytes of them from zero_from are then made
+// zeros, for dx12_check_merges_fault. What to ask by, or 0 with why not.
+struct ShimResource;
+UINT64 VkModsReadImage(ShimResource *resource, UINT64 version, UINT64 bytes, UINT64 zero_from, UINT64 zero_bytes, const char **why);
+// 1 with where they are once they are there, 0 before, -1 if they will not be
+int VkModsImageRead(UINT64 id, const BYTE **data);
+// The memory is no longer read
+void VkModsImageReadDone(UINT64 id);
 // How much memory of the game's device the copies of the mods' textures and
 // meshes there have, by the blocks allocated for them. With the lock of
 // dx12/Bridge.h held.
