@@ -84,6 +84,10 @@ void CommandListBoundaryPassBegins();
 // milliseconds for a pass, given how long a tick of the time stamp counter is.
 unsigned CommandListPerfNamespace(const std::wstring &ini_namespace);
 std::string CommandListPerfTop(double ms_per_tick);
+// The kinds of commands that took the most time in the frames timed since the
+// last call, one frame in 64, each without what the commands it runs took: as
+// text, in milliseconds and runs for a frame.
+std::string CommandListPerfKinds(double ms_per_tick);
 
 class CommandListState {
 public:
@@ -198,6 +202,9 @@ public:
 	// stamp counter it took in the boundary passes that were timed
 	unsigned perf_namespace = 0;
 	UINT64 perf_ticks = 0;
+	// Which kind of command it is, as CommandListPerfKinds numbers them:
+	// 0 until it first runs in a frame that is timed
+	unsigned short perf_kind = 0;
 
 	virtual ~CommandListCommand() {};
 

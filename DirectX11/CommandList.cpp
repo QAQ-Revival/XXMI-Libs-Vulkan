@@ -244,12 +244,75 @@ static unsigned perf_passes;
 static std::vector<std::wstring> perf_namespaces(1);
 static std::unordered_map<std::wstring, unsigned> perf_namespace_numbers;
 
+// For CommandListPerfKinds: whether the commands run from this boundary to the
+// next are timed, the frames that were, and what each kind took in them. A
+// command that runs others has what they took noted in perf_children while it
+// runs, to be left out of its own.
+struct PerfKind {
+	std::string name;
+	UINT64 ticks, runs;
+};
+static bool perf_kinds_timed;
+static unsigned perf_kind_frames;
+static UINT64 perf_children;
+static std::vector<PerfKind> perf_kinds(1);
+static std::unordered_map<std::string, unsigned short> perf_kind_numbers;
+
 void CommandListBoundaryPassBegins()
 {
 	if (!++frame_work_serial)
 		frame_work_serial = 1;
 	perf_timed = !(frame_work_serial & 7);
 	perf_passes += perf_timed;
+	perf_kinds_timed = !(frame_work_serial & 63);
+	perf_kind_frames += perf_kinds_timed;
+	perf_children = 0;
+}
+
+static PerfKind& perf_kind_of(CommandListCommand *command)
+{
+	if (!command->perf_kind) {
+		const char *name = typeid(*command).name();
+		auto found = perf_kind_numbers.find(name);
+
+		if (found == perf_kind_numbers.end()) {
+			perf_kinds.push_back({ !strncmp(name, "class ", 6) ? name + 6 : name, 0, 0 });
+			found = perf_kind_numbers.emplace(name, (unsigned short)(perf_kinds.size() - 1)).first;
+		}
+		command->perf_kind = found->second;
+	}
+	return perf_kinds[command->perf_kind];
+}
+
+std::string CommandListPerfKinds(double ms_per_tick)
+{
+	const size_t SHOWN = 14;
+	std::vector<const PerfKind*> order;
+	char number[96];
+	std::string text;
+	UINT64 all = 0, runs = 0;
+	size_t i;
+
+	if (!perf_kind_frames)
+		return text;
+	for (const PerfKind &kind : perf_kinds) {
+		if (kind.runs)
+			order.push_back(&kind);
+		all += kind.ticks;
+		runs += kind.runs;
+	}
+	std::sort(order.begin(), order.end(), [](const PerfKind *a, const PerfKind *b) { return a->ticks > b->ticks; });
+	ms_per_tick /= perf_kind_frames;
+	sprintf_s(number, "%.2f ms in %.0f runs over %u frames; the most: ", all * ms_per_tick, (double)runs / perf_kind_frames, perf_kind_frames);
+	text = number;
+	for (i = 0; i < order.size() && i < SHOWN; i++) {
+		sprintf_s(number, " %.2f (%.0f)", order[i]->ticks * ms_per_tick, (double)order[i]->runs / perf_kind_frames);
+		text += (i ? ", " : "") + order[i]->name + number;
+	}
+	for (PerfKind &kind : perf_kinds)
+		kind.ticks = kind.runs = 0;
+	perf_kind_frames = 0;
+	return text;
 }
 
 unsigned CommandListPerfNamespace(const std::wstring &ini_namespace)
@@ -360,7 +423,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 		profile_command_list_cmd_start(i->get(), &profiling_state);
 		Profiling::Spike::CommandScope spike_command(Profiling::Spike::threshold && dx12_shim, (*i)->ini_line.c_str());
 		const bool perf_top = perf_timed && pass == CommandListPass::BOUNDARY && command_list == state->pass_top;
-		const UINT64 perf_start = perf_top ? __rdtsc() : 0;
+		const bool perf_kind = perf_kinds_timed;
+		const UINT64 perf_start = perf_top || perf_kind ? __rdtsc() : 0;
+		const UINT64 perf_outer = perf_children;
+		perf_children = 0;
 		dx12_perf.commands++;
 		if ((*i)->leaves_bindings_alone) {
 			(*i)->run(state);
@@ -389,8 +455,19 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			state->mHackerContext->ForgetGameBindings();
 		}
 		profile_command_list_cmd_end(i->get(), state, &profiling_state);
-		if (perf_top)
-			(*i)->perf_ticks += __rdtsc() - perf_start;
+		if (perf_top || perf_kind) {
+			const UINT64 taken = __rdtsc() - perf_start;
+
+			if (perf_top)
+				(*i)->perf_ticks += taken;
+			if (perf_kind) {
+				PerfKind &kind = perf_kind_of(i->get());
+
+				kind.ticks += taken - min(taken, perf_children);
+				kind.runs++;
+				perf_children = perf_outer + taken;
+			}
+		}
 		state->pass = pass;
 		if (presentation_owned)
 			presentation_owned_depth--;

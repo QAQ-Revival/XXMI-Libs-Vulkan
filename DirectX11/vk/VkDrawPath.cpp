@@ -10088,9 +10088,18 @@ void VkModsPresent(VkQueue queue)
 			"Nothing new is shown from here on.\n", vk_frame, removed);
 	}
 
-	// Whatever was recorded with them has been handed to a queue by now
-	finish_transfers(queue, NULL);
-	release_idle_readbacks();
+	// Whatever was recorded with them has been handed to a queue by now. Not
+	// so at a present that frame generation adds, which comes while the game
+	// records its next frame: what is pending there is of draws still to be
+	// handed to a queue, and is finished when they are. Finishing it here had
+	// this thread wait for the D3D12 device three times a frame with four
+	// pictures to each, with the lock held, which the threads recording the
+	// draws then waited for in turn.
+	if (frame_ended) {
+		finish_transfers(queue, NULL);
+		// With no copy to them pending
+		release_idle_readbacks();
+	}
 	if (frame_ended) {
 		if (frames_by_submission) {
 			present_ready_frame = rendered_frame;

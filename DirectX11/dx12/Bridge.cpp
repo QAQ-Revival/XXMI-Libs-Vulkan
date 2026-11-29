@@ -1830,6 +1830,10 @@ static void perf_line()
 			(now.timed[1] - last.timed[1]) * ms, (now.timed_count[1] - last.timed_count[1]) * each,
 			(now.timed[2] - last.timed[2]) * ms, (now.timed_count[2] - last.timed_count[2]) * each);
 
+		const std::string kinds = CommandListPerfKinds(tick_ms);
+		if (!kinds.empty())
+			Dx12PerfNote("  Commands of command lists by kind, each without what it runs, for a frame: %s", kinds.c_str());
+
 		const std::string top = CommandListPerfTop(tick_ms);
 		if (!top.empty())
 			Dx12PerfNote("  [Present] at a frame boundary, of the commands of the section itself and by the ini: %s", top.c_str());
