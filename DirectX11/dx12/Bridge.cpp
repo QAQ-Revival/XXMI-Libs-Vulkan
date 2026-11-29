@@ -1240,6 +1240,12 @@ static ID3D12Device3 *residency_device;
 static ID3D12Fence *residency_fence;
 static std::mutex residency_lock;
 static std::atomic<UINT64> residency_asked;
+// For vk_perf.txt: the submissions that had nothing of the mods to execute
+// while a resource was still on its way back into the memory of the GPU. No
+// queue waits for it then, and whatever was to wait for the submission does
+// not either: a draw of a Vulkan game's that reads a texture where this
+// device has it (show_shared of vk/VkDrawPath.cpp) records nothing here.
+static LONG residency_unwaited;
 
 static HRESULT enqueue_make_resident(ID3D12Pageable *pageable, Dx12ResourceCreationTiming *timing = nullptr)
 {
@@ -1875,6 +1881,26 @@ static void perf_line()
 			resources_made - last_made, (resources_made_bytes - last_made_bytes) >> 20,
 			resources_gone - last_gone, (resources_gone_bytes - last_gone_bytes) >> 20, resource_kinds().c_str());
 
+		static UINT last_missed[4], last_unshared, last_shown_evicted, last_shown_stale;
+		static LONG last_unwaited;
+		UINT missed[4], unshared, shown_evicted, shown_stale, without_image;
+		VkModsTexturesMissed(missed, &unshared, &shown_evicted, &shown_stale, &without_image);
+		Dx12PerfNote("  Draws left with the game's own texture where a mod had set one, since the last line: %u for a resource "
+			"without memory, %u for a texture no image could be made of, %u for an image yet to be filled, %u for one the "
+			"D3D12 device could not make ready; %u textures have no image now. Of the textures read where the D3D12 device "
+			"has them, since the last line: %u were given an image of their own for being written again, %u times one was "
+			"shown to a draw while evicted there, %u times one could not be made ready and was shown as it was; %ld "
+			"submissions had nothing of the mods to execute while a resource was still being brought back, which nothing "
+			"waited for",
+			missed[0] - last_missed[0], missed[1] - last_missed[1], missed[2] - last_missed[2], missed[3] - last_missed[3],
+			without_image, unshared - last_unshared, shown_evicted - last_shown_evicted, shown_stale - last_shown_stale,
+			residency_unwaited - last_unwaited);
+		last_unwaited = residency_unwaited;
+		memcpy(last_missed, missed, sizeof(missed));
+		last_unshared = unshared;
+		last_shown_evicted = shown_evicted;
+		last_shown_stale = shown_stale;
+
 		Dx12PerfNote("  Noting the variables at a frame boundary: %.2f ms for %zu global ones, %.2f ms for %zu local ones of "
 			"[Present], %.2f ms for %zu ini params, %.2f ms letting go of what was noted of %zu pools and %zu custom resources",
 			(now.snapshot[0] - last.snapshot[0]) * ms, now.snapshot_globals,
@@ -1884,11 +1910,13 @@ static void perf_line()
 
 		Dx12PerfNote("  Variables put back by what was written (dx12_note_written_variables = %d): %.0f writes noted for a frame; "
 			"compared with all the variables %llu times, %llu variables differed%s%s, %llu frames wrote more than is noted. "
+			"Keys, between [Present] and its post commands, wrote %llu variables since the last line, %llu of which stayed "
+			"as the key left them where a command of the pictures alone had written them in [Present]. "
 			"Submissions with draws of mods the GPU could not wait for, for a frame: %.2f by vkQueueSubmit2, %.2f of more "
 			"than one batch, %.2f with semaphore values of the game's own",
 			(int)G->dx12_note_written_variables, (now.written_noted - last.written_noted) * each,
 			now.written_checked, now.written_differed, dx12_perf_differed[0] ? ", the first " : "", dx12_perf_differed,
-			now.written_overflowed,
+			now.written_overflowed, now.input_written - last.input_written, now.input_stayed - last.input_stayed,
 			(now.submit2_unchained - last.submit2_unchained) * each, (now.submit_many - last.submit_many) * each,
 			(now.submit_valued - last.submit_valued) * each);
 
@@ -2282,6 +2310,10 @@ void Dx12ShimSubmit()
 		before_submit();
 
 	if (!list_used) {
+		const UINT64 asked = residency_asked;
+
+		if (asked && residency_fence->GetCompletedValue() < asked)
+			residency_unwaited++;
 		// Nothing recorded since the last submission can be using
 		// what was retired since
 		if (!retired.empty() && fence->GetCompletedValue() >= fence_signalled) {

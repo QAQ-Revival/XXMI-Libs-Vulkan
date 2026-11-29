@@ -355,6 +355,11 @@ struct Dx12Perf {
 	// variables as noted at a boundary, how many variables differed then,
 	// and the frames that had more writes than are noted
 	UINT64 written_noted, written_checked, written_differed, written_overflowed;
+	// Variables the keys, presets and transitions wrote at the boundaries,
+	// between [Present] and its post commands, and those of them that a
+	// command only the pictures run wrote in [Present] as well, where the
+	// write of the key stays
+	UINT64 input_written, input_stayed;
 	// By any thread, with InterlockedIncrement64: submissions of the game
 	// with draws of mods that could not have the GPU wait for the D3D12
 	// device, by why: vkQueueSubmit2, more than one VkSubmitInfo, and

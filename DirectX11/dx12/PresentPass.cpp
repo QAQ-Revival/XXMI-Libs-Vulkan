@@ -1,6 +1,7 @@
 #include "PresentPass.h"
 
 #include <time.h>
+#include <algorithm>
 
 #include "../ResourceLoading.h"
 #include "Bridge.h"
@@ -340,6 +341,9 @@ struct BoundarySnapshot {
 	PoolUndoLog pools;
 	CustomResourceUndoLog resources;
 	CommandListFrame pre{}, post{};
+	// The variables the input of the boundary wrote, between [Present] and
+	// its post commands, in the order of their addresses
+	std::vector<float*> input_written;
 	bool presented = false;
 	bool left_buffers = false;
 };
@@ -393,6 +397,7 @@ static void invalidate_snapshot()
 	snapshot.number = 0;
 	stop_noting_writes();
 	snapshot.values.clear();
+	snapshot.input_written.clear();
 	snapshot.pools.clear();
 	ReleaseCustomResourceStates(snapshot.resources);
 }
@@ -481,6 +486,7 @@ static void take_snapshot()
 	part_over(1);
 	snapshot.params = G->iniParams;
 	part_over(2);
+	snapshot.input_written.clear();
 	snapshot.pools.clear();
 	ReleaseCustomResourceStates(snapshot.resources);
 	part_over(3);
@@ -489,6 +495,34 @@ static void take_snapshot()
 	snapshot.generation = config_generation;
 	snapshot.presented = false;
 	snapshot.left_buffers = false;
+}
+
+// The keys, presets and transitions of the game's frame, where a present of
+// D3D11 has them: after [Present] and before its post commands, which
+// evaluate their conditions again. A mod counts on that order where a key
+// starts a countdown that post takes one off: an option of which only one of
+// a group can be chosen is marked by the key, the others of the group are
+// cleared by the [Present] that finds the countdown at one, and only then is
+// the mark taken off. With the keys before [Present] the mark is taken off
+// first, and the choice is cleared with the others one frame later.
+static void boundary_input()
+{
+	static VariableWriteLog writes;
+
+	writes.clear();
+	variable_write_log = &writes;
+	// What a key runs is not a command of the boundary pass
+	boundary_commands = false;
+	boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
+	boundary_commands = true;
+	variable_write_log = NULL;
+
+	for (const auto &write : writes)
+		snapshot.input_written.push_back(write.first);
+	std::sort(snapshot.input_written.begin(), snapshot.input_written.end());
+	snapshot.input_written.erase(std::unique(snapshot.input_written.begin(), snapshot.input_written.end()),
+		snapshot.input_written.end());
+	dx12_perf.input_written += snapshot.input_written.size();
 }
 
 // The end of a frame of the game, apart from the presents: what [Present]
@@ -523,9 +557,6 @@ static void boundary_pass(uint64_t ticks)
 		part = now;
 	};
 
-	boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
-	part_over(DX12_PERF_BOUNDARY_INPUT);
-
 	if (G->gConfigInitialized && !dx12_mods_disabled) {
 		take_snapshot();
 		part_over(DX12_PERF_BOUNDARY_SNAPSHOT);
@@ -539,6 +570,8 @@ static void boundary_pass(uint64_t ticks)
 		part_over(DX12_PERF_BOUNDARY_PRESENT);
 		PublishActivityChannel();
 		part_over(DX12_PERF_BOUNDARY_ACTIVITY);
+		boundary_input();
+		part_over(DX12_PERF_BOUNDARY_INPUT);
 		if (!by_submission)
 			G->frame_no++;
 		snapshot.post = command_list_frame();
@@ -549,6 +582,8 @@ static void boundary_pass(uint64_t ticks)
 		boundary_commands = false;
 		part_over(DX12_PERF_BOUNDARY_POST);
 	} else {
+		boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
+		part_over(DX12_PERF_BOUNDARY_INPUT);
 		snapshot.number = 0;
 		stop_noting_writes();
 		if (!by_submission)
@@ -781,6 +816,7 @@ static void presentation_pass()
 	custom_resource_keep_log = first ? &keep_resources : NULL;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
 		&pre, CommandListPass::PRESENTATION);
+	const size_t kept_before_input = keep.size();
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
 		&post, CommandListPass::PRESENTATION);
@@ -791,8 +827,16 @@ static void presentation_pass()
 	custom_resource_undo_log = NULL;
 	const bool left_buffers = !back_buffer_used();
 
-	for (float *variable : keep)
-		kept.emplace_back(variable, *variable);
+	for (size_t i = 0; i < keep.size(); i++) {
+		// What a key wrote at the boundary it wrote after [Present], and
+		// before the post commands (boundary_input)
+		if (i < kept_before_input
+		    && std::binary_search(snapshot.input_written.begin(), snapshot.input_written.end(), keep[i])) {
+			dx12_perf.input_stayed++;
+			continue;
+		}
+		kept.emplace_back(keep[i], *keep[i]);
+	}
 	for (CustomResource *resource : keep_resources)
 		resources_kept.push_back(SaveCustomResourceState(resource));
 	for (auto write = writes.rbegin(); write != writes.rend(); ++write)

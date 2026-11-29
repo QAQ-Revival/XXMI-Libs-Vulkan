@@ -3489,6 +3489,49 @@ static ImageBlock* place_image(const VkMemoryRequirements *needed, VkDeviceSize 
 static UINT shared_textures;
 static UINT64 shared_texture_bytes;
 
+// For vk_perf.txt, see VkModsTexturesMissed: the times a draw was left with
+// what the game has in a slot a mod set a texture for, by why the mod's was
+// not there. A mesh of a mod drawn with a texture of the game's has the parts
+// of that texture where its own are: blocks of one thing and another.
+enum TextureMissed {
+	// The resource of the mod has no memory, or the game's queues are not known
+	TEXTURE_MISSED_NO_RESOURCE,
+	// No image could be made of it, which is not tried again
+	TEXTURE_MISSED_NO_IMAGE,
+	// The image is there and has yet to be filled
+	TEXTURE_MISSED_NOT_FILLED,
+	// It is read where the D3D12 device has it, and could not be made ready there
+	TEXTURE_MISSED_NOT_READY,
+	TEXTURE_MISSED_REASONS
+};
+static UINT textures_missed[TEXTURE_MISSED_REASONS];
+// Textures read where the D3D12 device has them that were given an image of
+// their own after all, for being written again
+static UINT textures_unshared;
+// The times one read where the D3D12 device has it was shown to a draw when
+// that device had it evicted, and when it could not be made ready there and
+// the draw was given what it held before
+static UINT textures_shown_evicted, textures_shown_stale;
+
+static VkImageView texture_missed(TextureMissed why)
+{
+	textures_missed[why]++;
+	return VK_NULL_HANDLE;
+}
+
+// Once for each texture, a few times
+static void note_no_image(const D3D12_RESOURCE_DESC *desc, const ShimView *view, const char *why)
+{
+	static unsigned noted;
+
+	if (noted >= 8)
+		return;
+	noted++;
+	Dx12EventNote("*** A texture of a mod (%llu x %u, %u levels, %u layers, format %d, of the view %d) has no image on the game's device: %s. "
+		"The draws it is set for are made with what the game has there",
+		desc->Width, desc->Height, desc->MipLevels, desc->DepthOrArraySize, desc->Format, view->format, why);
+}
+
 static void destroy_texture(const ModTexture *texture)
 {
 	if (texture->view)
@@ -3533,6 +3576,19 @@ void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_coun
 		*texture_bytes += block->size;
 	for (const MirrorBlock *block : mirror_blocks)
 		*buffer_bytes += block->size;
+}
+
+void VkModsTexturesMissed(UINT missed[4], UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image)
+{
+	static_assert(TEXTURE_MISSED_REASONS == 4, "as many as the caller has room for");
+
+	memcpy(missed, textures_missed, sizeof(textures_missed));
+	*unshared = textures_unshared;
+	*shown_evicted = textures_shown_evicted;
+	*shown_stale = textures_shown_stale;
+	*without_image = 0;
+	for (const auto &texture : mod_textures)
+		*without_image += !texture.second.view;
 }
 
 // A descriptor set made with the view of one is held for as long as a buffer
@@ -3749,10 +3805,16 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 // (finish_transfers). The image itself only needs its layout, the first time.
 static VkImageView show_shared(ModTexture *texture, ShimResource *resource, const D3D12_RESOURCE_DESC *desc)
 {
+	// The D3D12 device has it out of the memory of the GPU, and is asked for
+	// it back below: the queue of that device waits for it to be there, the
+	// game's only for that queue
+	textures_shown_evicted += resource->evicted;
 	// So that what the engine has yet to write is written, and the resource
 	// is in the memory of the GPU
-	if (!Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COMMON))
+	if (!Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COMMON)) {
+		textures_shown_stale += texture->filled;
 		return texture->filled ? texture->view : VK_NULL_HANDLE;
+	}
 
 	if (!texture->filled) {
 		Upload upload = {};
@@ -3949,17 +4011,18 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 	D3D12_RESOURCE_DESC desc;
 	ModTexture *texture;
 	VkFormat format;
+	VkImageView shown;
 	UINT64 copied;
 	bool make = false;
 
 	if (!resource->resource || queue_families.empty())
-		return VK_NULL_HANDLE;
+		return texture_missed(TEXTURE_MISSED_NO_RESOURCE);
 
 	auto found = mod_textures.find(resource);
 	if (found != mod_textures.end()) {
 		texture = &found->second;
 		if (!texture->view)
-			return VK_NULL_HANDLE;
+			return texture_missed(TEXTURE_MISSED_NO_IMAGE);
 		if (texture->backing && texture->backing != resource->resource) {
 			// The resource was given other memory (ShimRenameResource),
 			// and the image is of what it had before
@@ -3972,11 +4035,13 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 			if (!texture->changed_frame || texture->changed_frame == mods_frame
 			    || mods_frame - texture->changed_frame >= SHARED_CHANGE_FRAMES) {
 				desc = resource->resource->GetDesc();
-				return show_shared(texture, resource, &desc);
+				shown = show_shared(texture, resource, &desc);
+				return shown ? shown : texture_missed(TEXTURE_MISSED_NOT_READY);
 			}
 			retired_textures.push_back({ *texture, mods_frame });
 			*texture = {};
 			texture->unshared = true;
+			textures_unshared++;
 			make = true;
 		}
 	} else {
@@ -3994,16 +4059,20 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 		if (resource->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || !format) {
 			*texture = {};
 			stats.textures_failed++;
-			return VK_NULL_HANDLE;
+			note_no_image(&desc, view, "it is not a 2D texture of one sample in a format the game's device has");
+			return texture_missed(TEXTURE_MISSED_NO_IMAGE);
 		}
-		if (!texture->unshared && make_shared_image(texture, resource, &desc, format, slot))
-			return show_shared(texture, resource, &desc);
+		if (!texture->unshared && make_shared_image(texture, resource, &desc, format, slot)) {
+			shown = show_shared(texture, resource, &desc);
+			return shown ? shown : texture_missed(TEXTURE_MISSED_NOT_READY);
+		}
 		texture->unshared = true;
 		if (!make_image(texture, &desc, format, slot)) {
 			destroy_texture(texture);
 			*texture = {};
 			stats.textures_failed++;
-			return VK_NULL_HANDLE;
+			note_no_image(&desc, view, "the image, its memory or its view could not be made, or the shader samples it as another kind");
+			return texture_missed(TEXTURE_MISSED_NO_IMAGE);
 		}
 	}
 
@@ -4016,7 +4085,7 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 	copied = stats.textures_bytes;
 	desc = resource->resource->GetDesc();
 	if (texture_frame_bytes >= TEXTURE_BYTES_PER_FRAME || !fill_image(texture, resource, &desc))
-		return texture->filled ? texture->view : VK_NULL_HANDLE;
+		return texture->filled ? texture->view : texture_missed(TEXTURE_MISSED_NOT_FILLED);
 	texture_frame_bytes += stats.textures_bytes - copied;
 	return texture->view;
 }
