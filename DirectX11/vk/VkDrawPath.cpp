@@ -1598,6 +1598,8 @@ static void run_in_parts(CopyJob job, void *context, size_t count, size_t unit)
 		copy_workers[i].to = (i + 1) * part;
 		SetEvent(copy_workers[i].start);
 	}
+	// They wait for nothing, but for memory of the game that is paged in
+	Dx12ShimDoing doing("copying memory of the game's device with the threads kept for that, and waiting for them");
 	job(context, i * part, count);
 	for (CopyWorker &worker : copy_workers)
 		WaitForSingleObject(worker.done, INFINITE);
@@ -3508,7 +3510,7 @@ static UINT64 shared_texture_bytes;
 // not there. A mesh of a mod drawn with a texture of the game's has the parts
 // of that texture where its own are: blocks of one thing and another.
 enum TextureMissed {
-	// The resource of the mod has no memory, or the game's queues are not known
+	// What the mod set has no resource of the D3D12 device (note_no_resource)
 	TEXTURE_MISSED_NO_RESOURCE,
 	// No image could be made of it, which is not tried again
 	TEXTURE_MISSED_NO_IMAGE,
@@ -3516,6 +3518,8 @@ enum TextureMissed {
 	TEXTURE_MISSED_NOT_FILLED,
 	// It is read where the D3D12 device has it, and could not be made ready there
 	TEXTURE_MISSED_NOT_READY,
+	// The queues of the game's device are not known, so nothing can be filled
+	TEXTURE_MISSED_NO_QUEUES,
 	TEXTURE_MISSED_REASONS
 };
 static UINT textures_missed[TEXTURE_MISSED_REASONS];
@@ -3552,6 +3556,56 @@ static void note_no_image(const D3D12_RESOURCE_DESC *desc, const ShimView *view,
 	Dx12EventNote("*** A texture of a mod (%llu x %u, %u levels, %u layers, format %d, of the view %d) has no image on the game's device: %s. "
 		"The draws it is set for are made with what the game has there",
 		desc->Width, desc->Height, desc->MipLevels, desc->DepthOrArraySize, desc->Format, view->format, why);
+}
+
+// What a mod set at a register the pixel shader of the game samples has no
+// resource of the D3D12 device, so there is nothing an image could be made of.
+// One run had thousands of draws like that in ten seconds where the ones before
+// it had none, and nothing said what the resource was. So the first few that
+// differ by resource and register are told: what the shim knows of the
+// resource, the [Resource] section that holds it if one does, and the draw.
+static const UINT64* scope_shaders();
+
+static void note_no_resource(const ShimView *view, UINT reg)
+{
+	const size_t NOTED_MAX = 16;
+	static std::pair<const ShimResource*, UINT> noted[NOTED_MAX];
+	static size_t count;
+	const ShimResource *resource = view->resource;
+	const UINT64 *shaders = scope_shaders();
+	std::wstring section, file;
+	char of[900] = "no [Resource] section holds it", name[300] = "", path[500] = "";
+	size_t i;
+
+	if (count == NOTED_MAX)
+		return;
+	for (i = 0; i < count; i++) {
+		if (noted[i].first == resource && noted[i].second == reg)
+			return;
+	}
+	noted[count++] = { resource, reg };
+
+	if (CustomResourceHolding(view->resource11, &section, &file)) {
+		// Names of mods are in any script
+		WideCharToMultiByte(CP_UTF8, 0, section.c_str(), -1, name, sizeof(name) - 1, NULL, NULL);
+		WideCharToMultiByte(CP_UTF8, 0, file.c_str(), -1, path, sizeof(path) - 1, NULL, NULL);
+		_snprintf_s(of, _TRUNCATE, "[%s] holds it%s%s", name, path[0] ? ", of the file " : ", which has no file", path);
+	}
+	Dx12EventNote("*** A draw is left with the game's texture where a mod set one at ps-t%u, for what it set has no resource of the "
+		"D3D12 device (%Iu of the %Iu that are told): a %s, described as %llu x %u x %u with %u levels, format %d, flags 0x%x; "
+		"contents kept on the CPU %Iu bytes; only on the CPU %d, of the game %d, evicted %d, made with contents %d, a write "
+		"pending %d, mirrored %d, written %llu times, made %u frames ago; the view is of format %d; %s. "
+		"The draw: ps %016llx, vs %016llx, frame %u",
+		reg, count, NOTED_MAX,
+		resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER ? "buffer"
+			: resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D ? "1D texture"
+			: resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D ? "2D texture"
+			: resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D ? "3D texture" : "resource of no known kind",
+		resource->desc.Width, resource->desc.Height, resource->desc.DepthOrArraySize, resource->desc.MipLevels,
+		resource->desc.Format, resource->desc.Flags, resource->shadow.size(), (int)resource->cpu_only, (int)resource->foreign,
+		(int)resource->evicted, (int)resource->made_with_contents, (int)resource->write_pending, (int)resource->mirrored,
+		resource->version, G->frame_no - resource->made_frame, view->format, of,
+		shaders ? shaders[DX12_STAGE_PS] : 0, shaders ? shaders[DX12_STAGE_VS] : 0, mods_frame);
 }
 
 static void destroy_texture(const ModTexture *texture)
@@ -3600,9 +3654,9 @@ void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_coun
 		*buffer_bytes += block->size;
 }
 
-void VkModsTexturesMissed(UINT missed[4], UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image)
+void VkModsTexturesMissed(UINT missed[5], UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image)
 {
-	static_assert(TEXTURE_MISSED_REASONS == 4, "as many as the caller has room for");
+	static_assert(TEXTURE_MISSED_REASONS == 5, "as many as the caller has room for");
 
 	memcpy(missed, textures_missed, sizeof(textures_missed));
 	*unshared = textures_unshared;
@@ -3655,6 +3709,7 @@ static bool make_image(ModTexture *texture, const D3D12_RESOURCE_DESC *desc, VkF
 	VkMemoryRequirements needed;
 	VkDeviceSize offset;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_TEXTURE_IMAGE, L"texels wide", desc->Width);
+	Dx12ShimDoing doing("making an image, its memory and its view on the game's device for a texture of a mod");
 
 	// What the shader of the game samples there
 	if (slot->dim == 1) {
@@ -3799,6 +3854,9 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 		return false;
 	if (!resident_to_share(resource))
 		return false;
+	// The driver of the game's device has the lock of none of this, and what
+	// it does for an import is not known
+	Dx12ShimDoing doing("giving the game's device the memory of a texture of a mod: the handle, the image, the import and the view");
 	if (FAILED(dx12_shim->device->CreateSharedHandle(resource->resource, NULL, GENERIC_ALL, NULL, &handle)))
 		return false;
 
@@ -3867,6 +3925,8 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 // (finish_transfers). The image itself only needs its layout, the first time.
 static VkImageView show_shared(ModTexture *texture, ShimResource *resource, const D3D12_RESOURCE_DESC *desc)
 {
+	Dx12ShimDoing doing("making a texture of a mod ready where the D3D12 device has it, for a draw of the game's device to read it there");
+
 	// The D3D12 device has it out of the memory of the GPU, and is asked for
 	// it back below: the queue of that device waits for it to be there, the
 	// game's only for that queue, which has nothing to execute for a resource
@@ -3986,6 +4046,7 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 	Upload upload = {};
 	BYTE *staging;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_TEXTURE_COPY, L"texels wide", desc->Width);
+	Dx12ShimDoing doing("having the D3D12 device copy a texture of a mod to where the game's device fills its image from");
 
 	dx12_shim->device->GetCopyableFootprints(desc, 0, count, 0, layouts.data(), rows.data(), row_sizes.data(), &total);
 	if (!total || total == UINT64_MAX)
@@ -4064,7 +4125,7 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 
 // The image for what a mod has set where the shader of the game samples a
 // texture, none if there cannot be one
-static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
+static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot, UINT reg)
 {
 	// A shared texture written again within this many frames of the last
 	// time is one a mod writes as it goes. The game's draws of a frame would
@@ -4079,8 +4140,12 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 	UINT64 copied;
 	bool make = false;
 
-	if (!resource->resource || queue_families.empty())
+	if (!resource->resource) {
+		note_no_resource(view, reg);
 		return texture_missed(TEXTURE_MISSED_NO_RESOURCE);
+	}
+	if (queue_families.empty())
+		return texture_missed(TEXTURE_MISSED_NO_QUEUES);
 
 	auto found = mod_textures.find(resource);
 	if (found != mod_textures.end()) {
@@ -6677,6 +6742,13 @@ static Checkpoint* checkpoint(VkCommandBuffer cmd, const char *what)
 
 static Scope *scope;
 
+// The hashes of the shaders the draw in the scope is made with, by
+// Dx12ShaderStage. NULL outside of one.
+static const UINT64* scope_shaders()
+{
+	return scope ? scope->state.pipeline->shaders : NULL;
+}
+
 bool VkInDrawScope()
 {
 	return !!scope;
@@ -8331,7 +8403,7 @@ static bool material_replaced(const ShimStageState *state, ShaderLayout *shader,
 		}
 		if (*count == MAX_REPLACED || (put[slot / 32] & 1u << slot % 32))
 			continue;
-		replaced[*count].view = bring_texture(view, &shader->views[slot]);
+		replaced[*count].view = bring_texture(view, &shader->views[slot], (UINT)reg);
 		if (G->vk_dump_hashes)
 			note_mod_texture((UINT)slot, shader, view, replaced[*count].view != VK_NULL_HANDLE);
 		if (!replaced[*count].view) {
@@ -8442,7 +8514,7 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 							note_mod_texture(i, shader, view, false);
 						continue;
 					}
-					replaced[*count].view = bring_texture(view, &shader->views[i]);
+					replaced[*count].view = bring_texture(view, &shader->views[i], i);
 					if (G->vk_dump_hashes)
 						note_mod_texture(i, shader, view, replaced[*count].view != VK_NULL_HANDLE);
 					if (!replaced[*count].view)
@@ -9556,7 +9628,7 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 		view = (state->srv_mask[declaration.reg / 32] & 1u << (declaration.reg % 32)) && state->srvs[declaration.reg] != ini_params
 			? ShimViewOf(state->srvs[declaration.reg]) : NULL;
 		if (view)
-			image = bring_texture(view, &texture_slot);
+			image = bring_texture(view, &texture_slot, declaration.reg);
 		if (view && !image) {
 			stats.patch_texture_pending++;
 			return;
@@ -9862,6 +9934,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	if (timed)
 		times[1] = ticks();
 	perf_start = __rdtsc();
+	// For the lines of a game that stops presenting: the command list it is
+	// in is noted with it (dx12_shim_list)
+	Dx12ShimDoing doing("running the engine for a draw of the game");
 	const UINT64 lists_before = dx12_perf.lists;
 	const UINT64 list_ticks_before = dx12_perf.list_ticks[0] + dx12_perf.list_ticks[1];
 

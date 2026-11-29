@@ -220,6 +220,13 @@ struct ShimResource {
 	};
 	std::vector<Spare> spares;
 	size_t spare_index;
+
+	// For what is said of a resource that turns up where it is of no use
+	// (vk/VkDrawPath, note_no_resource): whether the device was given
+	// contents to make it with, as for what a file holds, and the frame of
+	// the engine it was made in
+	bool made_with_contents;
+	unsigned made_frame;
 };
 
 // Not to be used for now, though it may be later: evicted and not made

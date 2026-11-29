@@ -44,6 +44,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
     } finally { Pop-Location }
     Copy-Item -LiteralPath (Join-Path $taskSource 'x64/Zip Release/d3d11.dll') -Destination (Join-Path $taskWork 'd3d11.dll')
+    # The functions of this DLL by address, for the stack vk_events.txt has of a game that stops presenting. Kept with the DLL it is of, not packaged.
+    Copy-Item -LiteralPath (Join-Path $taskSource 'x64/Zip Release/d3d11.map') -Destination (Join-Path $taskWork 'd3d11.map')
     if ($Test) {
         Import-Module (Join-Path $taskVisualStudio 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
         Enter-VsDevShell -VsInstallPath $taskVisualStudio -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'

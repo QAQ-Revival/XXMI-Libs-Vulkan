@@ -24,6 +24,7 @@
 #include "ResourceTracker.h"
 
 #include "util.h"
+#include "version.h"
 
 #include "../globals.h"
 #include "../CommandList.h"
@@ -215,6 +216,10 @@ static CRITICAL_SECTION shim_lock;
 static INIT_ONCE shim_lock_once = INIT_ONCE_STATIC_INIT;
 const char *volatile dx12_shim_doing;
 volatile ULONGLONG dx12_shim_doing_since;
+const wchar_t *volatile dx12_shim_list;
+volatile ULONGLONG dx12_shim_list_since;
+// Counts the times the texts dx12_shim_list was of have gone
+static volatile LONG shim_list_forgotten;
 Dx12Perf dx12_perf;
 char dx12_perf_differed[160];
 // The time stamp counter when the lock was last taken by a thread that did not
@@ -261,6 +266,12 @@ void Dx12ShimUnlock()
 bool Dx12ShimLockHeld()
 {
 	return shim_lock.OwningThread == (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+}
+
+void Dx12ShimListForgotten()
+{
+	dx12_shim_list = NULL;
+	InterlockedIncrement(&shim_list_forgotten);
 }
 
 void Dx12ShimNotImplemented(const char *method, bool *reported)
@@ -1988,18 +1999,19 @@ static void perf_line()
 			(copy_pool_stats.trimmed_bytes - last_pools.trimmed_bytes) >> 20,
 			COPY_POOL_IDLE_MS / 1000, COPY_POOL_BUFFERS_MAX);
 
-		static UINT last_missed[4], last_unshared, last_shown_evicted, last_shown_stale;
+		static UINT last_missed[5], last_unshared, last_shown_evicted, last_shown_stale;
 		static LONG last_waits;
 		static LONG64 last_wait_ticks;
 		static UINT last_shared[4];
 		static LONGLONG last_shared_wait_ticks;
-		UINT missed[4], unshared, shown_evicted, shown_stale, without_image, shared[4];
+		UINT missed[5], unshared, shown_evicted, shown_stale, without_image, shared[4];
 		LONGLONG shared_wait_ticks;
 		VkModsTexturesMissed(missed, &unshared, &shown_evicted, &shown_stale, &without_image);
 		VkModsTexturesShared(shared, &shared_wait_ticks);
 		residency_wait_over();
-		Dx12PerfNote("  Draws left with the game's own texture where a mod had set one, since the last line: %u for a resource "
-			"without memory, %u for a texture no image could be made of, %u for an image yet to be filled, %u for one the "
+		Dx12PerfNote("  Draws left with the game's own texture where a mod had set one, since the last line: %u for what has no "
+			"resource of the D3D12 device (vk_events.txt tells the first of them), %u for the queues of the game's device "
+			"not being known, %u for a texture no image could be made of, %u for an image yet to be filled, %u for one the "
 			"D3D12 device could not make ready; %u textures have no image now. Of the textures read where the D3D12 device "
 			"has them, since the last line: %u were given an image of their own for being written again, %u times one was "
 			"shown to a draw while evicted there, %u times one could not be made ready and was shown as it was; %ld "
@@ -2009,7 +2021,8 @@ static void perf_line()
 			"game's device was given the memory of %u textures to read them where the D3D12 device has them; %u it was to "
 			"be given were not in the memory of the GPU yet at that time, which a draw waited for %u times and %.1f ms in "
 			"all, and %u of them were not there in time and got an image of their own",
-			missed[0] - last_missed[0], missed[1] - last_missed[1], missed[2] - last_missed[2], missed[3] - last_missed[3],
+			missed[0] - last_missed[0], missed[4] - last_missed[4], missed[1] - last_missed[1], missed[2] - last_missed[2],
+			missed[3] - last_missed[3],
 			without_image, unshared - last_unshared, shown_evicted - last_shown_evicted, shown_stale - last_shown_stale,
 			residency_waits - last_waits, (residency_wait_ticks - last_wait_ticks) * 1000.0 / frequency.QuadPart,
 			residency_wait_fence ? "; one is still waited for" : "",
@@ -2101,31 +2114,258 @@ static void perf_line()
 // numbers of a line may be of two moments. A game that is paused, minimised or
 // loading does not present either, which the lines cannot tell from one that
 // hangs. Once for each time the presents stop, STALL_NOTES_MAX times in a run.
+//
+// A thread with a lock that is at nothing noted (Dx12ShimDoing) can be
+// anywhere, and the one time a game hung for good it was. So the lines have
+// where it is as well: its stack, as the module and the offset in it of each
+// frame, to be looked up afterwards in the map of the build (qaqr/build.ps1
+// leaves d3d11.map next to the DLL); what it took of the processor in the
+// second after, which tells one that runs from one that waits; and for one that
+// runs its stack again, which tells a loop from getting on slowly. While the
+// presents stay away the top of the stack is noted again every STALL_AGAIN_MS,
+// STALL_AGAIN_MAX times, and then that they are back.
 const ULONGLONG STALL_MS = 5000;
 const unsigned STALL_NOTES_MAX = 20;
+const ULONGLONG STALL_AGAIN_MS = 10000;
+const unsigned STALL_AGAIN_MAX = 6;
+const USHORT STALL_FRAMES_MAX = 48, STALL_FRAMES_AGAIN = 8;
 static std::atomic<ULONGLONG> stall_beat;
 static std::atomic<DWORD> stall_beat_thread;
 static HMODULE stall_watch_module;
 
-static void note_stall(ULONGLONG beat, ULONGLONG now, unsigned note)
+struct StallStack {
+	DWORD64 pc[STALL_FRAMES_MAX];
+	USHORT count;
+};
+
+// A thread with a lock, for as long as the presents stay away
+struct StallThread {
+	DWORD id;
+	HANDLE handle;
+	// What it had taken of the processor, in 100 ns, when it was last looked
+	// at (GetTickCount64)
+	ULONGLONG kernel, user, sampled;
+	bool timed;
+};
+
+// Where the thread is. It is suspended for that, and may have been in the
+// middle of anything: with the lock of the heap or of the loader, which
+// whatever is called here before it runs again must not need. So nothing is
+// allocated and no module is looked up until then, only the addresses are
+// kept. The unwinding reads the stack of the thread, which is checked to be
+// memory that is there, and is given up at the first address that is not.
+static bool stall_capture(HANDLE thread, StallStack *stack)
+{
+	MEMORY_BASIC_INFORMATION region;
+	DWORD64 base, establisher, top = 0;
+	PRUNTIME_FUNCTION function;
+	void *handler_data;
+	CONTEXT context;
+
+	stack->count = 0;
+	if (SuspendThread(thread) == (DWORD)-1)
+		return false;
+	context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+	if (GetThreadContext(thread, &context)) {
+		if (VirtualQuery((void*)context.Rsp, &region, sizeof(region)) && region.State == MEM_COMMIT
+		    && !(region.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+			top = (DWORD64)region.BaseAddress + region.RegionSize;
+		__try {
+			while (stack->count < STALL_FRAMES_MAX && context.Rip) {
+				stack->pc[stack->count++] = context.Rip;
+				if ((context.Rsp & 7) || context.Rsp + 8 > top)
+					break;
+				function = RtlLookupFunctionEntry(context.Rip, &base, NULL);
+				if (function) {
+					RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &handler_data,
+						&establisher, NULL);
+				} else {
+					// A function that calls none and keeps nothing
+					context.Rip = *(const DWORD64*)context.Rsp;
+					context.Rsp += 8;
+				}
+			}
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+		}
+	}
+	ResumeThread(thread);
+	return stack->count != 0;
+}
+
+// The addresses as module+offset, the innermost first. This DLL is told from
+// the d3d11.dll of the system by [mods].
+static std::string stall_frames(const StallStack *stack, USHORT frames)
+{
+	wchar_t path[MAX_PATH];
+	HMODULE module, named = NULL;
+	char name[80] = "", part[120];
+	std::string text;
+	USHORT i;
+
+	for (i = 0; i < stack->count && i < frames; i++) {
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				(LPCWSTR)stack->pc[i], &module))
+			module = NULL;
+		if (module && module != named) {
+			const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+			const wchar_t *slash = length && length < MAX_PATH ? wcsrchr(path, L'\\') : NULL;
+
+			named = module;
+			if (!slash || !WideCharToMultiByte(CP_UTF8, 0, slash + 1, -1, name, sizeof(name) - 8, NULL, NULL))
+				strcpy_s(name, "a module");
+			if (module == stall_watch_module)
+				strcat_s(name, "[mods]");
+		}
+		if (module)
+			sprintf_s(part, "%s%s+0x%llx", i ? " < " : "", name, stack->pc[i] - (DWORD64)module);
+		else
+			sprintf_s(part, "%s0x%llx", i ? " < " : "", stack->pc[i]);
+		text += part;
+	}
+	if (stack->count > frames)
+		text += " < ...";
+	return text;
+}
+
+// What the thread has taken of the processor since it was last asked, and in
+// how long. False the first time, and where that is not to be had.
+static bool stall_times(StallThread *thread, ULONGLONG *kernel_ms, ULONGLONG *user_ms, ULONGLONG *wall_ms)
+{
+	FILETIME created, exited, kernel, user;
+	const ULONGLONG now = GetTickCount64();
+	const bool timed = thread->timed;
+	ULONGLONG k, u;
+
+	if (!GetThreadTimes(thread->handle, &created, &exited, &kernel, &user)) {
+		thread->timed = false;
+		return false;
+	}
+	k = (ULONGLONG)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime;
+	u = (ULONGLONG)user.dwHighDateTime << 32 | user.dwLowDateTime;
+	*kernel_ms = (k - thread->kernel) / 10000;
+	*user_ms = (u - thread->user) / 10000;
+	*wall_ms = now - thread->sampled;
+	thread->kernel = k;
+	thread->user = u;
+	thread->sampled = now;
+	thread->timed = true;
+	return timed;
+}
+
+// More than a twentieth of the time on the processor is not a thread that waits
+static bool stall_running(ULONGLONG kernel_ms, ULONGLONG user_ms, ULONGLONG wall_ms)
+{
+	return (kernel_ms + user_ms) * 20 >= max(wall_ms, 1ull);
+}
+
+// The threads that have the lock of the shim ([0]) and, if it is another, that
+// of the engine ([1]), opened where they are not the ones from before
+static void stall_holders(StallThread threads[2], DWORD shim_owner, DWORD engine_owner)
+{
+	const DWORD owners[2] = { shim_owner, engine_owner == shim_owner ? 0 : engine_owner };
+
+	for (int i = 0; i < 2; i++) {
+		if (threads[i].id == owners[i])
+			continue;
+		if (threads[i].handle)
+			CloseHandle(threads[i].handle);
+		threads[i] = {};
+		threads[i].id = owners[i];
+		if (owners[i] && owners[i] != GetCurrentThreadId())
+			threads[i].handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, owners[i]);
+	}
+}
+
+// The section of the command list the thread with the lock is running. Its
+// text is freed when the configuration is read again, by a thread that does
+// not wait for this one: read with that in mind, and not used if it was.
+static bool stall_list(wchar_t *section, size_t size)
+{
+	const LONG forgotten = shim_list_forgotten;
+	const wchar_t *text = dx12_shim_list;
+	size_t i = 0;
+
+	if (!text)
+		return false;
+	__try {
+		for (; i < size - 1 && text[i]; i++)
+			section[i] = text[i];
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
+	section[i] = 0;
+	return shim_list_forgotten == forgotten;
+}
+
+// What the thread with the lock of the shim is at, for after "held by thread N"
+static void stall_at(char *at, size_t size, DWORD shim_owner, ULONGLONG now)
+{
+	const char *doing = dx12_shim_doing;
+	const ULONGLONG doing_since = dx12_shim_doing_since, list_since = dx12_shim_list_since;
+	wchar_t section[96];
+	char list[480] = "", name[400] = "";
+
+	// Names of mods are in any script
+	if (stall_list(section, ARRAYSIZE(section))
+	    && WideCharToMultiByte(CP_UTF8, 0, section, -1, name, sizeof(name), NULL, NULL))
+		sprintf_s(list, "%s the command list of [%s] for %llu ms", doing ? ", in" : ", which has been in", name,
+			now > list_since ? now - list_since : 0);
+	if (doing)
+		sprintf_s(at, size, ", which has been %s for %llu ms%s", doing, now > doing_since ? now - doing_since : 0, list);
+	else if (list[0])
+		strcpy_s(at, size, list);
+	else if (shim_owner)
+		strcpy_s(at, size, ", at nothing that is noted");
+	else
+		at[0] = 0;
+}
+
+static const char* stall_lock_name(int which, DWORD shim_owner, DWORD engine_owner)
+{
+	return which ? "the engine" : engine_owner == shim_owner ? "the D3D12 shim and of the engine" : "the D3D12 shim";
+}
+
+// Whether a thread has either lock
+static bool note_stall(ULONGLONG beat, ULONGLONG now, unsigned note, StallThread threads[2])
 {
 	MEMORYSTATUSEX system = { sizeof(system) };
 	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
 	const DWORD shim_owner = (DWORD)(ULONG_PTR)shim_lock.OwningThread;
 	const DWORD engine_owner = (DWORD)(ULONG_PTR)G->mCriticalSection.OwningThread;
-	const char *doing = dx12_shim_doing;
-	const ULONGLONG doing_since = dx12_shim_doing_since;
-	char at[200] = "";
+	ULONGLONG kernel_ms, user_ms, wall_ms;
+	StallStack stacks[2], after;
+	char at[600], took[280];
+	int i;
 
-	if (doing)
-		sprintf_s(at, ", which has been %s for %llu ms", doing, now > doing_since ? now - doing_since : 0);
-	else if (shim_owner)
-		strcpy_s(at, ", at nothing that is noted");
+	stall_at(at, sizeof(at), shim_owner, now);
 	// What can take no time first: a call into the driver may not come back
 	Dx12EventNote("*** Nothing presented for %.1f s, which a game that is paused, minimised or loading does not do either "
 		"(stall %u of the %u noted in a run). The last present was by thread %lu. The lock of the D3D12 shim is held by "
 		"thread %lu%s; the lock of the engine by thread %lu (0: by none)",
 		(now - beat) / 1000.0, note, STALL_NOTES_MAX, stall_beat_thread.load(), shim_owner, at, engine_owner);
+
+	// Where the threads with the locks are, before anything else is asked
+	stall_holders(threads, shim_owner, engine_owner);
+	for (i = 0; i < 2; i++) {
+		stacks[i].count = 0;
+		if (!threads[i].handle) {
+			if (threads[i].id)
+				Dx12EventNote("***   Thread %lu, with the lock of %s, could not be opened to see where it is",
+					threads[i].id, stall_lock_name(i, shim_owner, engine_owner));
+			continue;
+		}
+		stall_times(&threads[i], &kernel_ms, &user_ms, &wall_ms);
+		if (!stall_capture(threads[i].handle, &stacks[i])) {
+			Dx12EventNote("***   Thread %lu, with the lock of %s: where it is could not be read", threads[i].id,
+				stall_lock_name(i, shim_owner, engine_owner));
+			continue;
+		}
+		Dx12EventNote("***   Thread %lu, with the lock of %s, is at these %u addresses, the innermost first, each as module+offset "
+			"(d3d11.dll[mods] is this DLL, " VERSION_TAG_STR ", loaded at %p: the d3d11.map of its build has the functions "
+			"by address): %s",
+			threads[i].id, stall_lock_name(i, shim_owner, engine_owner), stacks[i].count, stall_watch_module,
+			stall_frames(&stacks[i], STALL_FRAMES_MAX).c_str());
+	}
 
 	GlobalMemoryStatusEx(&system);
 	Dx12EventNote("***   Memory: %lu%% of the system's in use, %llu of %llu MB of commit left; %llu MB of private memory in the "
@@ -2141,6 +2381,64 @@ static void note_stall(ULONGLONG beat, ULONGLONG now, unsigned note)
 
 	if (Dx12ShimProcessMemory(&memory))
 		Dx12EventNote("***   GPU memory: %llu of %llu MB", memory.CurrentUsage >> 20, memory.Budget >> 20);
+
+	// Whether they run or wait, by what they take of the processor in a second
+	if (!threads[0].handle && !threads[1].handle)
+		return false;
+	Sleep(1000);
+	for (i = 0; i < 2; i++) {
+		if (!threads[i].handle || !stall_times(&threads[i], &kernel_ms, &user_ms, &wall_ms))
+			continue;
+		const bool running = stall_running(kernel_ms, user_ms, wall_ms);
+		const bool held = (DWORD)(ULONG_PTR)(i ? G->mCriticalSection.OwningThread : shim_lock.OwningThread) == threads[i].id;
+
+		sprintf_s(took, "***   Thread %lu took %llu ms of the processor in the %llu ms since (%llu in the kernel, %llu in "
+			"user code): it is %s%s", threads[i].id, kernel_ms + user_ms, wall_ms, kernel_ms, user_ms,
+			running ? "running" : "waiting or blocked", held ? "" : ", and no longer has the lock");
+		// One that runs: whether it is where it was
+		if (!running || !stacks[i].count || !stall_capture(threads[i].handle, &after))
+			Dx12EventNote("%s", took);
+		else if (after.count == stacks[i].count && !memcmp(after.pc, stacks[i].pc, after.count * sizeof(after.pc[0])))
+			Dx12EventNote("%s, at the same %u addresses as before", took, after.count);
+		else
+			Dx12EventNote("%s, now at these %u addresses: %s", took, after.count, stall_frames(&after, STALL_FRAMES_MAX).c_str());
+	}
+	return true;
+}
+
+// The presents are still away: who has the locks by now, and the top of where
+// they are. Not for a game that had no thread with a lock the last time and
+// has none now, which is one that is paused or loading. Whether one has.
+static bool note_stall_again(ULONGLONG beat, ULONGLONG now, unsigned again, StallThread threads[2], bool held)
+{
+	const DWORD shim_owner = (DWORD)(ULONG_PTR)shim_lock.OwningThread;
+	const DWORD engine_owner = (DWORD)(ULONG_PTR)G->mCriticalSection.OwningThread;
+	ULONGLONG kernel_ms, user_ms, wall_ms;
+	StallStack stack;
+	char at[600], took[280];
+
+	if (!held && !shim_owner && !engine_owner)
+		return false;
+	stall_at(at, sizeof(at), shim_owner, now);
+	Dx12EventNote("*** Still nothing presented, for %.1f s (look %u of the %u after the first). The lock of the D3D12 shim is "
+		"held by thread %lu%s; the lock of the engine by thread %lu (0: by none)",
+		(now - beat) / 1000.0, again, STALL_AGAIN_MAX, shim_owner, at, engine_owner);
+
+	stall_holders(threads, shim_owner, engine_owner);
+	for (int i = 0; i < 2; i++) {
+		if (!threads[i].handle)
+			continue;
+		if (stall_times(&threads[i], &kernel_ms, &user_ms, &wall_ms))
+			sprintf_s(took, "took %llu ms of the processor in the %llu ms since it was last looked at (%llu in the kernel, "
+				"%llu in user code): it is %s", kernel_ms + user_ms, wall_ms, kernel_ms, user_ms,
+				stall_running(kernel_ms, user_ms, wall_ms) ? "running" : "waiting or blocked");
+		else
+			strcpy_s(took, "was not looked at before");
+		stall_capture(threads[i].handle, &stack);
+		Dx12EventNote("***   Thread %lu, with the lock of %s, %s. The innermost of its %u addresses: %s", threads[i].id,
+			stall_lock_name(i, shim_owner, engine_owner), took, stack.count, stall_frames(&stack, STALL_FRAMES_AGAIN).c_str());
+	}
+	return shim_owner || engine_owner;
 }
 
 static DWORD WINAPI stall_watch_thread(void *param)
@@ -2151,12 +2449,32 @@ static DWORD WINAPI stall_watch_thread(void *param)
 	while (notes < STALL_NOTES_MAX) {
 		Sleep(1000);
 
-		const ULONGLONG beat = stall_beat, now = GetTickCount64();
+		const ULONGLONG beat = stall_beat;
+		ULONGLONG now = GetTickCount64(), looked;
+		StallThread threads[2] = {};
+		unsigned again = 0;
+		bool held;
 
 		if (beat == noted || now < beat + STALL_MS)
 			continue;
 		noted = beat;
-		note_stall(beat, now, ++notes);
+		held = note_stall(beat, now, ++notes, threads);
+
+		// Until the next present, which may never come
+		looked = GetTickCount64();
+		while (stall_beat == beat) {
+			Sleep(1000);
+			now = GetTickCount64();
+			if (stall_beat != beat || again == STALL_AGAIN_MAX || now - looked < STALL_AGAIN_MS)
+				continue;
+			looked = now;
+			held = note_stall_again(beat, now, ++again, threads, held);
+		}
+		Dx12EventNote("*** Presenting again, after %.1f s without", (stall_beat - beat) / 1000.0);
+		for (StallThread &thread : threads) {
+			if (thread.handle)
+				CloseHandle(thread.handle);
+		}
 	}
 	FreeLibraryAndExitThread(stall_watch_module, 0);
 }
@@ -2181,6 +2499,24 @@ static void watch_stalls()
 	CloseHandle(thread);
 }
 
+// [Rendering] dx12_stall_test_seconds, for trying what stall_watch_thread
+// writes without a game that hangs: the 30th present keeps the lock for that
+// many seconds once, asleep, or running in a loop where the number is below 0
+static void stall_test()
+{
+	static bool done;
+	const ULONGLONG until = GetTickCount64() + (ULONGLONG)abs(G->dx12_stall_test_seconds) * 1000;
+
+	if (done || presents < 30)
+		return;
+	done = true;
+	Dx12ShimDoing doing("keeping the lock for dx12_stall_test_seconds");
+	if (G->dx12_stall_test_seconds > 0)
+		Sleep(G->dx12_stall_test_seconds * 1000);
+	while (GetTickCount64() < until)
+		_mm_pause();
+}
+
 void Dx12ShimFramePresented()
 {
 	static bool watching;
@@ -2194,6 +2530,8 @@ void Dx12ShimFramePresented()
 		watching = true;
 		watch_stalls();
 	}
+	if (G->dx12_stall_test_seconds)
+		stall_test();
 	perf_line();
 	if (!upload_big_idle.empty())
 		release_idle_upload_buffers(fence->GetCompletedValue(), present_time);

@@ -5342,6 +5342,7 @@ void LoadConfigFile()
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);
 	G->dx12_dred = GetIniBool(L"Rendering", L"dx12_dred", false, NULL);
 	G->dx12_stall_dump_seconds = max(0, GetIniInt(L"Rendering", L"dx12_stall_dump_seconds", 0, NULL));
+	G->dx12_stall_test_seconds = min(max(-600, GetIniInt(L"Rendering", L"dx12_stall_test_seconds", 0, NULL)), 600);
 	G->dx12_evict_idle = GetIniBool(L"Rendering", L"dx12_evict_idle", true, NULL);
 	G->dx12_evict_idle_seconds = max(0, GetIniInt(L"Rendering", L"dx12_evict_idle_seconds", 10, NULL));
 	G->dx12_evict_budget_percent = min(max(0, GetIniInt(L"Rendering", L"dx12_evict_budget_percent", 75, NULL)), 1000);
@@ -5842,6 +5843,9 @@ void ReloadConfig(HackerDevice *device)
 	Profiling::Spike::Scope spike(Profiling::Spike::CONFIG_RELOAD, L"ReloadConfig");
 
 	HackerContext *mHackerContext = device->GetHackerContext();
+
+	// The section names of the command lists go with them
+	Dx12ShimListForgotten();
 
 	{
 		// Serialize config reload against other threads that may access the global

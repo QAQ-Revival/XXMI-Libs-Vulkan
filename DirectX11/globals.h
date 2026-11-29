@@ -522,6 +522,7 @@ struct Globals
 	bool dx12_debug_layer;
 	bool dx12_dred;
 	UINT dx12_stall_dump_seconds;
+	int dx12_stall_test_seconds;
 	bool dx12_evict_idle;
 	UINT dx12_evict_idle_seconds;
 	UINT dx12_evict_budget_percent;
@@ -809,6 +810,7 @@ struct Globals
 		dx12_debug_layer(false),
 		dx12_dred(false),
 		dx12_stall_dump_seconds(0),
+		dx12_stall_test_seconds(0),
 		dx12_evict_idle(true),
 		dx12_evict_idle_seconds(10),
 		dx12_evict_budget_percent(75),

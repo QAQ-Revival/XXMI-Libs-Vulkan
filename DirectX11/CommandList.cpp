@@ -979,8 +979,16 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	// what that timing takes. Only of a list that no command of another runs.
 	const bool outermost = !perf_lists_running++;
 	const UINT64 perf_commands = dx12_perf.commands, perf_named = perf_naming, perf_start = __rdtsc();
+	// For the lines vk_events.txt gets of a game that stops presenting
+	const bool list_noted = outermost && Dx12ShimLockHeld();
 
+	if (list_noted) {
+		dx12_shim_list_since = GetTickCount64();
+		dx12_shim_list = command_list->ini_section.c_str();
+	}
 	_RunCommandList(command_list, &state);
+	if (list_noted)
+		dx12_shim_list = NULL;
 	if (outermost) {
 		const UINT64 taken = __rdtsc() - perf_start, naming = perf_naming - perf_named;
 
@@ -8781,6 +8789,18 @@ void ForgetLoadedFileResources()
 		listed->ReleaseFileView();
 	}
 	loaded_file_resources.clear();
+}
+
+bool CustomResourceHolding(ID3D11Resource *resource, std::wstring *section, std::wstring *file)
+{
+	for (const auto &custom : customResources) {
+		if (custom.second.resource != resource)
+			continue;
+		*section = custom.first;
+		*file = custom.second.filename;
+		return true;
+	}
+	return false;
 }
 
 unsigned ReleaseIdleFileResources(ULONGLONG now, ULONGLONG idle_ms)

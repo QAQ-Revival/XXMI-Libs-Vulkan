@@ -561,6 +561,8 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateBuffer(const D3D11_BUFFER_DESC *pDes
 		buffer->mDesc.StructureByteStride = 0;
 	r = &buffer->r;
 	r->dimension = D3D11_RESOURCE_DIMENSION_BUFFER;
+	r->made_with_contents = pInitialData && pInitialData->pSysMem;
+	r->made_frame = G->frame_no;
 
 	r->cpu_only = !Dx12ShimBufferDesc(*pDesc, &desc);
 
@@ -602,6 +604,8 @@ static HRESULT create_texture(ShimResource *r, D3D12_RESOURCE_DESC *desc, D3D11_
 	HRESULT hr;
 
 	desc->Flags = resource_flags(bind_flags);
+	r->made_with_contents = !!initial_data;
+	r->made_frame = G->frame_no;
 	hr = create_resource(r, desc);
 	if (FAILED(hr))
 		return hr;

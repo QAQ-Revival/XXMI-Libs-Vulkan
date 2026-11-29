@@ -125,7 +125,10 @@ bool Dx12ShimLockHeld();
 // since when by GetTickCount64: for the lines vk_events.txt gets once nothing
 // has been presented for a while (stall_watch_thread), from a thread that can
 // take no lock to ask. Around the wait, by the thread with the lock; a thread
-// without it changes nothing.
+// without it changes nothing. Also around what is long with the lock held
+// without waiting for anything, the parts of a frame boundary and the engine
+// run for a draw: the lines are to say where a thread that never comes back
+// is, and it was in none of the waits the one time that happened.
 extern const char *volatile dx12_shim_doing;
 extern volatile ULONGLONG dx12_shim_doing_since;
 struct Dx12ShimDoing {
@@ -149,7 +152,23 @@ struct Dx12ShimDoing {
 		dx12_shim_doing = previous;
 		dx12_shim_doing_since = previous_since;
 	}
+	// The next part of the same
+	void Now(const char *what)
+	{
+		if (!held)
+			return;
+		dx12_shim_doing_since = GetTickCount64();
+		dx12_shim_doing = what;
+	}
 };
+// The section of the command list being run that no command of another runs,
+// by the thread with the lock, and since when: NULL while none is. It is the
+// text the list has itself, which a configuration read again frees, so that
+// begins with Dx12ShimListForgotten, and whoever reads the text from another
+// thread has to count on it being gone all the same (stall_text).
+extern const wchar_t *volatile dx12_shim_list;
+extern volatile ULONGLONG dx12_shim_list_since;
+void Dx12ShimListForgotten();
 
 // The result of a list's Close(), of the game's or ours
 void Dx12LogCloseFailure(ID3D12GraphicsCommandList *list, HRESULT hr);

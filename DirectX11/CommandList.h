@@ -1031,6 +1031,9 @@ extern unsigned idle_copy_resources;
 extern UINT64 idle_copy_bytes;
 // Before customResources is cleared
 void ForgetLoadedFileResources();
+// The [Resource] section that has the resource now, and its file if it has
+// one. False if none has. Looks at every section: for what is told once.
+bool CustomResourceHolding(ID3D11Resource *resource, std::wstring *section, std::wstring *file);
 
 // ps-s0 = ResourceSampler / ps-s0 = null. A sampler is not an ID3D11Resource,
 // so the *-s# slots are a target of their own rather than one of

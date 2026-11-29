@@ -548,6 +548,8 @@ static void boundary_pass(uint64_t ticks)
 	}
 	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] at the frame boundary");
 	Dx12PerfScope perf(DX12_PERF_BOUNDARY);
+	// For the lines of a game that stops presenting: which part it is in
+	Dx12ShimDoing doing("noting the variables at a frame boundary");
 
 	// For vk_perf.txt: the time stamp counter as each part is over
 	UINT64 part = __rdtsc(), now;
@@ -565,23 +567,28 @@ static void boundary_pass(uint64_t ticks)
 		pool_undo_epoch++;
 		pool_undo_log = &snapshot.pools;
 		custom_resource_undo_log = &snapshot.resources;
+		doing.Now("running [Present] at a frame boundary");
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
 			&snapshot.pre, CommandListPass::BOUNDARY);
 		part_over(DX12_PERF_BOUNDARY_PRESENT);
 		PublishActivityChannel();
 		part_over(DX12_PERF_BOUNDARY_ACTIVITY);
+		doing.Now("running the keys, presets and transitions at a frame boundary");
 		boundary_input();
 		part_over(DX12_PERF_BOUNDARY_INPUT);
 		if (!by_submission)
 			G->frame_no++;
 		snapshot.post = command_list_frame();
+		doing.Now("running the post commands of [Present] at a frame boundary");
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
 			&snapshot.post, CommandListPass::BOUNDARY);
 		pool_undo_log = NULL;
 		custom_resource_undo_log = NULL;
 		boundary_commands = false;
 		part_over(DX12_PERF_BOUNDARY_POST);
+		doing.Now("ending the frame of the engine at a frame boundary");
 	} else {
+		doing.Now("running the keys, presets and transitions at a frame boundary");
 		boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
 		part_over(DX12_PERF_BOUNDARY_INPUT);
 		snapshot.number = 0;
