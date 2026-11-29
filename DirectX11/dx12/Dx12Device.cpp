@@ -12,10 +12,22 @@
 #include "PipelineRegistry.h"
 #include "ResourceTracker.h"
 #include "../profiling.h"
+#include "../vk/VkDrawPath.h"
 
 // {B7EFF590-BAC0-4B25-A617-9374404C9211}
 const GUID Dx12Device::ProxyIID = { 0xb7eff590, 0xbac0, 0x4b25, { 0xa6, 0x17, 0x93, 0x74, 0x40, 0x4c, 0x92, 0x11 } };
 void *Dx12Device::sVtbl;
+
+// A game that draws with Vulkan has nothing of its own on this device, which
+// is the one its driver presents through. The command lists, descriptor heaps,
+// resources and pipelines made on it are of the driver, of DXGI and of
+// overlays. None of them is a game's to be followed for mods, and all of it
+// is handed on as it is: nothing wrapped, mirrored, reserved, tracked or held
+// back. Only the queues stay wrapped, by which a swap chain finds this device.
+static inline bool others_only()
+{
+	return vk_mods_active.load(std::memory_order_relaxed);
+}
 
 static const IID *const device_iids[] = {
 	&__uuidof(ID3D12Device), &__uuidof(ID3D12Device1), &__uuidof(ID3D12Device2),
@@ -261,7 +273,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommandList(UINT nodeMask, D3D12_COM
 {
 	HRESULT hr = mOrig->CreateCommandList(nodeMask, type, pCommandAllocator, pInitialState, riid, ppCommandList);
 
-	if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+	if (SUCCEEDED(hr) && ppCommandList && *ppCommandList && !others_only()) {
 		void *orig = *ppCommandList;
 		Dx12GraphicsCommandList *proxy = wrap_child<Dx12GraphicsCommandList, ID3D12GraphicsCommandList>(this, riid, ppCommandList);
 		if (proxy)
@@ -276,7 +288,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommandList1(UINT nodeMask, D3D12_CO
 {
 	HRESULT hr = mOrig->CreateCommandList1(nodeMask, type, flags, riid, ppCommandList);
 
-	if (SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+	if (SUCCEEDED(hr) && ppCommandList && *ppCommandList && !others_only()) {
 		void *orig = *ppCommandList;
 		Dx12GraphicsCommandList *proxy = wrap_child<Dx12GraphicsCommandList, ID3D12GraphicsCommandList>(this, riid, ppCommandList);
 		Dx12LogDebug("Dx12GraphicsCommandList %p created to wrap ID3D12CommandList %p (type %d)\n", proxy, orig, type);
@@ -290,6 +302,9 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateDescriptorHeap(const D3D12_DESCRIPTO
 	D3D12_DESCRIPTOR_HEAP_DESC desc;
 	UINT reserve = 0;
 	HRESULT hr = E_FAIL;
+
+	if (others_only())
+		return mOrig->CreateDescriptorHeap(pDescriptorHeapDesc, riid, ppvHeap);
 
 	// See Dx12DescriptorHeap::mReserve. The game may have asked for all
 	// the descriptors the hardware allows in one heap, and then it has to
@@ -363,7 +378,7 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptors(UINT NumDestDescriptorRanges,
 	std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> large;
 	UINT i, mirrored = 0;
 
-	if (!pDestDescriptorRangeStarts || !pSrcDescriptorRangeStarts) {
+	if (others_only() || !pDestDescriptorRangeStarts || !pSrcDescriptorRangeStarts) {
 		mOrig->CopyDescriptors(NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
 			NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, DescriptorHeapsType);
 		return;
@@ -410,6 +425,10 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptorsSimple(UINT NumDescriptors, D3
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
 
+	if (others_only()) {
+		mOrig->CopyDescriptorsSimple(NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart, DescriptorHeapsType);
+		return;
+	}
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
 		Dx12ShadowCopyDescriptorsSimple(NumDescriptors, DestDescriptorRangeStart, SrcDescriptorRangeStart);
@@ -424,6 +443,10 @@ void STDMETHODCALLTYPE Dx12Device::CreateConstantBufferView(const D3D12_CONSTANT
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
 
+	if (others_only()) {
+		mOrig->CreateConstantBufferView(pDesc, DestDescriptor);
+		return;
+	}
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
 		Dx12ShadowConstantBufferView(pDesc, DestDescriptor);
@@ -438,6 +461,10 @@ void STDMETHODCALLTYPE Dx12Device::CreateShaderResourceView(ID3D12Resource *pRes
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
 
+	if (others_only()) {
+		mOrig->CreateShaderResourceView(pResource, pDesc, DestDescriptor);
+		return;
+	}
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
 		Dx12ShadowShaderResourceView(pResource, pDesc, DestDescriptor);
@@ -452,6 +479,10 @@ void STDMETHODCALLTYPE Dx12Device::CreateUnorderedAccessView(ID3D12Resource *pRe
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
 
+	if (others_only()) {
+		mOrig->CreateUnorderedAccessView(pResource, pCounterResource, pDesc, DestDescriptor);
+		return;
+	}
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
 		Dx12ShadowUnorderedAccessView(pResource, pDesc, DestDescriptor);
@@ -464,12 +495,20 @@ void STDMETHODCALLTYPE Dx12Device::CreateUnorderedAccessView(ID3D12Resource *pRe
 
 void STDMETHODCALLTYPE Dx12Device::CreateRenderTargetView(ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
+	if (others_only()) {
+		mOrig->CreateRenderTargetView(pResource, pDesc, DestDescriptor);
+		return;
+	}
 	Dx12ShadowRenderTargetView(pResource, pDesc, DestDescriptor);
 	mOrig->CreateRenderTargetView(pResource, pDesc, Dx12OrigCpuHandle(DestDescriptor));
 }
 
 void STDMETHODCALLTYPE Dx12Device::CreateDepthStencilView(ID3D12Resource *pResource, const D3D12_DEPTH_STENCIL_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
+	if (others_only()) {
+		mOrig->CreateDepthStencilView(pResource, pDesc, DestDescriptor);
+		return;
+	}
 	Dx12ShadowDepthStencilView(pResource, pDesc, DestDescriptor);
 	mOrig->CreateDepthStencilView(pResource, pDesc, Dx12OrigCpuHandle(DestDescriptor));
 }
@@ -478,7 +517,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource(const D3D12_HEAP_P
 {
 	HRESULT hr = mOrig->CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riidResource, ppvResource, InitialResourceState);
 	return hr;
 }
@@ -487,7 +526,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource1(const D3D12_HEAP_
 {
 	HRESULT hr = mOrig->CreateCommittedResource1(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riidResource, ppvResource, InitialResourceState);
 	return hr;
 }
@@ -496,7 +535,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource2(const D3D12_HEAP_
 {
 	HRESULT hr = mOrig->CreateCommittedResource2(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riidResource, ppvResource, InitialResourceState);
 	return hr;
 }
@@ -507,7 +546,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource3(const D3D12_HEAP_
 {
 	HRESULT hr = mOrig->CreateCommittedResource3(pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riidResource, ppvResource, DX12_STATE_UNKNOWN);
 	return hr;
 }
@@ -516,7 +555,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource(ID3D12Heap *pHeap, UI
 {
 	HRESULT hr = mOrig->CreatePlacedResource(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riid, ppvResource, InitialState);
 	return hr;
 }
@@ -525,7 +564,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource1(ID3D12Heap *pHeap, U
 {
 	HRESULT hr = mOrig->CreatePlacedResource1(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riid, ppvResource, InitialState);
 	return hr;
 }
@@ -534,7 +573,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource2(ID3D12Heap *pHeap, U
 {
 	HRESULT hr = mOrig->CreatePlacedResource2(pHeap, HeapOffset, pDesc, InitialLayout, pOptimizedClearValue, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN);
 	return hr;
 }
@@ -543,7 +582,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource(const D3D12_RESOURC
 {
 	HRESULT hr = mOrig->CreateReservedResource(pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riid, ppvResource, InitialState);
 	return hr;
 }
@@ -552,7 +591,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource1(const D3D12_RESOUR
 {
 	HRESULT hr = mOrig->CreateReservedResource1(pDesc, InitialState, pOptimizedClearValue, pProtectedSession, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riid, ppvResource, InitialState);
 	return hr;
 }
@@ -561,7 +600,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource2(const D3D12_RESOUR
 {
 	HRESULT hr = mOrig->CreateReservedResource2(pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN);
 	return hr;
 }
@@ -570,7 +609,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateRootSignature(UINT nodeMask, const v
 {
 	HRESULT hr = mOrig->CreateRootSignature(nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12RegisterRootSignature(ppvRootSignature, pBlobWithRootSignature, blobLengthInBytes);
 	return hr;
 }
@@ -584,7 +623,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateGraphicsPipelineState(const D3D12_GR
 	}
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreateGraphicsPipelineState");
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12RegisterPipeline(ppPipelineState, pDesc);
 	return hr;
 }
@@ -598,7 +637,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateComputePipelineState(const D3D12_COM
 	}
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreateComputePipelineState");
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12RegisterPipeline(ppPipelineState, pDesc);
 	return hr;
 }
@@ -612,7 +651,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePipelineState(const D3D12_PIPELINE_S
 	}
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreatePipelineState");
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && !others_only())
 		Dx12RegisterPipeline(ppPipelineState, pDesc);
 	return hr;
 }
@@ -622,7 +661,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePipelineLibrary(const void *pLibrary
 {
 	HRESULT hr = mOrig->CreatePipelineLibrary(pLibraryBlob, BlobLength, riid, ppPipelineLibrary);
 
-	if (SUCCEEDED(hr) && ppPipelineLibrary && *ppPipelineLibrary) {
+	if (SUCCEEDED(hr) && ppPipelineLibrary && *ppPipelineLibrary && !others_only()) {
 		void *orig = *ppPipelineLibrary;
 		Dx12PipelineLibrary *proxy = wrap_child<Dx12PipelineLibrary, ID3D12PipelineLibrary>(this, riid, ppPipelineLibrary);
 		Dx12LogInfo("Dx12PipelineLibrary %p created to wrap ID3D12PipelineLibrary %p (%Iu bytes)\n", proxy, orig, BlobLength);
@@ -676,7 +715,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::MakeResident(UINT NumObjects, ID3D12Pageab
 	ID3D12Pageable *const *objects = unwrap_pageables(NumObjects, ppObjects, &storage);
 	HRESULT hr = mOrig->MakeResident(NumObjects, objects);
 
-	if (objects)
+	if (objects && !others_only())
 		made_resident(NumObjects, objects, hr);
 	return hr;
 }
@@ -688,7 +727,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::Evict(UINT NumObjects, ID3D12Pageable *con
 	ULONGLONG read_since = GetTickCount64() - DX12_GAME_READ_HOLD_MS;
 	UINT i;
 
-	if (!objects)
+	if (!objects || others_only())
 		return mOrig->Evict(NumObjects, objects);
 	for (i = 0; i < NumObjects; i++) {
 		if (objects[i]) {
@@ -718,7 +757,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::EnqueueMakeResident(D3D12_RESIDENCY_FLAGS 
 	ID3D12Pageable *const *objects = unwrap_pageables(NumObjects, ppObjects, &storage);
 	HRESULT hr = mOrig->EnqueueMakeResident(Flags, NumObjects, objects, pFenceToSignal, FenceValueToSignal);
 
-	if (objects)
+	if (objects && !others_only())
 		made_resident(NumObjects, objects, hr);
 	return hr;
 }

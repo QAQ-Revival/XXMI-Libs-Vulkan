@@ -114,10 +114,12 @@ static void device_created(const char *func, IUnknown *adapter, D3D_FEATURE_LEVE
 
 	if (Dx12IsD3D11Game()) {
 		Dx12LogInfo("  The game presents with D3D11, not wrapping\n");
+		Dx12EventNote("A D3D12 device was made and left alone: a D3D11 swap chain has presented already");
 		return;
 	}
 
 	Dx12WrapDevice(riid, ppDevice);
+	Dx12EventNote("A D3D12 device was made and wrapped");
 
 	DXGI_ADAPTER_DESC desc = {};
 	IDXGIAdapter *dxgi_adapter = NULL;

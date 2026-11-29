@@ -40,11 +40,14 @@ std::atomic<unsigned> custom_shaders_generation;
 ResourceFilters resourceFilters;
 ExplicitCommandListSections explicitCommandListSections;
 CommandListVariables command_list_globals;
+std::vector<float*> command_list_global_values;
 std::vector<CommandListVariable*> persistent_variables;
 std::unordered_map<std::wstring, CommandListVariable*> persistent_variable_path_keys;
 std::map<std::wstring, float> unknown_variables;
 std::vector<CommandList*> registered_command_lists;
 VariableWriteLog *variable_write_log;
+VariableWriteLog *variable_boundary_log;
+bool variable_boundary_log_overflowed;
 std::vector<float*> *variable_keep_log;
 unsigned presentation_owned_depth;
 PoolUndoLog *pool_undo_log;
@@ -231,6 +234,75 @@ static inline void profile_command_list_cmd_end(CommandListCommand *cmd, Command
 }
 
 static void forget_active_check_texture_bindings(CommandListState *state, const CommandListCommand *command = nullptr);
+static bool command_is_frame_work(CommandListCommand *command);
+static unsigned frame_work_serial = 1;
+
+// Whether the boundary pass now running has the commands of [Present] timed
+// one by one, and how many have been since CommandListPerfTop
+static bool perf_timed;
+static unsigned perf_passes;
+static std::vector<std::wstring> perf_namespaces(1);
+static std::unordered_map<std::wstring, unsigned> perf_namespace_numbers;
+
+void CommandListBoundaryPassBegins()
+{
+	if (!++frame_work_serial)
+		frame_work_serial = 1;
+	perf_timed = !(frame_work_serial & 7);
+	perf_passes += perf_timed;
+}
+
+unsigned CommandListPerfNamespace(const std::wstring &ini_namespace)
+{
+	auto found = perf_namespace_numbers.find(ini_namespace);
+
+	if (found != perf_namespace_numbers.end())
+		return found->second;
+	perf_namespaces.push_back(ini_namespace);
+	perf_namespace_numbers[ini_namespace] = (unsigned)perf_namespaces.size() - 1;
+	return (unsigned)perf_namespaces.size() - 1;
+}
+
+std::string CommandListPerfTop(double ms_per_tick)
+{
+	const size_t SHOWN = 12;
+	std::vector<std::pair<UINT64, unsigned>> taken(perf_namespaces.size());
+	size_t commands = 0, inis = 0, i;
+	UINT64 all = 0;
+	char number[64];
+	std::string text;
+
+	for (i = 0; i < taken.size(); i++)
+		taken[i].second = (unsigned)i;
+	for (CommandList *list : { &G->present_command_list, &G->post_present_command_list }) {
+		for (auto &command : list->ResolveCommandList()->commands) {
+			commands++;
+			if (command->perf_namespace < taken.size())
+				taken[command->perf_namespace].first += command->perf_ticks;
+			all += command->perf_ticks;
+			command->perf_ticks = 0;
+		}
+	}
+	if (!perf_passes)
+		return text;
+	for (const auto &entry : taken)
+		inis += entry.first != 0;
+	std::sort(taken.begin(), taken.end(), std::greater<>());
+	ms_per_tick /= perf_passes;
+	sprintf_s(number, "%.2f ms in %zu commands of %zu inis; the most: ", all * ms_per_tick, commands, inis);
+	text = number;
+	for (i = 0; i < taken.size() && i < SHOWN && taken[i].first; i++) {
+		const std::wstring &name = perf_namespaces[taken[i].second];
+		const int length = WideCharToMultiByte(CP_UTF8, 0, name.c_str(), (int)name.size(), NULL, 0, NULL, NULL);
+		std::string narrow(length, 0);
+
+		WideCharToMultiByte(CP_UTF8, 0, name.c_str(), (int)name.size(), &narrow[0], length, NULL, NULL);
+		sprintf_s(number, " %.2f", taken[i].first * ms_per_tick);
+		text += (i ? ", " : "") + (narrow.empty() ? std::string("(none)") : narrow) + number;
+	}
+	perf_passes = 0;
+	return text;
+}
 
 static void _RunCommandList(CommandList *command_list, CommandListState *state, bool recursive=true)
 {
@@ -256,14 +328,40 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	for (i = command_list->commands.begin(); i < command_list->commands.end() && !state->aborted; i++) {
 		bool presentation_owned = false;
-		if (state->pass != CommandListPass::NORMAL && !(*i)->frame_state) {
-			if (state->pass == CommandListPass::BOUNDARY)
+		const CommandListPass pass = state->pass;
+		if (pass == CommandListPass::STATE_ONLY) {
+			if (!(*i)->frame_state)
 				continue;
-			presentation_owned = true;
-			presentation_owned_depth++;
+		} else if (pass != CommandListPass::NORMAL) {
+			// The commands of [Present] itself are of one mod after
+			// another: what one left out says nothing for the next
+			if (command_list == state->pass_top)
+				state->boundary_skips = 0;
+			if (pass == CommandListPass::BOUNDARY) {
+				if (!state->boundary_skips && command_is_frame_work(i->get())) {
+					// All of it, in its place among the commands
+					// that write variables
+					(*i)->frame_work_serial = frame_work_serial;
+					state->pass = CommandListPass::NORMAL;
+				} else if (!(*i)->frame_state) {
+					state->boundary_skips++;
+					continue;
+				}
+			} else if ((*i)->frame_work_serial == frame_work_serial) {
+				// Ran whole at the boundary of this frame
+				if (!(*i)->frame_state)
+					continue;
+				state->pass = CommandListPass::STATE_ONLY;
+			} else if (!(*i)->frame_state) {
+				presentation_owned = true;
+				presentation_owned_depth++;
+			}
 		}
 		profile_command_list_cmd_start(i->get(), &profiling_state);
 		Profiling::Spike::CommandScope spike_command(Profiling::Spike::threshold && dx12_shim, (*i)->ini_line.c_str());
+		const bool perf_top = perf_timed && pass == CommandListPass::BOUNDARY && command_list == state->pass_top;
+		const UINT64 perf_start = perf_top ? __rdtsc() : 0;
+		dx12_perf.commands++;
 		if ((*i)->leaves_bindings_alone) {
 			(*i)->run(state);
 		} else if ((*i)->binds_known_slots) {
@@ -291,6 +389,9 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			state->mHackerContext->ForgetGameBindings();
 		}
 		profile_command_list_cmd_end(i->get(), state, &profiling_state);
+		if (perf_top)
+			(*i)->perf_ticks += __rdtsc() - perf_start;
+		state->pass = pass;
 		if (presentation_owned)
 			presentation_owned_depth--;
 	}
@@ -595,6 +696,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.post = post;
 	state.frame = frame;
 	state.pass = pass;
+	state.pass_top = pass != CommandListPass::NORMAL ? command_list->ResolveCommandList() : nullptr;
 
 	if (!post && !state.input_layout_overrides.empty())
 		UpdateInputLayout(command_list->ini_section.c_str(), &state);
@@ -8029,6 +8131,13 @@ ID3D11SamplerState* CustomSamplerState::Get(ID3D11Device *device, const wstring 
 	return created;
 }
 
+// See ReleaseIdleFileResources()
+static ULONGLONG file_resource_clock;
+static std::vector<CustomResource*> loaded_file_resources;
+unsigned file_resources_loaded_again;
+unsigned idle_copies_released;
+static unsigned ReleaseIdleCopies(ULONGLONG now, ULONGLONG idle_ms, bool stale);
+
 CustomResource::CustomResource() :
 	resource(NULL),
 	device(NULL),
@@ -8069,6 +8178,7 @@ CustomResource::CustomResource() :
 
 CustomResource::~CustomResource()
 {
+	ReleaseFileView();
 	if (resource)
 		resource->Release();
 	if (view)
@@ -8263,6 +8373,86 @@ void CustomResource::ApplyFileLoad(CustomResourceFileLoad *load)
 	is_null = false;
 	if (load->buffer)
 		OverrideOutOfBandInfo(&format, &stride);
+
+	if (file_released) {
+		file_released = false;
+		file_resources_loaded_again++;
+	}
+	used_time = file_resource_clock;
+	if (G->dx12_unload_idle && dx12_shim && device == static_cast<ID3D11Device*>(dx12_shim->shim_device)
+			&& ReloadableFromFile() && !file_listed) {
+		file_listed = true;
+		loaded_file_resources.push_back(this);
+	}
+}
+
+void CustomResource::ReleaseFileView()
+{
+	if (file_view) {
+		file_view->Release();
+		file_view = nullptr;
+	}
+}
+
+bool CustomResource::ReloadableFromFile()
+{
+	// As ShareableFromFile(), whatever share_duplicate_resources is: what a
+	// command list or the GPU may write has more than its file to lose
+	return !filename.empty() && !written_by_command_list && !pool && pool_index == -2
+		&& !(bind_flags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL
+				| D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT));
+}
+
+void ForgetLoadedFileResources()
+{
+	for (CustomResource *listed : loaded_file_resources) {
+		listed->file_listed = false;
+		listed->ReleaseFileView();
+	}
+	loaded_file_resources.clear();
+}
+
+unsigned ReleaseIdleFileResources(ULONGLONG now, ULONGLONG idle_ms)
+{
+	// The clock a use is stamped with is that of the call before it. After
+	// a while without calls, as with nothing presented, what was used since
+	// has an old one: nothing is taken for unused then
+	const bool stale = !file_resource_clock || now - file_resource_clock > 5000;
+	unsigned released = 0;
+	size_t kept = 0;
+
+	file_resource_clock = now;
+	for (CustomResource *listed : loaded_file_resources) {
+		// Loaded in another way since, or lost with its device (expire)
+		if (!listed->resource || !listed->substantiated || !listed->ReloadableFromFile()) {
+			listed->file_listed = false;
+			listed->ReleaseFileView();
+			continue;
+		}
+		if (stale || !listed->used_time)
+			listed->used_time = now;
+		if (now - listed->used_time < idle_ms) {
+			loaded_file_resources[kept++] = listed;
+			continue;
+		}
+
+		// is_null stays as it is, and the next command list to ask for the
+		// resource has Substantiate() load the file again
+		listed->resource->Release();
+		listed->resource = nullptr;
+		listed->ReleaseFileView();
+		if (listed->view) {
+			listed->view->Release();
+			listed->view = nullptr;
+		}
+		listed->substantiated = false;
+		listed->file_listed = false;
+		listed->file_released = true;
+		released++;
+	}
+	loaded_file_resources.resize(kept);
+	idle_copies_released += ReleaseIdleCopies(now, idle_ms, stale);
+	return released;
 }
 
 void CustomResource::BufferDesc(D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags, DWORD size, D3D11_BUFFER_DESC *desc)
@@ -8812,6 +9002,7 @@ void CustomResource::OverrideOutOfBandInfo(DXGI_FORMAT *format, UINT *stride)
 
 void CustomResource::ResetRuntimeState()
 {
+	ReleaseFileView();
 	if (resource) {
 		resource->Release();
 		resource = nullptr;
@@ -12602,6 +12793,8 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 				bind_flags = dst->BindFlags(state, &misc_flags);
 
 			custom_resource->Substantiate(mOrigDevice1, bind_flags, misc_flags);
+			custom_resource->used_time = file_resource_clock;
+			file_resource = custom_resource->file_listed ? custom_resource : nullptr;
 
 			if (stride)
 				*stride = custom_resource->stride;
@@ -15333,8 +15526,58 @@ ResourceCopyOperation::ResourceCopyOperation() :
 {
 }
 
+// The operations whose cached_resource ReleaseIdleFileResources() may let go
+// of, each at its idle_copy_index
+static std::vector<ResourceCopyOperation*> idle_copies;
+
+static void ForgetIdleCopy(ResourceCopyOperation *operation)
+{
+	if (operation->idle_copy_index == SIZE_MAX)
+		return;
+	idle_copies.back()->idle_copy_index = operation->idle_copy_index;
+	idle_copies[operation->idle_copy_index] = idle_copies.back();
+	idle_copies.pop_back();
+	operation->idle_copy_index = SIZE_MAX;
+}
+
+static unsigned ReleaseIdleCopies(ULONGLONG now, ULONGLONG idle_ms, bool stale)
+{
+	unsigned released = 0;
+
+	// Backwards, as one that goes has the last take its place
+	for (size_t i = idle_copies.size(); i-- > 0;) {
+		ResourceCopyOperation *operation = idle_copies[i];
+
+		if (stale || !operation->copy_used_time)
+			operation->copy_used_time = now;
+		if (now - operation->copy_used_time < idle_ms)
+			continue;
+
+		// Whatever it is still bound to, or was assigned to by reference,
+		// has references of its own
+		if (operation->cached_resource) {
+			operation->cached_resource->Release();
+			operation->cached_resource = NULL;
+		}
+		if (operation->cached_view) {
+			operation->cached_view->Release();
+			operation->cached_view = NULL;
+		}
+		for (auto &pooled : operation->resource_pool.cache) {
+			if (pooled.second.first)
+				pooled.second.first->Release();
+		}
+		operation->resource_pool.cache.clear();
+		ForgetIdleCopy(operation);
+		released++;
+	}
+	return released;
+}
+
 ResourceCopyOperation::~ResourceCopyOperation()
 {
+	ForgetIdleCopy(this);
+
 	if (cached_resource)
 		cached_resource->Release();
 
@@ -15471,6 +15714,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 	}
 
 	CustomResource* dst_custom_resource = nullptr;
+	bool shared_view = false;
 
 	ID3D11Resource** pp_cached_resource = &cached_resource;
 	ID3D11Device** pp_cached_device = NULL;
@@ -15595,6 +15839,16 @@ void ResourceCopyOperation::CopyResourceToResource(
 		} else {
 			COMMAND_LIST_LOG(state, "  performing full copy (src_stride=%d src_offset=%d src_size=%d)\n", stride, offset, buf_src_size);
 			Profiling::resource_full_copies++;
+			// One the operation keeps for itself is made again in full by
+			// the next run, see ReleaseIdleFileResources()
+			if (pp_cached_resource == &cached_resource) {
+				copy_used_time = file_resource_clock;
+				if (idle_copy_index == SIZE_MAX && G->dx12_unload_idle && dx12_shim
+						&& state->mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device)) {
+					idle_copy_index = idle_copies.size();
+					idle_copies.push_back(this);
+				}
+			}
 			if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource)
 				dst_custom_resource->SetHandleInfo(src_resource, 0, buf_dst_size);
 			state->mOrigContext1->CopyResource(dst_resource, src_resource);
@@ -15628,6 +15882,20 @@ void ResourceCopyOperation::CopyResourceToResource(
 			}
 		} else {
 			dst_view = UsableRefView(&dst, state, src_view, dst_resource);
+			// The view the source keeps for the commands that bind it to
+			// a t slot, see ReleaseIdleFileResources()
+			shared_view = !dst_view && src.file_resource && src.type == ResourceCopyTargetType::CUSTOM_RESOURCE
+				&& pp_cached_view == &cached_view && dst.type == ResourceCopyTargetType::SHADER_RESOURCE
+				&& !(options & ResourceCopyOptions::NO_VIEW_CACHE) && !src.forbid_view_cache;
+			if (shared_view && src.file_resource->file_view) {
+				CustomResource *file = src.file_resource;
+
+				if (file->file_view_stride == stride && file->file_view_offset == offset
+						&& file->file_view_size == buf_src_size && file->file_view_format == format
+						&& file->file_view_options == (int)options
+						&& ViewMatchesResource(file->file_view, dst_resource))
+					dst_view = file->file_view;
+			}
 		}
 		if (!dst_view && *pp_cached_view) {
 			if (ViewMatchesResource(*pp_cached_view, dst_resource)) {
@@ -15670,6 +15938,20 @@ void ResourceCopyOperation::CopyResourceToResource(
 		// Not checking for NULL return as view's are not applicable to
 		// all types. Legitimate failures are logged.
 		*pp_cached_view = dst_view;
+
+		// The next command to bind the source this way takes it from there
+		if (shared_view && dst_view) {
+			CustomResource *file = src.file_resource;
+
+			file->ReleaseFileView();
+			dst_view->AddRef();
+			file->file_view = dst_view;
+			file->file_view_stride = stride;
+			file->file_view_offset = offset;
+			file->file_view_size = buf_src_size;
+			file->file_view_format = format;
+			file->file_view_options = (int)options;
+		}
 	}
 
 	// SetResource supports branching to SetConstantBuffers1 when offset and buf_dst_size are specified.
@@ -15692,6 +15974,17 @@ void ResourceCopyOperation::CopyResourceToResource(
 		SetViewportFromResource(state, dst_resource);
 
 out_release:
+
+	// A view kept here keeps its resource, which is to go once it is unused
+	// (ReleaseIdleFileResources). The source has the view for the next run,
+	// see shared_view above.
+	if (src.file_resource && src.type == ResourceCopyTargetType::CUSTOM_RESOURCE && pp_cached_view == &cached_view
+			&& dst.type == ResourceCopyTargetType::SHADER_RESOURCE && !(options & ResourceCopyOptions::COPY_MASK)
+			&& *pp_cached_view)
+	{
+		(*pp_cached_view)->Release();
+		*pp_cached_view = NULL;
+	}
 
 	if ((options & ResourceCopyOptions::NO_VIEW_CACHE || src.forbid_view_cache) && *pp_cached_view)
 	{
@@ -16271,6 +16564,141 @@ bool CommandListIsFrameStateOnly(CommandList *list, const CommandListCommand **f
 {
 	std::unordered_map<CommandList*, bool> checked;
 	return is_frame_state_list(list, 0, checked, first_other);
+}
+
+// What a section that only computes may bind and copy: custom resources, pools
+// and the ini params, to each other and to the compute stage. Anything of the
+// swap chain, of the game's pipeline or of the other stages has to do with a
+// picture or a draw.
+static bool is_frame_work_target(const ResourceCopyTarget &target)
+{
+	using Target = ResourceCopyTargetType;
+
+	switch (target.type) {
+	case Target::CONSTANT_BUFFER:
+	case Target::SHADER_RESOURCE:
+	case Target::UNORDERED_ACCESS_VIEW:
+		if (target.shader_type != L'c')
+			return false;
+		break;
+	case Target::EMPTY:
+	case Target::CUSTOM_RESOURCE:
+	case Target::POOL:
+	case Target::INI_PARAMS:
+		break;
+	default:
+		return false;
+	}
+	if (reads_resource_contents(target.evaluation_mode))
+		return false;
+	for (const MemberArg &arg : target.member_args) {
+		if (arg.resource || arg.filter || (arg.expression && !is_frame_state_expression(arg.expression->evaluatable.get())))
+			return false;
+	}
+	return (!target.pool_dynamic_index_expression || is_frame_state_expression(target.pool_dynamic_index_expression->evaluatable.get()))
+		&& !target.slot_expression && !target.range_start && !target.range_end && !target.slot_filter;
+}
+
+static bool is_frame_work_list(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen);
+static bool is_frame_work_call(CommandListCommand *command, unsigned depth, std::unordered_set<CommandList*> &seen);
+
+static bool is_frame_work_shader(CustomShader *shader, unsigned depth, std::unordered_set<CommandList*> &seen)
+{
+	return shader && shader->cs_override && !shader->vs_override && !shader->hs_override && !shader->ds_override
+		&& !shader->gs_override && !shader->ps_override
+		&& is_frame_work_list(&shader->command_list, depth + 1, seen)
+		&& is_frame_work_list(&shader->post_command_list, depth + 1, seen);
+}
+
+static bool is_frame_work_caller(CommandListCommand *command)
+{
+	return dynamic_cast<IfCommand *>(command) || dynamic_cast<RunExplicitCommandList *>(command)
+		|| dynamic_cast<RunLinkedCommandList *>(command) || dynamic_cast<RunCustomShaderCommand *>(command);
+}
+
+// For the lists before and after both, as the command is the same in the two
+static bool is_frame_work_call(CommandListCommand *command, unsigned depth, std::unordered_set<CommandList*> &seen)
+{
+	if (auto branch = dynamic_cast<IfCommand *>(command)) {
+		return command->frame_state
+			&& is_frame_work_list(branch->true_commands_pre.get(), depth + 1, seen)
+			&& is_frame_work_list(branch->true_commands_post.get(), depth + 1, seen)
+			&& is_frame_work_list(branch->false_commands_pre.get(), depth + 1, seen)
+			&& is_frame_work_list(branch->false_commands_post.get(), depth + 1, seen);
+	}
+	if (auto run = dynamic_cast<RunExplicitCommandList *>(command)) {
+		auto section = run->command_list_section;
+		return section && is_frame_work_list(&section->command_list, depth + 1, seen)
+			&& is_frame_work_list(&section->post_command_list, depth + 1, seen);
+	}
+	if (auto linked = dynamic_cast<RunLinkedCommandList *>(command))
+		return is_frame_work_list(linked->link, depth + 1, seen);
+	if (auto shader = dynamic_cast<RunCustomShaderCommand *>(command))
+		return is_frame_work_shader(shader->custom_shader, depth, seen);
+	return false;
+}
+
+// A list that calls itself is one if the rest of it is
+static bool is_frame_work_list(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen)
+{
+	if (!list)
+		return true;
+	if (depth > MAX_COMMAND_LIST_RECURSION)
+		return false;
+	list = list->ResolveCommandList();
+	if (list->runtime_populated)
+		return false;
+	if (!seen.insert(list).second)
+		return true;
+
+	for (const auto &owned : list->commands) {
+		CommandListCommand *command = owned.get();
+
+		if (is_frame_work_caller(command)) {
+			if (!is_frame_work_call(command, depth, seen))
+				return false;
+		} else if (command->frame_state) {
+			continue;
+		} else if (auto batch = dynamic_cast<ShaderResourceBatch *>(command)) {
+			for (const auto &operation : batch->operations) {
+				if (!is_frame_work_target(operation->src) || !is_frame_work_target(operation->dst))
+					return false;
+			}
+		} else if (auto clear = dynamic_cast<ClearViewCommand *>(command)) {
+			if (!is_frame_work_target(clear->target))
+				return false;
+		} else if (auto draw = dynamic_cast<DrawCommand *>(command)) {
+			if (draw->type != DrawCommandType::DISPATCH)
+				return false;
+			for (const CommandListExpression &arg : draw->args) {
+				if (!is_frame_state_expression(arg.evaluatable.get()))
+					return false;
+			}
+		} else if (typeid(*command) == typeid(ResourceCopyOperation)) {
+			auto copy = static_cast<ResourceCopyOperation *>(command);
+			if (!is_frame_work_target(copy->src) || !is_frame_work_target(copy->dst)
+			    || (copy->options & ResourceCopyOptions::SET_VIEWPORT))
+				return false;
+		} else if (auto pool = dynamic_cast<PoolCopyOperation *>(command)) {
+			if (!is_frame_work_target(pool->src) || !is_frame_work_target(pool->dst))
+				return false;
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool command_is_frame_work(CommandListCommand *command)
+{
+	if (!command->frame_work) {
+		std::unordered_set<CommandList*> seen;
+
+		command->frame_work = is_frame_work_caller(command) && is_frame_work_call(command, 0, seen) ? 1 : -1;
+		if (command->frame_work > 0)
+			LogInfo("Runs at the boundary of the game's frame, as it only computes: %S\n", command->ini_line.c_str());
+	}
+	return command->frame_work > 0;
 }
 
 static void collect_local_variables(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, std::vector<float*> &locals)

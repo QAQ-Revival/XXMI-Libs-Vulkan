@@ -245,3 +245,79 @@ void Dx12WatchDevice(ID3D12Device *device)
 	Dx12LogInfo("Watching ID3D12Device %p:%s%s\n", device, G->dx12_dred ? " DRED report when removed" : " removal",
 		G->dx12_stall_dump_seconds ? ", minidump when presents stop" : "");
 }
+
+// A file of notes next to the DLL, written whatever log_level is. It is opened
+// for a line and closed again. No more than its limit of lines in a run, and
+// started over by the run that finds it grown past its size.
+struct NoteFile {
+	const wchar_t *name;
+	unsigned limit;
+	DWORD start_over_bytes;
+	wchar_t path[MAX_PATH];
+	bool looked;
+	unsigned lines;
+};
+
+static void note_line(NoteFile *notes, const char *format, va_list args)
+{
+	static SRWLOCK lock = SRWLOCK_INIT;
+	static ULONGLONG started;
+	WIN32_FILE_ATTRIBUTE_DATA data;
+	SYSTEMTIME time;
+	HMODULE module;
+	FILE *file = NULL;
+	wchar_t *slash;
+	DWORD length;
+
+	AcquireSRWLockExclusive(&lock);
+	if (!started)
+		started = GetTickCount64();
+	if (!notes->looked) {
+		notes->looked = true;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				(LPCWSTR)&Dx12EventNote, &module)
+		    && (length = GetModuleFileNameW(module, notes->path, MAX_PATH)) && length < MAX_PATH
+		    && (slash = wcsrchr(notes->path, L'\\')) && slash - notes->path + 1 + wcslen(notes->name) < MAX_PATH)
+			wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - notes->path), notes->name);
+		else
+			notes->path[0] = 0;
+		if (notes->path[0] && GetFileAttributesExW(notes->path, GetFileExInfoStandard, &data)
+		    && (data.nFileSizeHigh || data.nFileSizeLow > notes->start_over_bytes))
+			DeleteFileW(notes->path);
+	}
+	// A run that keeps writing has said what there is to say
+	if (notes->path[0] && notes->lines < notes->limit && !_wfopen_s(&file, notes->path, L"a") && file) {
+		GetLocalTime(&time);
+		if (!notes->lines)
+			fprintf(file, "\n=== %04u-%02u-%02u %02u:%02u:%02u, process %lu\n", time.wYear, time.wMonth, time.wDay,
+				time.wHour, time.wMinute, time.wSecond, GetCurrentProcessId());
+		fprintf(file, "%02u:%02u:%02u.%03u +%6.1f s  ", time.wHour, time.wMinute, time.wSecond, time.wMilliseconds,
+			(GetTickCount64() - started) / 1000.0);
+		vfprintf(file, format, args);
+		fputc('\n', file);
+		fclose(file);
+		notes->lines++;
+	}
+	ReleaseSRWLockExclusive(&lock);
+}
+
+void Dx12EventNote(const char *format, ...)
+{
+	static NoteFile events = { L"vk_events.txt", 300, 256 * 1024 };
+	va_list args;
+
+	va_start(args, format);
+	note_line(&events, format, args);
+	va_end(args);
+}
+
+// Two hours of five lines every ten seconds
+void Dx12PerfNote(const char *format, ...)
+{
+	static NoteFile perf = { L"vk_perf.txt", 3600, 5 * 1024 * 1024 };
+	va_list args;
+
+	va_start(args, format);
+	note_line(&perf, format, args);
+	va_end(args);
+}

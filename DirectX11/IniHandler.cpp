@@ -2307,6 +2307,7 @@ static void ParseResourceSections()
 {
 	// Edges point at entries of the maps cleared below:
 	ClearDeferredBindFlags();
+	ForgetLoadedFileResources();
 	customResourcePools.clear();
 	custom_resource_pool_path_keys.clear();
 	customResources.clear();
@@ -2480,6 +2481,8 @@ static void ParseCommandList(const wchar_t *id,
 			registered_command_lists.push_back(post_command_list);
 	}
 
+	const bool is_present = !wcscmp(id, L"Present");
+
 	GetIniSection(&section, id);
 	for (entry = section->begin(); entry < section->end(); entry++) {
 		key = &entry->first;
@@ -2527,8 +2530,20 @@ static void ParseCommandList(const wchar_t *id,
 			}
 		}
 
+		// For vk_perf.txt, which tells the time [Present] takes by the ini
+		const size_t pre_commands = pre_command_list->commands.size();
+		const size_t post_commands = post_command_list ? post_command_list->commands.size() : 0;
+
 		if (ParseCommandListLine(id, key_ptr, val, raw_line, command_list, explicit_command_list, pre_command_list, post_command_list, &entry->ini_namespace)) {
 			LogInfoW(L"  %ls\n", raw_line->c_str());
+			if (is_present) {
+				const unsigned number = CommandListPerfNamespace(entry->ini_namespace);
+
+				for (size_t added = pre_commands; added < pre_command_list->commands.size(); added++)
+					pre_command_list->commands[added]->perf_namespace = number;
+				for (size_t added = post_commands; post_command_list && added < post_command_list->commands.size(); added++)
+					post_command_list->commands[added]->perf_namespace = number;
+			}
 			continue;
 		}
 
@@ -2559,6 +2574,7 @@ CommandListVariable* RegisterGlobalVariable(wstring& name, float* fval, Variable
 	if (!inserted.second) {
 		return nullptr;
 	}
+	command_list_global_values.push_back(&inserted.first->second.fval);
 
 	if (flags & VariableFlags::PERSIST)
 		persistent_variables.emplace_back(&inserted.first->second);
@@ -2600,6 +2616,7 @@ static void ParseConstantsSection()
 	ResetActivityChannel();
 	dirty_persistent_variables.clear();
 	command_list_globals.clear();
+	command_list_global_values.clear();
 	persistent_variables.clear();
 	persistent_variable_path_keys.clear();
 	GetIniSection(&section, L"Constants");
@@ -5327,6 +5344,10 @@ void LoadConfigFile()
 	G->dx12_evict_idle = GetIniBool(L"Rendering", L"dx12_evict_idle", true, NULL);
 	G->dx12_evict_idle_seconds = max(0, GetIniInt(L"Rendering", L"dx12_evict_idle_seconds", 10, NULL));
 	G->dx12_evict_budget_percent = min(max(0, GetIniInt(L"Rendering", L"dx12_evict_budget_percent", 75, NULL)), 1000);
+	G->dx12_unload_idle = GetIniBool(L"Rendering", L"dx12_unload_idle", true, NULL);
+	G->dx12_unload_idle_seconds = max(1, GetIniInt(L"Rendering", L"dx12_unload_idle_seconds", 300, NULL));
+	G->dx12_unload_pressure_seconds = max(1, GetIniInt(L"Rendering", L"dx12_unload_pressure_seconds", 30, NULL));
+	G->dx12_note_written_variables = GetIniBool(L"Rendering", L"dx12_note_written_variables", true, NULL);
 	// 2 defers every upload, for testing the deferred path where uploads read fast
 	G->dx12_defer_upload_hash = min(max(0, GetIniInt(L"Rendering", L"dx12_defer_upload_hash", 1, NULL)), 2);
 
@@ -5871,6 +5892,8 @@ void ReloadConfig(HackerDevice *device)
 
 		// Parse d3dx.ini and all includes.
 		LoadConfigFile();
+		Dx12EventNote("  of the configuration, reading and parsing the ini files took %lld ms",
+			(long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start).count());
 
 		G->current_unknown_settings_hash = HashUnknownSettings();
 

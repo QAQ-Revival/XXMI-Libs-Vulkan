@@ -105,6 +105,11 @@ void ShareFileResource(const SharedResourceKey &key, const std::wstring &path, c
 		ID3D11Resource *resource);
 // Drops the registry's references, all of them or those on one device:
 void ReleaseSharedFileResources(ID3D11Device *device = nullptr);
+// Drops those that have been the only reference to their resource for idle_ms,
+// as every section that loaded the file has let go of it since (see
+// ReleaseIdleFileResources() of CommandList.h). now is GetTickCount64().
+// Returns how many resources went with that.
+unsigned ReleaseUnusedSharedFileResources(ULONGLONG now, ULONGLONG idle_ms);
 
 // Appends a resource file to the list the next session reads into the OS
 // file cache ahead of the file's first use:

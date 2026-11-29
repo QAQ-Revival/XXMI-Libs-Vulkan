@@ -431,6 +431,9 @@ struct SharedEntry
 	ID3D11Resource *resource;
 	// The config generation that last used it:
 	unsigned generation;
+	// When ReleaseUnusedSharedFileResources() first found the reference
+	// here to be the only one left, 0 while there are others:
+	ULONGLONG unused_since = 0;
 };
 
 static std::mutex shared_resources_lock;
@@ -681,6 +684,46 @@ void ShareFileResource(const SharedResourceKey &key, const std::wstring &path, c
 	RememberSharedFile(entry, path, &identity);
 	resource->AddRef();
 	shared_resources[key.size].push_back(std::move(entry));
+}
+
+unsigned ReleaseUnusedSharedFileResources(ULONGLONG now, ULONGLONG idle_ms)
+{
+	std::vector<ID3D11Resource*> released;
+
+	{
+		std::lock_guard<std::mutex> lock(shared_resources_lock);
+
+		for (auto bucket = shared_resources.begin(); bucket != shared_resources.end(); ) {
+			std::vector<SharedEntry> &entries = bucket->second;
+			for (auto entry = entries.begin(); entry != entries.end(); ) {
+				entry->resource->AddRef();
+				if (entry->resource->Release() > 1) {
+					entry->unused_since = 0;
+					entry++;
+					continue;
+				}
+				// One kept across a config reload has that long for
+				// its section to load it again
+				if (!entry->unused_since)
+					entry->unused_since = now;
+				if (now - entry->unused_since < idle_ms) {
+					entry++;
+					continue;
+				}
+				released.push_back(entry->resource);
+				entry = entries.erase(entry);
+			}
+			if (entries.empty())
+				bucket = shared_resources.erase(bucket);
+			else
+				bucket++;
+		}
+	}
+
+	// Released outside the lock: the final Release() calls into the driver.
+	for (ID3D11Resource *resource : released)
+		resource->Release();
+	return (unsigned)released.size();
 }
 
 void ReleaseSharedFileResources(ID3D11Device *device)

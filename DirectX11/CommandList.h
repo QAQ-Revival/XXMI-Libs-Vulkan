@@ -64,14 +64,26 @@ struct CommandListFrame {
 
 // How [Present] runs when the game's frame and the pictures presented for it
 // are apart (dx12/PresentPass.cpp). The boundary pass, at the end of the
-// game's frame, runs only the commands that change nothing but variables, ini
-// params and references (CommandListCommand::frame_state). The presentation
-// pass, for each picture, runs everything.
+// game's frame, runs the commands that change nothing but variables, ini
+// params and references (CommandListCommand::frame_state), and whole what
+// only computes for the frame (CommandListCommand::frame_work). The
+// presentation pass, for each picture, runs everything else: of what the
+// boundary pass ran whole, only the commands that write variables again
+// (STATE_ONLY), as its work on the GPU is done for the frame.
 enum class CommandListPass : uint8_t {
 	NORMAL,
 	BOUNDARY,
 	PRESENTATION,
+	STATE_ONLY,
 };
+// Before the boundary pass of a frame
+void CommandListBoundaryPassBegins();
+// For vk_perf.txt. The number an ini has in CommandListCommand::perf_namespace,
+// and which of them the commands of [Present] took the most time for in the
+// boundary passes timed since the last call, one in eight: as text, in
+// milliseconds for a pass, given how long a tick of the time stamp counter is.
+unsigned CommandListPerfNamespace(const std::wstring &ini_namespace);
+std::string CommandListPerfTop(double ms_per_tick);
 
 class CommandListState {
 public:
@@ -88,6 +100,12 @@ public:
 	bool post;
 	const CommandListFrame *frame = nullptr;
 	CommandListPass pass = CommandListPass::NORMAL;
+	// The list a pass was started with, [Present] itself
+	class CommandList *pass_top = nullptr;
+	// Commands the boundary pass has left for the presentation pass since
+	// the command of pass_top it is in began: what comes after them in the
+	// lists it runs may count on what they bind or write
+	unsigned boundary_skips = 0;
 	bool aborted;
 
 	bool scissor_valid;
@@ -160,6 +178,26 @@ public:
 	// resources, and reads no contents of resources. The commands of
 	// command lists it calls into are judged one by one.
 	bool frame_state = false;
+	// Worked out when first asked for, 0 until then: 1 for a command that
+	// runs a command list, the branches of an if or a custom shader section
+	// where all of it, with all it calls into, only writes variables and
+	// computes with custom resources, pools and what it binds to the
+	// compute stage. That is work for the game's frame and none of it shows
+	// in a picture, so it is not to wait for one to be presented: a mod that
+	// notes in variables what such work is to write, as EFMI does with the
+	// values of shape keys, has the draws of the next frame go by the
+	// variables, and those are recorded before the picture is presented.
+	// It is taken whole or not at all: a section that computes is given its
+	// inputs by the commands around it, in the list that runs it.
+	int8_t frame_work = 0;
+	// The boundary pass that ran it whole, for the presentation passes of
+	// that frame
+	unsigned frame_work_serial = 0;
+	// For vk_perf.txt, of a command of [Present] itself: the ini it is from,
+	// as CommandListPerfNamespace numbers them, and the ticks of the time
+	// stamp counter it took in the boundary passes that were timed
+	unsigned perf_namespace = 0;
+	UINT64 perf_ticks = 0;
 
 	virtual ~CommandListCommand() {};
 
@@ -212,6 +250,11 @@ public:
 
 typedef std::unordered_map<std::wstring, class CommandListVariable> CommandListVariables;
 extern CommandListVariables command_list_globals;
+// Where the value of each of them is, in the order they were declared: for
+// what goes over all of them every frame (dx12/PresentPass.cpp), which takes
+// many times as long by the nodes of the map, each found through the one
+// before. A variable is where it is until all of them are cleared.
+extern std::vector<float*> command_list_global_values;
 extern std::vector<CommandListVariable*> persistent_variables;
 // Global variables indexed by their persist_path_name, so d3dx_user.ini
 // entries saved under either key can be resolved. Pool variables are resolved
@@ -230,8 +273,26 @@ extern VariableWriteLog *variable_write_log;
 // presentation pass runs (CommandListPass), which it keeps rather than undo
 extern std::vector<float*> *variable_keep_log;
 extern unsigned presentation_owned_depth;
+// While set, every write of a variable notes what it held as well, whoever
+// writes it and whatever variable_write_log is: for dx12/PresentPass.cpp, which
+// has the variables be as they were at the boundary of the game's frame while
+// it runs [Present] for a picture. Going by what was written since takes the
+// time of those writes, and noting all the variables there are at each
+// boundary took ten milliseconds of a frame where mods declare a hundred and
+// fifty thousand. Set and read with the lock of dx12/Bridge.h held, as above.
+extern VariableWriteLog *variable_boundary_log;
+// More than a frame writes by far. Past it nothing more is noted and the
+// second is set, for whoever reads the log not to go by it.
+const size_t VARIABLE_BOUNDARY_LOG_MAX = 1 << 22;
+extern bool variable_boundary_log_overflowed;
 static inline void LogVariableWrite(float *fval)
 {
+	if (variable_boundary_log) {
+		if (variable_boundary_log->size() < VARIABLE_BOUNDARY_LOG_MAX)
+			variable_boundary_log->emplace_back(fval, *fval);
+		else
+			variable_boundary_log_overflowed = true;
+	}
 	if (variable_write_log) {
 		variable_write_log->emplace_back(fval, *fval);
 		if (variable_keep_log && presentation_owned_depth)
@@ -797,6 +858,23 @@ public:
 
 	wstring filename;
 	bool substantiated;
+	// What ReleaseIdleFileResources() goes by: the clock of the frame a
+	// command list last asked for the resource, whether it is among those
+	// loaded from a file that may be let go of, and whether it has been
+	bool file_listed = false;
+	bool file_released = false;
+	ULONGLONG used_time = 0;
+	// While file_listed: the view the commands that bind the resource to a
+	// t slot by reference share, with what it was made from besides the
+	// resource. It goes with the resource, where one kept by each of those
+	// commands would keep the resource. Not "view" above, which every
+	// command that reads the section is handed as the source's own.
+	ID3D11View *file_view = nullptr;
+	UINT file_view_stride = 0, file_view_offset = 0, file_view_size = 0;
+	DXGI_FORMAT file_view_format = DXGI_FORMAT_UNKNOWN;
+	// ResourceCopyOptions, which is defined further down
+	int file_view_options = 0;
+	void ReleaseFileView();
 	// Set while parsing for every resource some command list assigns,
 	// copies or clears into. Such a resource may not share a GPU resource
 	// loaded from a file with another section, see ShareableFromFile():
@@ -844,6 +922,9 @@ public:
 	void ResetRuntimeState();
 	void CopyMetadataFrom(const CustomResource& src);
 	void expire(ID3D11Device *mOrigDevice1, ID3D11DeviceContext *mOrigContext1);
+	// Holds what its file does and nothing else ever, so that loading the
+	// file again brings back all of it:
+	bool ReloadableFromFile();
 
 private:
 	void LoadFile(ID3D11Device *mOrigDevice, D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags,
@@ -873,6 +954,22 @@ private:
 
 typedef std::unordered_map<std::wstring, class CustomResource> CustomResources;
 extern CustomResources customResources;
+
+// D3D12 and Vulkan games, where nothing moves what goes unused out of the
+// memory of the GPU the way a D3D11 driver does: a resource that only holds
+// what its file does is let go of once no command list has asked for it for
+// idle_ms, and loaded again by the next that does. now is GetTickCount64(),
+// once a frame, by the thread and under the lock the command lists run with.
+// Returns how many were let go of. loaded_again counts those loaded again
+// since the process started.
+// With them go the copies a "slot = copy Resource" command keeps for itself
+// between its runs, counted in idle_copies_released: the next run copies all
+// of the source again, so only the making of the copy is saved by keeping it.
+unsigned ReleaseIdleFileResources(ULONGLONG now, ULONGLONG idle_ms);
+extern unsigned file_resources_loaded_again;
+extern unsigned idle_copies_released;
+// Before customResources is cleared
+void ForgetLoadedFileResources();
 
 // ps-s0 = ResourceSampler / ps-s0 = null. A sampler is not an ID3D11Resource,
 // so the *-s# slots are a target of their own rather than one of
@@ -1375,6 +1472,11 @@ public:
 	CustomResourcePool* custom_resource_pool = nullptr;
 	std::unique_ptr<CommandListExpression> pool_dynamic_index_expression;
 
+	// Set by GetResource(): what it returned is of a custom resource that
+	// ReleaseIdleFileResources() may let go of, which a view kept by the
+	// operation would keep in memory. NULL otherwise.
+	CustomResource *file_resource = nullptr;
+
 	// Pipeline slot given as an expression (ps-t[$i]); slot is resolved
 	// at runtime and must stay below max_slot:
 	std::unique_ptr<CommandListExpression> slot_expression;
@@ -1627,6 +1729,13 @@ public:
 	ID3D11Resource *cached_resource;
 	ResourcePool resource_pool;
 	ID3D11View *cached_view;
+
+	// For ReleaseIdleFileResources(): cached_resource is all of a copy of
+	// the source, which the next run makes again in full, so it is only kept
+	// to save making it. Where in idle_copies the operation is while that
+	// holds, and the clock of the frame it last ran.
+	size_t idle_copy_index = SIZE_MAX;
+	ULONGLONG copy_used_time = 0;
 
 	// Set by ShaderResourceBindBatch while it runs this operation: the
 	// resolved binding is handed back through here instead of being bound.

@@ -162,12 +162,16 @@ static UINT64 ticks()
 struct Timed {
 	int part;
 	UINT64 start;
+	// For vk_perf.txt, whatever vk_dump_hashes is
+	UINT64 perf_start;
 
-	Timed(int part) : part(part), start(G->vk_dump_hashes ? ticks() : 0) {}
+	Timed(int part) : part(part), start(G->vk_dump_hashes ? ticks() : 0), perf_start(__rdtsc()) {}
 	~Timed()
 	{
 		if (start)
 			stats.part_ticks[part] += ticks() - start;
+		dx12_perf.timed[part] += __rdtsc() - perf_start;
+		dx12_perf.timed_count[part]++;
 	}
 };
 
@@ -1652,9 +1656,11 @@ static void copy_mapped(BYTE *dst, const BYTE *src, size_t bytes)
 static void read_constants(BYTE *dst, VkBuffer buffer, VkDeviceSize offset, size_t bytes)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_CONSTANT_READ);
+	Dx12PerfScope perf(DX12_PERF_CONSTANTS);
 	UINT64 start = G->vk_dump_hashes ? ticks() : 0;
 	const BYTE *data;
 
+	dx12_perf.constants_bytes += bytes;
 	AcquireSRWLockShared(&memory_lock);
 	data = mapped_bytes(buffer, offset, bytes);
 	if (data) {
@@ -1943,6 +1949,7 @@ bool VkScopeUploadShadow(ShimResource *resource)
 	if (found == constants_sources.end())
 		return false;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_SHADOW_UPLOAD);
+	Dx12PerfScope perf(DX12_PERF_STORAGE);
 	// What it will be given is the same
 	if (resource == refreshing.resource)
 		return true;
@@ -1968,6 +1975,7 @@ bool VkScopeUploadShadow(ShimResource *resource)
 	if (left && refresh_later(resource, source, *read, bytes, pages)) {
 		stats.refreshed_apart++;
 		stats.constants_read++;
+		dx12_perf.storage_bytes += (UINT64)left * SHADOW_PAGE;
 		stats.constants_bytes += (UINT64)left * SHADOW_PAGE;
 		stats.compared_bytes += (UINT64)left * SHADOW_PAGE;
 		source->pages.assign(source->pages.size(), true);
@@ -1994,6 +2002,7 @@ bool VkScopeUploadShadow(ShimResource *resource)
 		ReleaseSRWLockShared(&memory_lock);
 
 		stats.constants_read++;
+		dx12_perf.storage_bytes += (UINT64)left * SHADOW_PAGE;
 		stats.constants_bytes += (UINT64)left * SHADOW_PAGE;
 		stats.compared_bytes += (UINT64)left * SHADOW_PAGE;
 		source->pages.assign(source->pages.size(), true);
@@ -2026,6 +2035,7 @@ bool VkScopeUploadShadow(ShimResource *resource)
 			upload_spike.add_bytes(size);
 			memset(&source->stale[first], 0, page - first);
 			stats.uploaded_bytes += size;
+			dx12_perf.uploaded_bytes += size;
 		}
 	}
 	if (start_ticks)
@@ -3144,6 +3154,7 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 		return VK_NULL_HANDLE;
 
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_TRANSFERS, L"copies on the CPU", transfers.size());
+	Dx12PerfScope perf(DX12_PERF_TRANSFERS);
 	start = ticks();
 	// Nothing the CPU has to copy once the GPU is done
 	if (value && dx12_shim && transfers.empty() && copies_pending) {
@@ -3193,6 +3204,8 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 
 	stats.submits_waited += !semaphore;
 	stats.submit_ticks += ticks() - start;
+	dx12_perf.transfers_waited += !semaphore;
+	dx12_perf.transfers_chained += !!semaphore;
 	return semaphore;
 }
 
@@ -3482,6 +3495,15 @@ static void free_empty_image_blocks()
 		delete block;
 	}
 	image_blocks.resize(kept);
+}
+
+void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes)
+{
+	*texture_bytes = *buffer_bytes = 0;
+	for (const ImageBlock *block : image_blocks)
+		*texture_bytes += block->size;
+	for (const MirrorBlock *block : mirror_blocks)
+		*buffer_bytes += block->size;
 }
 
 // A descriptor set made with the view of one is held for as long as a buffer
@@ -5739,7 +5761,8 @@ static volatile LONG64 *volatile wanted_index_counts;
 // The same of the hashes those sections are for, which go with the bits of
 // the counts: a region with a hash whose bit is not set has no section
 static volatile LONG64 region_hash_bits[2][INDEX_COUNT_BITS / 64];
-// Sections that match by the description of a resource may match any buffer
+// Sections that match by the description of a resource, where that can be
+// one of a buffer, may match any buffer
 static volatile bool fuzzy_sections;
 
 static UINT index_count_bit(UINT count)
@@ -5764,7 +5787,14 @@ static void collect_index_counts()
 			hashes[bit / 64] |= 1ll << (bit % 64);
 		}
 	}
-	fuzzy_sections = !G->mFuzzyTextureOverrides.empty();
+	// Of those, only the ones that can match a buffer at all: a section
+	// that goes by a format, a width or the like is for textures, and an
+	// index buffer is never one of what it matches. One such section in
+	// one mod had every indexed draw of the game stopped for.
+	bool fuzzy = false;
+	for (const auto &section : G->mFuzzyTextureOverrides)
+		fuzzy = fuzzy || section->matches_buffer;
+	fuzzy_sections = fuzzy;
 	MemoryBarrier();
 	wanted_index_counts = bits;
 }
@@ -9412,16 +9442,23 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 {
 	static Scope opened;
 	bool timed = G->vk_dump_hashes;
-	static thread_local LONG uncounted;
-	UINT64 times[3] = {};
+	static thread_local LONG uncounted, seen, unwanted;
+	UINT64 times[3] = {}, perf_start = 0, perf_before;
 	unsigned mod_draws_before;
 	CmdState *state;
 	SlowReason reason;
 
+	if (++seen == 256) {
+		InterlockedAdd64(&dx12_perf.game_draws, seen);
+		InterlockedAdd64(&dx12_perf.unwanted_draws, unwanted);
+		seen = unwanted = 0;
+	}
 	state = cmd_state(cmd);
 	state->draws++;
-	if (!draw_path_active || !state->pipeline || !pipeline_wanted(state->pipeline))
+	if (!draw_path_active || !state->pipeline || !pipeline_wanted(state->pipeline)) {
+		unwanted++;
 		return false;
+	}
 	if (draw_is_boring(state->pipeline, state, indexed, count, first, &reason)) {
 		if (timed && ++uncounted == 256) {
 			InterlockedAdd(&fast_draws, uncounted);
@@ -9455,10 +9492,12 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	}
 	if (timed)
 		times[1] = ticks();
+	perf_start = __rdtsc();
 
 	forget_dead_buffers();
 	Dx12WorkOutFilter(&state->pipeline->filter, state->pipeline->shaders);
 	stats.slow[reason]++;
+	dx12_perf.slow[reason]++;
 	state->shown++;
 	make_pending(state, mods_frame);
 
@@ -9500,7 +9539,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		: DrawContext(DrawCall::DrawInstanced, count, 0, instances, first, 0, first_instance, NULL, 0);
 
 	mod_draws_before = stats.mod_draws;
+	perf_before = __rdtsc();
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders);
+	dx12_perf.before_draw_ticks += __rdtsc() - perf_before;
 	if (timed)
 		note_index_strides();
 	// What a mod bound for the game's draw without drawing or skipping it,
@@ -9528,6 +9569,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	stats.draws++;
 	stats.skipped += c.call_info.skip;
 	stats.idle_draws += !c.call_info.skip && stats.mod_draws == mod_draws_before;
+	dx12_perf.idle_draws += !c.call_info.skip && stats.mod_draws == mod_draws_before;
 	if (!opened.mod_draws_failed)
 		record_mod_draws();
 	// A mesh the mod was to replace and could not is better seen as it was
@@ -9546,7 +9588,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		point->game_base_vertex = vertex_offset;
 		set_checkpoint(cmd, point);
 	}
+	perf_before = __rdtsc();
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
+	dx12_perf.after_draw_ticks += __rdtsc() - perf_before;
 
 	scope = NULL;
 	Dx12CloseForeignScope();
@@ -9556,6 +9600,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		stats.wait_ticks += times[1] - times[0];
 		stats.engine_ticks += times[2] - times[1];
 	}
+	dx12_perf.ticks[DX12_PERF_DRAWS] += __rdtsc() - perf_start;
+	dx12_perf.count[DX12_PERF_DRAWS]++;
 	Dx12ShimUnlock();
 	return true;
 }
@@ -10127,6 +10173,7 @@ void VkModsDeviceLost(VkQueue queue)
 	if (InterlockedExchange(&noted, 1))
 		return;
 	device_lost = true;
+	Dx12EventNote("*** The Vulkan device of the game is lost");
 	draw_path_active = false;
 
 	Dx12ShimLock();

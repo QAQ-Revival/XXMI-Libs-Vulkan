@@ -32,6 +32,7 @@
 #include "../Overlay.h"
 #include "../profiling.h"
 #include "../ResourceHash.h"
+#include "../vk/VkDrawPath.h"
 #include "../vk/VkScope.h"
 
 volatile bool dx12_draw_path_active;
@@ -6842,6 +6843,7 @@ void Dx12ModsFaulted(HRESULT hr)
 	mods_faulted = true;
 	dx12_mods_disabled = true;
 	dx12_draw_path_active = false;
+	Dx12EventNote("*** A command list of the mods failed to close (0x%x): mods are off until the game restarts", hr);
 
 	Dx12DumpNote("*** Frame %u: a command list of the mods failed to close (0x%x) and was not executed. "
 		"Mods are off until the game restarts.\n", dx12_frame, hr);
@@ -7105,7 +7107,14 @@ void Dx12DrawPathFrameEnded()
 
 	// The key for comparing against the game as it is switches the
 	// overrides off, but hunting carries on
-	dx12_draw_path_active = all || (!dx12_mods_disabled && G->fix_enabled && wanted_hashes && !wanted_hashes->empty());
+	// A game that draws with Vulkan has none of its draws on a D3D12 list.
+	// The lists there are, on the device its frames are presented through,
+	// are of the driver, of DXGI and of overlays: an overlay's shaders match
+	// a ShaderRegex like a game's would, and its draws then had the command
+	// lists of mods run for them, with its buffers and textures standing in
+	// for the game's.
+	dx12_draw_path_active = !vk_mods_active
+		&& (all || (!dx12_mods_disabled && G->fix_enabled && wanted_hashes && !wanted_hashes->empty()));
 
 	if (!(G->frame_no & 255)) {
 		forget_unused_published();

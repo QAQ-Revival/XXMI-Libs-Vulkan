@@ -148,8 +148,17 @@ bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UI
 		return false;
 
 	upload = Dx12ShimUpload(size, 16, &upload_buffer, &upload_offset, NULL);
-	if (!upload)
-		return false;
+	if (!upload) {
+		// No memory for the upload now: what was to be written is kept for
+		// the next use of the resource, as when it cannot be transitioned.
+		// Dropping it left the buffer with whatever its memory held before.
+		if (!allow_defer)
+			return false;
+		const BYTE *bytes = static_cast<const BYTE*>(data);
+		defer_write(resource, 0, offset, 0, std::vector<BYTE>(bytes, bytes + size));
+		resource->version++;
+		return true;
+	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_UPLOAD_COPY, L"buffer bytes", size);
 		memcpy(upload, data, size);
@@ -213,14 +222,17 @@ bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *
 		return false;
 
 	upload = Dx12ShimUpload(total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &src.pResource, &upload_offset, NULL);
-	if (!upload)
+	// Without memory for the upload the write is kept for the next use of
+	// the resource, like one that cannot be transitioned: dropping it left
+	// the texture with whatever its memory held before
+	if (!upload && !allow_defer)
 		return false;
 
 	const BYTE *bytes = static_cast<const BYTE*>(data);
 	const SIZE_T src_pitch = row_pitch ? row_pitch : (SIZE_T)row_size;
 	const SIZE_T src_slice_pitch = slice_pitch ? slice_pitch : src_pitch * rows;
 	// The transition may give the resource another D3D12 resource.
-	if (!Dx12ShimTransitionSubresource(resource, subresource, D3D12_RESOURCE_STATE_COPY_DEST, true)) {
+	if (!upload || !Dx12ShimTransitionSubresource(resource, subresource, D3D12_RESOURCE_STATE_COPY_DEST, true)) {
 		if (!allow_defer)
 			return false;
 		std::vector<BYTE> packed((size_t)row_size * rows * layout.Footprint.Depth);

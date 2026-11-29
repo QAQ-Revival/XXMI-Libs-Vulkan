@@ -71,6 +71,9 @@ void VkDisableModsForD3D11()
 {
 	if (!Dx12IsD3D11Game())
 		return;
+	if (vk_mods_active)
+		Dx12EventNote("*** A D3D11 swap chain presents and the Vulkan device has shown no frame in the time given: taken for a D3D11 game, "
+			"the mods of the Vulkan device are off for this run");
 	AcquireSRWLockExclusive(&retained_lock);
 	vk_mods_active = false;
 	release_retained(VK_NULL_HANDLE);

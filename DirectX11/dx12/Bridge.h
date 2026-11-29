@@ -3,6 +3,7 @@
 #include <atomic>
 #include <vector>
 
+#include <intrin.h>
 #include <d3d11_1.h>
 
 #include "Dx12Common.h"
@@ -96,6 +97,9 @@ extern std::atomic<bool> dx12_d3d11_presented;
 // expects the D3D12 side to step in. A D3D11 present before the shared engine
 // was created keeps the extended rendering paths from taking over.
 bool Dx12IsD3D11Game();
+// For each present of a D3D11 swap chain, before anything is run for it:
+// settles whether the game presents with D3D11, see there
+void Dx12D3D11Presents();
 
 class HackerContext;
 // Whether the mods belong to the shared engine of a Vulkan game and the
@@ -287,3 +291,108 @@ bool Dx12ShimIsGameConstants(ID3D11Resource *resource);
 
 // Once per present, with the lock held
 void Dx12ShimFramePresented();
+
+// A line in vk_events.txt next to the DLL, whatever log_level is: for what
+// happens once or rarely in a run and decides whether mods are there at all,
+// such as the devices being made, the engine being set up or not, how long the
+// configuration took to read, and a present failing. The file is opened for
+// the line and closed again, and nothing is written from a frame that is like
+// the one before it. Started over once it has grown to a quarter of a megabyte.
+void Dx12EventNote(const char *format, ...);
+
+// Where the time of the engine goes, summed for a line of vk_perf.txt next to
+// the DLL. One is written every ten seconds for as long as the D3D12 swap
+// chain presents, whatever log_level is: a frame rate that has dropped is to be
+// told apart by its parts in the run it dropped in, without a diagnosis that
+// slows it further. Times are in ticks of the time stamp counter, which takes a
+// few nanoseconds to read.
+enum Dx12PerfPart {
+	// Threads waiting for the lock, whatever for
+	DX12_PERF_LOCK_WAIT,
+	// The lock held by anyone: all the engine does is within this
+	DX12_PERF_LOCK_HELD,
+	// The engine run for a draw of the game (VkModsDraw)
+	DX12_PERF_DRAWS,
+	// Before a submission of the game: bringing over what the mods copied
+	DX12_PERF_TRANSFERS,
+	// A thread waiting for the D3D12 device to be done
+	DX12_PERF_GPU_WAIT,
+	// Closing and executing the command list of the mods
+	DX12_PERF_SUBMIT,
+	// [Present] at the boundary of the game's frame
+	DX12_PERF_BOUNDARY,
+	// All that is run for a present of the D3D12 swap chain, before and after
+	DX12_PERF_PRESENT,
+	// Reading constant buffers of the game
+	DX12_PERF_CONSTANTS,
+	// Reading storage buffers of the game and uploading what changed
+	DX12_PERF_STORAGE,
+	DX12_PERF_PARTS
+};
+// What the boundary pass of [Present] is made of
+enum Dx12PerfBoundary {
+	DX12_PERF_BOUNDARY_INPUT,
+	// Noting what the variables, ini params and pools are
+	DX12_PERF_BOUNDARY_SNAPSHOT,
+	DX12_PERF_BOUNDARY_PRESENT,
+	DX12_PERF_BOUNDARY_ACTIVITY,
+	// The post commands
+	DX12_PERF_BOUNDARY_POST,
+	DX12_PERF_BOUNDARY_REST,
+	DX12_PERF_BOUNDARY_PARTS
+};
+struct Dx12Perf {
+	// With the lock held
+	UINT64 ticks[DX12_PERF_PARTS], count[DX12_PERF_PARTS];
+	UINT64 boundary[DX12_PERF_BOUNDARY_PARTS];
+	// Of noting the variables: the global ones, the local ones of [Present],
+	// the ini params, and letting go of what the last pass noted of pools
+	// and custom resources. And how many there were of each the last time.
+	UINT64 snapshot[4];
+	size_t snapshot_globals, snapshot_locals, snapshot_params, snapshot_pools, snapshot_resources;
+	// With dx12_note_written_variables: writes of variables noted since the
+	// boundaries, the times what they put back was compared with all the
+	// variables as noted at a boundary, how many variables differed then,
+	// and the frames that had more writes than are noted
+	UINT64 written_noted, written_checked, written_differed, written_overflowed;
+	// By any thread, with InterlockedIncrement64: submissions of the game
+	// with draws of mods that could not have the GPU wait for the D3D12
+	// device, by why: vkQueueSubmit2, more than one VkSubmitInfo, and
+	// timeline or D3D12 fence values of the game's own
+	LONG64 submit2_unchained, submit_many, submit_valued;
+	UINT64 transfers_waited, transfers_chained;
+	UINT64 constants_bytes, storage_bytes, uploaded_bytes;
+	// Commands of command lists run, whatever for
+	UINT64 commands;
+	// Of the draws the engine was run for: why they were stopped for, by
+	// SlowReason of vk/VkDrawPath.cpp, those no mod skipped or drew anything
+	// for, and the time in the command lists before and after the draw
+	UINT64 slow[4], idle_draws, before_draw_ticks, after_draw_ticks;
+	// Of that time, by TimedPart of vk/VkDrawPath.cpp: telling the engine
+	// what the game has bound, bringing what a mod draws with to the game's
+	// device, and recording its draws
+	UINT64 timed[3], timed_count[3];
+	// By any thread, with InterlockedAdd64: draws of the game seen, those of
+	// them with a pipeline no mod is for, and the time in the driver's
+	// vkQueuePresentKHR
+	LONG64 game_draws, unwanted_draws, game_present_ticks;
+};
+extern Dx12Perf dx12_perf;
+// The name of the first variable that differed, for written_differed
+extern char dx12_perf_differed[160];
+
+// With the lock held from before it is made until after it is gone
+struct Dx12PerfScope {
+	const Dx12PerfPart part;
+	const UINT64 start;
+
+	Dx12PerfScope(Dx12PerfPart part) : part(part), start(__rdtsc()) {}
+	~Dx12PerfScope()
+	{
+		dx12_perf.ticks[part] += __rdtsc() - start;
+		dx12_perf.count[part]++;
+	}
+};
+
+// A line in vk_perf.txt
+void Dx12PerfNote(const char *format, ...);

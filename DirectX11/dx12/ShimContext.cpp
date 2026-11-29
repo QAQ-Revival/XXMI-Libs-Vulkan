@@ -912,6 +912,14 @@ void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT Thread
 			return;
 		}
 	} else if (!Dx12ShimPrepareDispatch(mState)) {
+		// A mod that computes something once, a texture put together of
+		// layers or a mesh with its shape keys, has no other try
+		static unsigned noted;
+		if (noted < 10) {
+			noted++;
+			Dx12EventNote("*** A compute shader of a mod (%llu) outside a draw was left out: what it reads or writes was not ready",
+				mState->stages[DX12_STAGE_CS].shader ? ShimShaderOf(mState->stages[DX12_STAGE_CS].shader)->id : 0);
+		}
 		return;
 	}
 

@@ -645,6 +645,8 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
 	LogDebug("  Flags = %d\n", Flags);
 
+	if (!(Flags & DXGI_PRESENT_TEST))
+		Dx12D3D11Presents();
 	const bool frame = !(Flags & DXGI_PRESENT_TEST) && !Dx12ModsBelongElsewhere(mHackerContext);
 	if (frame) {
 		Profiling::Spike::frame();
@@ -970,6 +972,8 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
 	LogDebug("  Flags = %d\n", PresentFlags);
 
+	if (!(PresentFlags & DXGI_PRESENT_TEST))
+		Dx12D3D11Presents();
 	const bool frame = !(PresentFlags & DXGI_PRESENT_TEST) && !Dx12ModsBelongElsewhere(mHackerContext);
 	if (frame) {
 		Profiling::Spike::frame();

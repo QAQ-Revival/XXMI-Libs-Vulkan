@@ -529,6 +529,14 @@ public:
 			DXGI_FORMAT format, UINT buf_size, ResourceCopyOptions options);
 	void NoteShaderResourceView(ID3D11View *view, ID3D11Resource *resource, UINT stride, UINT offset,
 			DXGI_FORMAT format, UINT buf_size, ResourceCopyOptions options);
+	// BeforeDraw() only lets go of the views that went unused on a frame
+	// with a draw of a mod. For what is to go while there is none, see
+	// ReleaseIdleFileResources():
+	void ExpireUnusedShaderResourceViews()
+	{
+		if (mShaderResourceViewCacheCount)
+			ExpireShaderResourceViews();
+	}
 
 	ID3D11Buffer* GetReadbackBuffer(UINT size);
 

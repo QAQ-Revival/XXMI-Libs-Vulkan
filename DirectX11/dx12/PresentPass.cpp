@@ -195,8 +195,12 @@ static bool select_present_buffer(Dx12SwapChain *swap_chain)
 	ID3D12CommandQueue *queue = swap_chain->PresentQueue(index);
 	if (!queue)
 		return false;
-	if (!dx12_shim && !Dx12ShimCreate(swap_chain->mQueue->mDevice, swap_chain->mQueue, swap_chain->mHardwareAdapter))
-		return false;
+	if (!dx12_shim) {
+		// Why not is noted where it fails
+		if (!Dx12ShimCreate(swap_chain->mQueue->mDevice, swap_chain->mQueue, swap_chain->mHardwareAdapter))
+			return false;
+		Dx12EventNote("The engine is set up on the D3D12 device, at present %llu of its swap chain", present_serial + 1);
+	}
 	if (swap_chain->mQueue->mDevice->mOrig != dx12_shim->device || !Dx12ShimSetQueue(queue))
 		return false;
 	phase_buffer = index;
@@ -362,9 +366,32 @@ static uint64_t last_boundary_ticks;
 // An input event at a boundary, for the timeout of hunting at the next present
 static bool boundary_input_event;
 
+// With dx12_note_written_variables, in place of the global variables in
+// snapshot.values: what each write of a variable since the boundary found the
+// variable to hold (CommandList.h variable_boundary_log), the latest last, so
+// that going back through them leaves each variable as the first write found
+// it. The local variables of [Present] are few and stay in snapshot.values.
+static VariableWriteLog since_boundary;
+// Every so many boundaries all the global variables are noted as well, and
+// compared with what since_boundary put back at the first picture of the
+// frame: a write that is not noted would go unseen otherwise.
+const unsigned VERIFY_EVERY = 256;
+static unsigned verify_countdown = VERIFY_EVERY / 8;
+static std::vector<std::pair<float*, float>> verify_values;
+
+// For as long as there is no frame whose boundary the writes are noted from
+static void stop_noting_writes()
+{
+	variable_boundary_log = NULL;
+	variable_boundary_log_overflowed = false;
+	since_boundary.clear();
+	verify_values.clear();
+}
+
 static void invalidate_snapshot()
 {
 	snapshot.number = 0;
+	stop_noting_writes();
 	snapshot.values.clear();
 	snapshot.pools.clear();
 	ReleaseCustomResourceStates(snapshot.resources);
@@ -416,15 +443,47 @@ static void take_snapshot()
 		CommandListCollectLocalVariables(&G->present_command_list, present_locals);
 		CommandListCollectLocalVariables(&G->post_present_command_list, present_locals);
 	}
+	// For vk_perf.txt
+	UINT64 part = __rdtsc(), now;
+	const auto part_over = [&](int which) {
+		now = __rdtsc();
+		dx12_perf.snapshot[which] += now - part;
+		part = now;
+	};
+
+	dx12_perf.snapshot_globals = command_list_global_values.size();
+	dx12_perf.snapshot_locals = present_locals.size();
+	dx12_perf.snapshot_params = G->iniParams.size();
+	dx12_perf.snapshot_pools = snapshot.pools.size();
+	dx12_perf.snapshot_resources = snapshot.resources.size();
 	snapshot.values.clear();
-	snapshot.values.reserve(command_list_globals.size() + present_locals.size());
-	for (auto &variable : command_list_globals)
-		snapshot.values.emplace_back(&variable.second.fval, variable.second.fval);
+	// Mods with menus of many options declare thousands of global variables
+	// each: a hundred and fifty thousand have been seen in one configuration
+	dx12_perf.written_noted += since_boundary.size();
+	dx12_perf.written_overflowed += variable_boundary_log_overflowed;
+	stop_noting_writes();
+	if (G->dx12_note_written_variables) {
+		variable_boundary_log = &since_boundary;
+		if (!--verify_countdown) {
+			verify_countdown = VERIFY_EVERY;
+			verify_values.reserve(command_list_global_values.size());
+			for (float *variable : command_list_global_values)
+				verify_values.emplace_back(variable, *variable);
+		}
+	} else {
+		snapshot.values.reserve(command_list_global_values.size() + present_locals.size());
+		for (float *variable : command_list_global_values)
+			snapshot.values.emplace_back(variable, *variable);
+	}
+	part_over(0);
 	for (float *variable : present_locals)
 		snapshot.values.emplace_back(variable, *variable);
+	part_over(1);
 	snapshot.params = G->iniParams;
+	part_over(2);
 	snapshot.pools.clear();
 	ReleaseCustomResourceStates(snapshot.resources);
+	part_over(3);
 	snapshot.pre = command_list_frame();
 	snapshot.number = boundary_stamp.number;
 	snapshot.generation = config_generation;
@@ -450,21 +509,36 @@ static void boundary_pass(uint64_t ticks)
 		if (!by_submission)
 			G->frame_no++;
 		snapshot.number = 0;
+		stop_noting_writes();
 		return;
 	}
 	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] at the frame boundary");
+	Dx12PerfScope perf(DX12_PERF_BOUNDARY);
+
+	// For vk_perf.txt: the time stamp counter as each part is over
+	UINT64 part = __rdtsc(), now;
+	const auto part_over = [&](Dx12PerfBoundary which) {
+		now = __rdtsc();
+		dx12_perf.boundary[which] += now - part;
+		part = now;
+	};
 
 	boundary_input_event |= frame_input_actions(dx12_shim->hacker_device);
+	part_over(DX12_PERF_BOUNDARY_INPUT);
 
 	if (G->gConfigInitialized && !dx12_mods_disabled) {
 		take_snapshot();
+		part_over(DX12_PERF_BOUNDARY_SNAPSHOT);
+		CommandListBoundaryPassBegins();
 		boundary_commands = true;
 		pool_undo_epoch++;
 		pool_undo_log = &snapshot.pools;
 		custom_resource_undo_log = &snapshot.resources;
 		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
 			&snapshot.pre, CommandListPass::BOUNDARY);
+		part_over(DX12_PERF_BOUNDARY_PRESENT);
 		PublishActivityChannel();
+		part_over(DX12_PERF_BOUNDARY_ACTIVITY);
 		if (!by_submission)
 			G->frame_no++;
 		snapshot.post = command_list_frame();
@@ -473,8 +547,10 @@ static void boundary_pass(uint64_t ticks)
 		pool_undo_log = NULL;
 		custom_resource_undo_log = NULL;
 		boundary_commands = false;
+		part_over(DX12_PERF_BOUNDARY_POST);
 	} else {
 		snapshot.number = 0;
+		stop_noting_writes();
 		if (!by_submission)
 			G->frame_no++;
 	}
@@ -482,6 +558,7 @@ static void boundary_pass(uint64_t ticks)
 	dx12_shim->hacker_context->ResetCallCounters();
 	Dx12DrawPathFrameEnded();
 	Dx12DrawPathEngineRan();
+	part_over(DX12_PERF_BOUNDARY_REST);
 }
 
 void Dx12FrameBoundary(FrameBoundarySource source, uint64_t id)
@@ -494,8 +571,12 @@ void Dx12FrameBoundary(FrameBoundarySource source, uint64_t id)
 		if (marker_seen && source == marker_source && id == marker_id)
 			return;
 		if (!marker_seen || source != marker_source)
+		{
 			Dx12LogInfo("Frame boundaries from Reflex latency markers of the %s device\n",
 				source == FrameBoundarySource::D3D_LATENCY_MARKER ? "D3D" : "Vulkan");
+			Dx12EventNote("Frame boundaries are taken from the Reflex latency markers of the %s device",
+				source == FrameBoundarySource::D3D_LATENCY_MARKER ? "D3D" : "Vulkan");
+		}
 		marker_seen = true;
 		marker_source = source;
 		marker_id = id;
@@ -619,6 +700,9 @@ static void presentation_pass()
 	if (dx12_mods_disabled || !snapshot.number || snapshot.generation != config_generation
 	    || snapshot.params.size() != G->iniParams.size() || !presentation_needed())
 		return;
+	// What the variables were at the boundary is not known in full
+	if (variable_boundary_log_overflowed)
+		return;
 	if (snapshot.presented && snapshot.left_buffers) {
 		skip_present_list();
 		return;
@@ -639,11 +723,44 @@ static void presentation_pass()
 	pool_undo_log = &pools;
 	custom_resource_undo_log = &resources;
 
+	// Not by LogVariableWrite, which notes for since_boundary as well. What
+	// the commands write from here on is noted there like any other write,
+	// for the next picture of the frame to have put back too: the writes
+	// are undone below, but for those that are kept.
+	for (size_t noted = since_boundary.size(); noted--;) {
+		const std::pair<float*, float> write = since_boundary[noted];
+
+		if (*write.first != write.second) {
+			writes.emplace_back(write.first, *write.first);
+			*write.first = write.second;
+		}
+	}
 	for (auto &value : snapshot.values) {
 		if (*value.first != value.second) {
-			LogVariableWrite(value.first);
+			writes.emplace_back(value.first, *value.first);
 			*value.first = value.second;
 		}
+	}
+	if (!verify_values.empty()) {
+		for (auto &value : verify_values) {
+			if (!memcmp(value.first, &value.second, sizeof(float)))
+				continue;
+			// A write that was not noted: what it is of is told in
+			// vk_perf.txt, and the variable put back all the same
+			if (!dx12_perf.written_differed++) {
+				for (const auto &variable : command_list_globals) {
+					if (&variable.second.fval == value.first) {
+						WideCharToMultiByte(CP_UTF8, 0, variable.first.c_str(), -1, dx12_perf_differed,
+							sizeof(dx12_perf_differed) - 1, NULL, NULL);
+						break;
+					}
+				}
+			}
+			writes.emplace_back(value.first, *value.first);
+			*value.first = value.second;
+		}
+		dx12_perf.written_checked++;
+		verify_values.clear();
 	}
 	for (auto &pool : snapshot.pools) {
 		pool.first->SaveStateForUndo();
@@ -730,8 +847,11 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 	last_frame_ticks = ticks;
 
 	if (G->gReloadConfigPending) {
+		const ULONGLONG reload_started = GetTickCount64();
+
 		config_changed();
 		ReloadConfig(device);
+		Dx12EventNote("The configuration was read again in %llu ms", GetTickCount64() - reload_started);
 		Dx12DrawPathConfigReloaded();
 		VkModsConfigReloaded();
 		Dx12WatchDevice(dx12_shim->device);
@@ -741,9 +861,12 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 		if (G->gTime - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval)
 			SavePersistentSettings(false, true);
 	} else if (G->gTime > G->gConfigInitializationDelay) {
+		const ULONGLONG load_started = GetTickCount64();
+
 		G->gConfigInitialized = true;
 		config_changed();
 		ReloadConfig(device);
+		Dx12EventNote("The configuration was read in %llu ms, with nothing presented meanwhile", GetTickCount64() - load_started);
 		Dx12DrawPathConfigReloaded();
 		VkModsConfigReloaded();
 		Dx12WatchDevice(dx12_shim->device);
@@ -782,6 +905,7 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 	bool active = begin(swap_chain);
 	if (active) {
 		run_deferred_boundary();
+		Dx12PerfScope perf(DX12_PERF_PRESENT);
 		pending_present = ++present_serial;
 		pending_interrupted = false;
 		const uint64_t ticks = GetSystemTicks();
@@ -842,9 +966,20 @@ void Dx12PresentEnd(Dx12SwapChain *swap_chain, uint64_t serial, HRESULT result)
 		return;
 	}
 	pending_present = 0;
+	if (FAILED(result)) {
+		static HRESULT noted;
+
+		if (noted != result) {
+			noted = result;
+			Dx12EventNote("*** A present of the D3D12 swap chain failed with 0x%x, the device gives 0x%x as the reason it is removed for: "
+				"mods and F10 stop with it", result, dx12_shim ? dx12_shim->device->GetDeviceRemovedReason() : 0);
+		}
+	}
 	if (FAILED(result) || pending_interrupted) {
 		invalidate_replay();
 	} else if (pending_post && !dx12_mods_disabled) {
+		Dx12PerfScope perf(DX12_PERF_PRESENT);
+
 		G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 		if (!select_present_buffer(swap_chain)) {
 			// Post commands can use the next back buffer and need its present queue.

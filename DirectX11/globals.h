@@ -525,6 +525,10 @@ struct Globals
 	bool dx12_evict_idle;
 	UINT dx12_evict_idle_seconds;
 	UINT dx12_evict_budget_percent;
+	bool dx12_unload_idle;
+	UINT dx12_unload_idle_seconds;
+	UINT dx12_unload_pressure_seconds;
+	bool dx12_note_written_variables;
 	UINT dx12_defer_upload_hash;
 	bool vk_dump_hashes;
 	bool vk_buffers_first;
@@ -806,6 +810,10 @@ struct Globals
 		dx12_evict_idle(true),
 		dx12_evict_idle_seconds(10),
 		dx12_evict_budget_percent(75),
+		dx12_unload_idle(true),
+		dx12_unload_idle_seconds(300),
+		dx12_unload_pressure_seconds(30),
+		dx12_note_written_variables(true),
 		dx12_defer_upload_hash(1),
 		vk_dump_hashes(false),
 		vk_buffers_first(false),

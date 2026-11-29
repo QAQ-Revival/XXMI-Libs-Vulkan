@@ -36,6 +36,7 @@ Dx12SwapChain::Dx12SwapChain(Dx12CommandQueue *queue, IDXGISwapChain *orig) :
 {
 	mVersion = Dx12QueryNewest(orig, swap_chain_iids, ARRAYSIZE(swap_chain_iids), (void**)&mOrig);
 	mQueue->AddRef();
+	Dx12EventNote("A D3D12 swap chain was made on a queue of the wrapped device");
 	sVtbl = *(void**)this;
 }
 
@@ -181,6 +182,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::ResizeBuffers(UINT BufferCount, UINT Wi
 	if (FAILED(hr))
 		return hr;
 	hr = mOrig->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
+	Dx12EventNote("The D3D12 swap chain was resized to %u x %u, %u buffers: 0x%x", Width, Height, BufferCount, hr);
 	// DXGI assigns every buffer to the creation queue on ResizeBuffers.
 	FinishResize(hr, {}, true);
 	return hr;

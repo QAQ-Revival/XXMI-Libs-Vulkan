@@ -23,11 +23,15 @@
 #include "util.h"
 
 #include "../globals.h"
+#include "../CommandList.h"
+#include "../ResourceLoading.h"
 #include "../HackerContext.h"
 #include "../HackerDevice.h"
 #include "../IniHandler.h"
 #include "../profiling.h"
+#include "../vk/VkCommon.h"
 #include "../vk/VkDrawPath.h"
+#include "../vk/VkHooks.h"
 
 Dx12Shim *dx12_shim;
 bool dx12_unloading;
@@ -45,9 +49,53 @@ UINT dx12_shim_view_increment;
 
 static Dx12Shim shim;
 
+// The mods of a game that draws with Vulkan are for the engine on the D3D12
+// device its frames are presented through, and for no D3D11 device that
+// presents in the process as well: not after that engine is set up, and not
+// before it is either, or the configuration would be read for the D3D11
+// device and its shaders made there.
 bool Dx12ModsBelongElsewhere(const HackerContext *context)
 {
-	return shim_created && vk_mods_active && context != shim.hacker_context;
+	if (!vk_mods_active)
+		return false;
+	return !shim_created || context != shim.hacker_context;
+}
+
+// A D3D11 swap chain presenting used to make this a D3D11 game at once, for
+// good, when it came before the engine was set up: the mods of the Vulkan
+// device went off and no D3D12 device was wrapped any more. The game is not
+// the only one to present with D3D11, though. What its SDK shows in a web view
+// does, and so may a driver. So while a Vulkan device has mods on, it is given
+// time to show a frame, and once it has, the game draws with Vulkan whatever
+// presents with D3D11. Only if it shows none is the game taken to be one that
+// presents with D3D11 and has a Vulkan device for something else.
+void Dx12D3D11Presents()
+{
+	const ULONGLONG GIVEN_MS = 30000;
+	static std::atomic<ULONGLONG> first;
+	static std::atomic<bool> noted;
+	ULONGLONG now, since = 0;
+
+	if (dx12_d3d11_presented.load(std::memory_order_relaxed))
+		return;
+	if (vk_mods_active) {
+		if (shim_created)
+			return;
+		now = GetTickCount64();
+		if (first.compare_exchange_strong(since, now))
+			since = now;
+		if (vk_frame > 1) {
+			if (now - since > GIVEN_MS && !noted.exchange(true))
+				Dx12EventNote("*** The Vulkan device shows frames, a D3D11 swap chain presents, and no D3D12 swap chain has presented in %llu s: "
+					"there is no device for the mods to run on. Check the driver's Vulkan/OpenGL present method",
+					(now - since) / 1000);
+			return;
+		}
+		if (now - since < GIVEN_MS)
+			return;
+	}
+	if (!dx12_d3d11_presented.exchange(true))
+		VkDisableModsForD3D11();
 }
 
 struct Allocator {
@@ -162,6 +210,11 @@ static bool game_list_uses(IUnknown *object)
 
 static CRITICAL_SECTION shim_lock;
 static INIT_ONCE shim_lock_once = INIT_ONCE_STATIC_INIT;
+Dx12Perf dx12_perf;
+char dx12_perf_differed[160];
+// The time stamp counter when the lock was last taken by a thread that did not
+// have it
+static UINT64 shim_lock_taken;
 
 static BOOL CALLBACK init_shim_lock(PINIT_ONCE once, PVOID parameter, PVOID *context)
 {
@@ -175,18 +228,28 @@ void Dx12ShimLock()
 {
 	InitOnceExecuteOnce(&shim_lock_once, init_shim_lock, NULL, NULL);
 	// Only a contended lock is worth the cost of timing it:
-	if (!Profiling::Spike::threshold) {
-		EnterCriticalSection(&shim_lock);
-		return;
+	if (!TryEnterCriticalSection(&shim_lock)) {
+		const UINT64 start = __rdtsc();
+
+		if (Profiling::Spike::threshold) {
+			Profiling::Spike::Scope spike(Profiling::Spike::LOCK_WAIT, L"the D3D12 shim's");
+			EnterCriticalSection(&shim_lock);
+		} else {
+			EnterCriticalSection(&shim_lock);
+		}
+		dx12_perf.ticks[DX12_PERF_LOCK_WAIT] += __rdtsc() - start;
+		dx12_perf.count[DX12_PERF_LOCK_WAIT]++;
 	}
-	if (TryEnterCriticalSection(&shim_lock))
-		return;
-	Profiling::Spike::Scope spike(Profiling::Spike::LOCK_WAIT, L"the D3D12 shim's");
-	EnterCriticalSection(&shim_lock);
+	if (shim_lock.RecursionCount == 1)
+		shim_lock_taken = __rdtsc();
 }
 
 void Dx12ShimUnlock()
 {
+	if (shim_lock.RecursionCount == 1) {
+		dx12_perf.ticks[DX12_PERF_LOCK_HELD] += __rdtsc() - shim_lock_taken;
+		dx12_perf.count[DX12_PERF_LOCK_HELD]++;
+	}
 	LeaveCriticalSection(&shim_lock);
 }
 
@@ -375,7 +438,13 @@ static bool create_upload_buffer(UINT64 size, UploadPage *page, bool not_zeroed 
 	}
 	if (FAILED(hr) && FAILED(shim.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 			D3D12_RESOURCE_STATE_GENERIC_READ, NULL, IID_PPV_ARGS(&page->buffer)))) {
+		static unsigned noted;
 		Dx12LogInfo("*** Failed to create a %llu byte upload buffer\n", size);
+		if (noted < 5) {
+			noted++;
+			Dx12EventNote("*** No memory for a %llu MB upload buffer of the mods: what was to be written waits for the next use of its resource",
+				size >> 20);
+		}
 		return false;
 	}
 	if (FAILED(page->buffer->Map(0, &no_read, (void**)&page->cpu))) {
@@ -1102,6 +1171,55 @@ static void evict_idle()
 		evict(memory.CurrentUsage - limit, present_time - idle_ms);
 }
 
+// Evicting only moves a resource out of the memory of the GPU: Windows keeps
+// what it holds in the memory of the system, and a Vulkan game's device has
+// its own copy of what a mod had it draw with, which stays where it is. So
+// what came from a file and nothing else is let go of altogether once no
+// command list has asked for it for dx12_unload_idle_seconds, or for
+// dx12_unload_pressure_seconds while the process is over the share of its
+// budget evict_idle goes by, and the next command list to ask loads the file
+// again (ReleaseIdleFileResources).
+const ULONGLONG SHARED_FILE_GRACE_MS = 10000;
+// Percent of the memory of the system in use
+const DWORD SYSTEM_MEMORY_LOAD_HIGH = 85;
+const ULONGLONG OVER_BUDGET_IDLE_MS = 5000;
+static LONG unloaded_resources;
+
+static void unload_idle()
+{
+	static ULONGLONG unloaded_time;
+	MEMORYSTATUSEX system = { sizeof(system) };
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
+	ULONGLONG idle_ms;
+
+	if (!G->dx12_unload_idle || present_time - unloaded_time < EVICT_INTERVAL_MS)
+		return;
+	unloaded_time = present_time;
+	idle_ms = (ULONGLONG)G->dx12_unload_idle_seconds * 1000;
+	// What was evicted counts as in use: evicting it is what brought the
+	// usage down, and it has gone to the memory of the system, where it
+	// would stay for all of dx12_unload_idle_seconds otherwise. That memory
+	// runs short as well, with the copies of meshes kept for a Vulkan
+	// game's device in it too.
+	if ((Dx12ShimProcessMemory(&memory) && memory.CurrentUsage + (UINT64)max(dx12_memory.evicted_bytes, (LONG64)0)
+			> memory.Budget / 100 * G->dx12_evict_budget_percent)
+	    || (GlobalMemoryStatusEx(&system) && system.dwMemoryLoad >= SYSTEM_MEMORY_LOAD_HIGH))
+		idle_ms = min(idle_ms, (ULONGLONG)G->dx12_unload_pressure_seconds * 1000);
+	// Over all of the budget, making anything resident starts to fail, and
+	// what a mod computes once with it is then wrong for good: whatever is
+	// not in use goes at once. Not less than a few sweeps, as the clock of a
+	// use is that of the sweep before it.
+	if (memory.Budget && memory.CurrentUsage > memory.Budget)
+		idle_ms = min(idle_ms, OVER_BUDGET_IDLE_MS);
+	// A view the context remembers keeps its resource
+	if (dx12_shim && dx12_shim->hacker_context)
+		dx12_shim->hacker_context->ExpireUnusedShaderResourceViews();
+	unloaded_resources += ReleaseIdleFileResources(present_time, idle_ms);
+	// What several sections loaded from identical files goes with the last
+	// of them
+	ReleaseUnusedSharedFileResources(present_time, SHARED_FILE_GRACE_MS);
+}
+
 // CreateCommittedResource waits on the CPU until what it made is resident,
 // a millisecond or two for a texture of a few tens of MB, and so does
 // MakeResident for an evicted one. Instead a resource of a mod is made
@@ -1287,8 +1405,18 @@ bool Dx12ShimUseResource(ShimResource *resource)
 	QueryPerformanceCounter(&end);
 	dx12_memory.restore_ticks += end.QuadPart - start.QuadPart;
 	if (FAILED(hr)) {
+		static unsigned noted;
 		if (!failed)
 			Dx12LogInfo("*** Failed to make a resource of a mod resident again, what uses it is left out until it can be: 0x%x\n", hr);
+		if (noted < 5) {
+			DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
+
+			noted++;
+			Dx12ShimProcessMemory(&memory);
+			Dx12EventNote("*** A resource of a mod (%llu MB) could not be brought back into the memory of the GPU (0x%x) with %llu of %llu MB "
+				"in use: what uses it is left out for this frame", resource->allocated >> 20, hr,
+				memory.CurrentUsage >> 20, memory.Budget >> 20);
+		}
 		failed = true;
 		failed_present = presents;
 		dx12_memory.restore_failures++;
@@ -1565,14 +1693,153 @@ void Dx12ShimPinsAbandoned(std::vector<IUnknown*> *pins, bool executed)
 	pins->clear();
 }
 
+// What dx12_perf has summed since the last line, for a frame of the game: one
+// its Vulkan device presented, or one of the D3D12 swap chain where the game
+// draws with D3D12.
+static void perf_line()
+{
+	const ULONGLONG INTERVAL_MS = 10000;
+	static Dx12Perf last;
+	static ULONGLONG last_time;
+	static UINT64 last_tsc;
+	static LARGE_INTEGER last_counter;
+	static UINT last_presents, last_vk_frame, last_frame_no;
+	static LONG last_evictions, last_restores;
+	static LONG64 last_eviction_bytes, last_restore_ticks;
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
+	LARGE_INTEGER counter, frequency;
+	double seconds, tick_ms, ms, each, frames;
+	Dx12Perf now, d;
+	UINT64 tsc;
+	int part;
+
+	if (last_time && present_time - last_time < INTERVAL_MS)
+		return;
+	now = dx12_perf;
+	tsc = __rdtsc();
+	QueryPerformanceCounter(&counter);
+	QueryPerformanceFrequency(&frequency);
+	if (last_time && tsc > last_tsc && counter.QuadPart > last_counter.QuadPart) {
+		const UINT game_frames = vk_frame - last_vk_frame, shown = presents - last_presents;
+		const UINT numbered = G->frame_no - last_frame_no;
+		// The counts of evictions are set to nothing by a report of the
+		// diagnosis that has one
+		const LONG evictions = dx12_memory.evictions - (dx12_memory.evictions >= last_evictions ? last_evictions : 0);
+		const LONG restores = dx12_memory.restores - (dx12_memory.restores >= last_restores ? last_restores : 0);
+		const LONG64 eviction_bytes = dx12_memory.eviction_bytes
+			- (dx12_memory.eviction_bytes >= last_eviction_bytes ? last_eviction_bytes : 0);
+		const LONG64 restore_ticks = dx12_memory.restore_ticks
+			- (dx12_memory.restore_ticks >= last_restore_ticks ? last_restore_ticks : 0);
+
+		for (part = 0; part < DX12_PERF_PARTS; part++) {
+			d.ticks[part] = now.ticks[part] - last.ticks[part];
+			d.count[part] = now.count[part] - last.count[part];
+		}
+		seconds = (double)(counter.QuadPart - last_counter.QuadPart) / frequency.QuadPart;
+		// A frame of the game is one FRAME_NUMBER counts: its Vulkan
+		// device presents the pictures frame generation makes as well
+		frames = numbered ? numbered : game_frames ? game_frames : shown ? shown : 1;
+		// Of a tick
+		tick_ms = seconds * 1000 / (tsc - last_tsc);
+		// and for a frame
+		ms = tick_ms / frames;
+		each = 1 / frames;
+		Dx12ShimProcessMemory(&memory);
+		UINT64 vk_textures, vk_buffers;
+		VkModsMemory(&vk_textures, &vk_buffers);
+
+		Dx12PerfNote("%.1f frames a second of the game, %.1f presented by its Vulkan device and %.1f by the D3D12 swap chain. "
+			"For a frame: lock held %.2f ms in %.0f turns, waited for %.2f ms %.0f times; [Present] at the frame boundary "
+			"%.2f ms in %.2f passes (input %.2f, noting the variables %.2f, the commands %.2f, activity %.2f, the post "
+			"commands %.2f, the rest %.2f), all of a present %.2f ms; %.0f commands of command lists run; draws: %.0f seen, "
+			"%.0f with a pipeline no mod is for, the engine run for %.0f in %.2f ms (lists before %.2f, after %.2f) of "
+			"which %.0f had nothing skipped or drawn; stopped for settings %.0f, lists %.0f, an index count %.0f, a "
+			"constant buffer %.0f; before submissions %.2f ms, %.1f waiting on the CPU and %.1f on the GPU; waiting for "
+			"the D3D12 device %.2f ms, %.2f times; list of mods executed %.1f times, %.2f ms; constants read %.2f ms, "
+			"%.0f KB; storage buffers %.2f ms, %.0f KB read, %.0f KB uploaded; the game's present calls %.2f ms. "
+			"GPU memory %llu of %llu MB, of mods %lld MB; mods evicted %ld (%lld MB), brought back %ld in %.1f ms; "
+			"%ld MB of that evicted now; on the game's device %llu MB for textures of mods and %llu MB for their meshes; "
+			"%ld unused resources of files let go of, %u loaded again, %u copies kept by commands let go of",
+			numbered / seconds, game_frames / seconds, shown / seconds,
+			d.ticks[DX12_PERF_LOCK_HELD] * ms, d.count[DX12_PERF_LOCK_HELD] * each,
+			d.ticks[DX12_PERF_LOCK_WAIT] * ms, d.count[DX12_PERF_LOCK_WAIT] * each,
+			d.ticks[DX12_PERF_BOUNDARY] * ms, d.count[DX12_PERF_BOUNDARY] * each,
+			(now.boundary[DX12_PERF_BOUNDARY_INPUT] - last.boundary[DX12_PERF_BOUNDARY_INPUT]) * ms,
+			(now.boundary[DX12_PERF_BOUNDARY_SNAPSHOT] - last.boundary[DX12_PERF_BOUNDARY_SNAPSHOT]) * ms,
+			(now.boundary[DX12_PERF_BOUNDARY_PRESENT] - last.boundary[DX12_PERF_BOUNDARY_PRESENT]) * ms,
+			(now.boundary[DX12_PERF_BOUNDARY_ACTIVITY] - last.boundary[DX12_PERF_BOUNDARY_ACTIVITY]) * ms,
+			(now.boundary[DX12_PERF_BOUNDARY_POST] - last.boundary[DX12_PERF_BOUNDARY_POST]) * ms,
+			(now.boundary[DX12_PERF_BOUNDARY_REST] - last.boundary[DX12_PERF_BOUNDARY_REST]) * ms,
+			d.ticks[DX12_PERF_PRESENT] * ms, (now.commands - last.commands) * each,
+			(now.game_draws - last.game_draws) * each, (now.unwanted_draws - last.unwanted_draws) * each,
+			d.count[DX12_PERF_DRAWS] * each, d.ticks[DX12_PERF_DRAWS] * ms,
+			(now.before_draw_ticks - last.before_draw_ticks) * ms, (now.after_draw_ticks - last.after_draw_ticks) * ms,
+			(now.idle_draws - last.idle_draws) * each,
+			(now.slow[0] - last.slow[0]) * each, (now.slow[1] - last.slow[1]) * each,
+			(now.slow[2] - last.slow[2]) * each, (now.slow[3] - last.slow[3]) * each,
+			d.ticks[DX12_PERF_TRANSFERS] * ms, (now.transfers_waited - last.transfers_waited) * each,
+			(now.transfers_chained - last.transfers_chained) * each,
+			d.ticks[DX12_PERF_GPU_WAIT] * ms, d.count[DX12_PERF_GPU_WAIT] * each,
+			d.count[DX12_PERF_SUBMIT] * each, d.ticks[DX12_PERF_SUBMIT] * ms,
+			d.ticks[DX12_PERF_CONSTANTS] * ms, (now.constants_bytes - last.constants_bytes) * each / 1024,
+			d.ticks[DX12_PERF_STORAGE] * ms, (now.storage_bytes - last.storage_bytes) * each / 1024,
+			(now.uploaded_bytes - last.uploaded_bytes) * each / 1024,
+			(now.game_present_ticks - last.game_present_ticks) * ms,
+			memory.CurrentUsage >> 20, memory.Budget >> 20, (dx12_memory.texture_bytes + dx12_memory.buffer_bytes) >> 20,
+			evictions, eviction_bytes >> 20, restores, restore_ticks * 1000.0 / frequency.QuadPart,
+			(LONG)(dx12_memory.evicted_bytes >> 20), vk_textures >> 20, vk_buffers >> 20,
+			unloaded_resources, file_resources_loaded_again, idle_copies_released);
+
+		Dx12PerfNote("  Noting the variables at a frame boundary: %.2f ms for %zu global ones, %.2f ms for %zu local ones of "
+			"[Present], %.2f ms for %zu ini params, %.2f ms letting go of what was noted of %zu pools and %zu custom resources",
+			(now.snapshot[0] - last.snapshot[0]) * ms, now.snapshot_globals,
+			(now.snapshot[1] - last.snapshot[1]) * ms, now.snapshot_locals,
+			(now.snapshot[2] - last.snapshot[2]) * ms, now.snapshot_params,
+			(now.snapshot[3] - last.snapshot[3]) * ms, now.snapshot_pools, now.snapshot_resources);
+
+		Dx12PerfNote("  Variables put back by what was written (dx12_note_written_variables = %d): %.0f writes noted for a frame; "
+			"compared with all the variables %llu times, %llu variables differed%s%s, %llu frames wrote more than is noted. "
+			"Submissions with draws of mods the GPU could not wait for, for a frame: %.2f by vkQueueSubmit2, %.2f of more "
+			"than one batch, %.2f with semaphore values of the game's own",
+			(int)G->dx12_note_written_variables, (now.written_noted - last.written_noted) * each,
+			now.written_checked, now.written_differed, dx12_perf_differed[0] ? ", the first " : "", dx12_perf_differed,
+			now.written_overflowed,
+			(now.submit2_unchained - last.submit2_unchained) * each, (now.submit_many - last.submit_many) * each,
+			(now.submit_valued - last.submit_valued) * each);
+
+		Dx12PerfNote("  Of the engine's time for draws, for a frame: %.2f ms telling it what the game has bound (%.0f times), "
+			"%.2f ms bringing what the mods draw with to the game's device (%.0f times), %.2f ms recording their draws (%.0f times)",
+			(now.timed[0] - last.timed[0]) * ms, (now.timed_count[0] - last.timed_count[0]) * each,
+			(now.timed[1] - last.timed[1]) * ms, (now.timed_count[1] - last.timed_count[1]) * each,
+			(now.timed[2] - last.timed[2]) * ms, (now.timed_count[2] - last.timed_count[2]) * each);
+
+		const std::string top = CommandListPerfTop(tick_ms);
+		if (!top.empty())
+			Dx12PerfNote("  [Present] at a frame boundary, of the commands of the section itself and by the ini: %s", top.c_str());
+	}
+	last = now;
+	last_time = present_time;
+	last_tsc = tsc;
+	last_counter = counter;
+	last_presents = presents;
+	last_vk_frame = vk_frame;
+	last_frame_no = G->frame_no;
+	last_evictions = dx12_memory.evictions;
+	last_restores = dx12_memory.restores;
+	last_eviction_bytes = dx12_memory.eviction_bytes;
+	last_restore_ticks = dx12_memory.restore_ticks;
+}
+
 void Dx12ShimFramePresented()
 {
 	release_retired();
 	present_time = GetTickCount64();
+	perf_line();
 	if (!upload_big_idle.empty())
 		release_idle_upload_buffers(fence->GetCompletedValue(), present_time);
 	release_idle_upload_pages(fence->GetCompletedValue(), present_time);
 	presents++;
+	unload_idle();
 	evict_idle();
 	release_held_evictions();
 	trim_spares();
@@ -1934,6 +2201,7 @@ void Dx12ShimSubmit()
 	}
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_SUBMIT);
+	Dx12PerfScope perf(DX12_PERF_SUBMIT);
 
 	// By index: the first transition of a resource in a submission is
 	// what adds it, which none of these is
@@ -2002,6 +2270,7 @@ HRESULT Dx12ShimSubmitAndWait()
 	HRESULT hr = last_shim_signal < fence_signalled ? signal_shim_queue(fence_signalled) : S_OK;
 	if (SUCCEEDED(hr)) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_GPU_WAIT, L"for a mod to read back or a swap chain to resize");
+		Dx12PerfScope perf(DX12_PERF_GPU_WAIT);
 
 		hr = fence->SetEventOnCompletion(fence_signalled, fence_event);
 		if (SUCCEEDED(hr)) {
@@ -2077,19 +2346,27 @@ bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)
 
 bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_adapter)
 {
-	static bool failed;
+	// What fails before anything is left behind may not fail the next
+	// time, with another queue or a device that has got over something:
+	// tried again then, a second apart and not for ever
+	const unsigned ATTEMPTS = 30;
+	static unsigned attempts;
+	static ULONGLONG again_at;
 	Allocator allocator = {};
 	UINT type;
 
 	if (dx12_shim)
 		return true;
-	if (failed)
+	if (attempts >= ATTEMPTS || GetTickCount64() < again_at)
 		return false;
-	failed = true;
+	attempts++;
+	again_at = GetTickCount64() + 1000;
 
 	// A device wrapped before the game's D3D11 swap chain presented
 	if (Dx12IsD3D11Game()) {
 		Dx12LogInfo("The game presents with D3D11, leaving the D3D12 swap chain alone\n");
+		Dx12EventNote("The engine is not set up on the D3D12 device: the game is taken to present with D3D11");
+		attempts = ATTEMPTS;
 		return false;
 	}
 
@@ -2101,6 +2378,8 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 
 	if (shim.queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
 		Dx12LogInfo("*** The swap chain's queue is not a direct queue, mods will not be applied\n");
+		Dx12EventNote("*** The engine cannot be set up on this queue of the D3D12 device, which is not a direct one (attempt %u of %u)",
+			attempts, ATTEMPTS);
 		return false;
 	}
 
@@ -2113,6 +2392,19 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 	    || FAILED(shim.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.allocator)))
 	    || FAILED(shim.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.allocator, NULL, IID_PPV_ARGS(&shim_list)))) {
 		Dx12LogInfo("*** Failed to create the command list for mods, they will not be applied\n");
+		Dx12EventNote("*** The engine cannot be set up on the D3D12 device: no fence or command list for the mods, the device gives 0x%x "
+			"(attempt %u of %u)", shim.device->GetDeviceRemovedReason(), attempts, ATTEMPTS);
+		// Nothing is left of the attempt
+		if (shim_list) {
+			shim_list->Release();
+			shim_list = NULL;
+		}
+		if (allocator.allocator)
+			allocator.allocator->Release();
+		if (fence) {
+			fence->Release();
+			fence = NULL;
+		}
 		return false;
 	}
 	shim_list->SetName(L"3DMigoto mods");
@@ -2134,6 +2426,9 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 	dx12_shim = &shim;
 	if (!Dx12ShimPipelineInit()) {
 		dx12_shim = NULL;
+		// With what was made above in place, which is not made twice
+		attempts = ATTEMPTS;
+		Dx12EventNote("*** The engine cannot be set up on the D3D12 device: its pipelines could not be made. No mods for this run");
 		return false;
 	}
 

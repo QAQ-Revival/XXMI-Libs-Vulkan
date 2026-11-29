@@ -148,6 +148,10 @@ struct VkModsApi {
 void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
+// How much memory of the game's device the copies of the mods' textures and
+// meshes there have, by the blocks allocated for them. With the lock of
+// dx12/Bridge.h held.
+void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes);
 // The device was made with the nullDescriptor of VK_EXT_robustness2: a texture
 // a patched shader is given and the mod has not set can be none
 void VkModsNullDescriptor(VkDevice device);

@@ -927,8 +927,14 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 			}
 		}
 	}
-	if (vk_mods_active)
-		semaphore = VkModsBeforeSubmit(queue, can_wait_for_fence(count, submits) ? &value : NULL, !!shown);
+	if (vk_mods_active) {
+		const bool can_wait = can_wait_for_fence(count, submits);
+
+		// For vk_perf.txt: why the thread may have to wait in place of the GPU
+		if (shown && !can_wait)
+			InterlockedIncrement64(count != 1 ? &dx12_perf.submit_many : &dx12_perf.submit_valued);
+		semaphore = VkModsBeforeSubmit(queue, can_wait ? &value : NULL, !!shown);
+	}
 	const VkSubmitInfo *driver_submits = submits;
 	if (semaphore) {
 		waiting = *submits;
@@ -996,8 +1002,11 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 			event.signals += submits[i].signalSemaphoreInfoCount;
 		}
 	}
-	if (vk_mods_active)
+	if (vk_mods_active) {
+		if (event.shown)
+			InterlockedIncrement64(&dx12_perf.submit2_unchained);
 		VkModsBeforeSubmit(queue, NULL, !!event.shown);
+	}
 	submits = VkGpuTimingSubmit2(queue, count, submits);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
@@ -1033,7 +1042,12 @@ static VkResult VKAPI_CALL Hooked_vkQueuePresentKHR(VkQueue queue, const VkPrese
 		VkModsPresent(queue);
 		VkGpuTimingPresent(queue, G->frame_no);
 	}
-	return check_lost(queue, next_QueuePresentKHR(queue)(queue, info));
+	// How long the driver keeps the thread tells a game that waits for the
+	// GPU from one that is kept from it
+	const UINT64 start = __rdtsc();
+	const VkResult result = next_QueuePresentKHR(queue)(queue, info);
+	InterlockedAdd64(&dx12_perf.game_present_ticks, (LONG64)(__rdtsc() - start));
+	return check_lost(queue, result);
 }
 
 // -----------------------------------------------------------------------------
@@ -1788,6 +1802,9 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 
 	if (!G->bIntendedTargetExe || (!mods && !G->vk_dump_hashes)) {
 		VkLogInfo("vkCreateDevice = %p, left alone without extended rendering or vk_dump_hashes\n", *device);
+		if (G->bIntendedTargetExe)
+			Dx12EventNote("A Vulkan device was made and left alone, no mods on it: %s", Dx12IsD3D11Game()
+				? "a D3D11 swap chain had presented before it was made, which makes this a D3D11 game" : "extended rendering is off");
 		return result;
 	}
 
@@ -1803,6 +1820,8 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 		budget |= !strcmp(info->ppEnabledExtensionNames[i], VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	}
 	register_device(*device, physical_device, external_memory, external_semaphore);
+	Dx12EventNote("A Vulkan device was made: mods %s, memory shared with D3D12 %s, its fences %s",
+		vk_mods_active ? "on" : "off", external_memory ? "yes" : "NO", external_semaphore ? "yes" : "NO");
 	if (budget && vk_mods_active)
 		VkModsMemoryBudget(*device);
 	if (null_descriptor && vk_mods_active)
