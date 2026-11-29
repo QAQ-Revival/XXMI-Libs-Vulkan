@@ -164,6 +164,12 @@ void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_coun
 // ready there and the draw got what it held before, and the textures no image
 // could be made of as of now. With the lock of dx12/Bridge.h held.
 void VkModsTexturesMissed(UINT missed[4], UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image);
+// And of the textures the game's device was to read where the D3D12 device has
+// them: how many it was given, how many the D3D12 device did not have in the
+// memory of the GPU yet at that time, the times that was waited for with how
+// long in all (QueryPerformanceCounter), and how many were not there in time
+// and got an image of their own
+void VkModsTexturesShared(UINT counts[4], LONGLONG *wait_ticks);
 // The device was made with the nullDescriptor of VK_EXT_robustness2: a texture
 // a patched shader is given and the mod has not set can be none
 void VkModsNullDescriptor(VkDevice device);

@@ -1409,9 +1409,24 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		return;
 	}
 
-	if (dst == src || !Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
-	    || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true))
+	if (dst == src)
 		return;
+	const bool src_ready = Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+	if (!src_ready || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true)) {
+		static unsigned noted;
+		const ShimResource *left = src_ready ? dst : src;
+
+		if (noted < 4) {
+			noted++;
+			Dx12EventNote("*** A copy of one texture of a mod to another (%llu x %u, %u levels, format %d) was left out: what "
+				"it was to %s %s. What it was to write keeps what it held",
+				dst->desc.Width, dst->desc.Height, dst->desc.MipLevels, dst->desc.Format, src_ready ? "write" : "read",
+				!left->resource ? "has no memory on the D3D12 device" : left->evicted
+				? "is out of the memory of the GPU and could not be brought back" : ShimNotReady(left)
+				? "has yet to be given what was written to it meanwhile" : "could not be made ready");
+		}
+		return;
+	}
 
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
 	Dx12ShimList()->CopyResource(dst->resource, src->resource);

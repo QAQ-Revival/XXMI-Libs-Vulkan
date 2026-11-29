@@ -1260,6 +1260,11 @@ static ID3D12Device3 *residency_device;
 static ID3D12Fence *residency_fence;
 static std::mutex residency_lock;
 static std::atomic<UINT64> residency_asked;
+// The value of residency_fence a resource is in the memory of the GPU at, kept
+// with the D3D12 resource itself as private data: a ShimResource has another
+// when it is renamed, and those it had as spares. None for one that was made
+// there, or brought back with MakeResident.
+static const GUID residency_value_guid = {0x6f1aad70, 0xbc44, 0x4245, {0xbf, 0x00, 0xb9, 0xa6, 0x31, 0x3f, 0xc2, 0xed}};
 // For vk_perf.txt: the submissions that had nothing of the mods to execute
 // while a resource was still on its way into the memory of the GPU, and that
 // another device was to wait for before reading there (Dx12ShimSubmit with
@@ -1303,8 +1308,10 @@ static HRESULT enqueue_make_resident(ID3D12Pageable *pageable, Dx12ResourceCreat
 		timing->residency_requested = true;
 	}
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
 		residency_asked = value;
+		pageable->SetPrivateData(residency_value_guid, sizeof(value), &value);
+	}
 	return hr;
 }
 
@@ -1447,6 +1454,42 @@ void Dx12ShimResidencyWait(ID3D12CommandQueue *queue)
 
 		queue->Wait(residency_fence, value);
 	}
+}
+
+bool Dx12ShimAwaitResident(ShimResource *resource, DWORD wait_ms, bool *resident, LONGLONG *wait_ticks)
+{
+	static HANDLE reached = CreateEvent(NULL, FALSE, FALSE, NULL);
+	UINT size = sizeof(UINT64);
+	LARGE_INTEGER start, end;
+	UINT64 value = 0;
+
+	*resident = false;
+	// Asked back first if it is evicted, which is another value to wait for
+	if (!Dx12ShimUseResource(resource))
+		return false;
+	if (!residency_fence || FAILED(resource->resource->GetPrivateData(residency_value_guid, &size, &value))
+	    || residency_fence->GetCompletedValue() >= value) {
+		*resident = true;
+		return true;
+	}
+	if (!wait_ms || !reached)
+		return false;
+
+	Dx12ShimDoing doing("waiting for a texture of a mod to be in the memory of the GPU before the game's device is given that memory");
+
+	QueryPerformanceCounter(&start);
+	if (SUCCEEDED(residency_fence->SetEventOnCompletion(value, reached))) {
+		const ULONGLONG deadline = GetTickCount64() + wait_ms;
+		ULONGLONG now;
+
+		// An earlier wait that gave up can still signal the event
+		while (WaitForSingleObject(reached, wait_ms) == WAIT_OBJECT_0 && residency_fence->GetCompletedValue() < value
+		    && (now = GetTickCount64()) < deadline)
+			wait_ms = (DWORD)(deadline - now);
+	}
+	QueryPerformanceCounter(&end);
+	*wait_ticks += end.QuadPart - start.QuadPart;
+	return residency_fence->GetCompletedValue() >= value;
 }
 
 bool Dx12ShimUseResource(ShimResource *resource)
@@ -1948,8 +1991,12 @@ static void perf_line()
 		static UINT last_missed[4], last_unshared, last_shown_evicted, last_shown_stale;
 		static LONG last_waits;
 		static LONG64 last_wait_ticks;
-		UINT missed[4], unshared, shown_evicted, shown_stale, without_image;
+		static UINT last_shared[4];
+		static LONGLONG last_shared_wait_ticks;
+		UINT missed[4], unshared, shown_evicted, shown_stale, without_image, shared[4];
+		LONGLONG shared_wait_ticks;
 		VkModsTexturesMissed(missed, &unshared, &shown_evicted, &shown_stale, &without_image);
+		VkModsTexturesShared(shared, &shared_wait_ticks);
 		residency_wait_over();
 		Dx12PerfNote("  Draws left with the game's own texture where a mod had set one, since the last line: %u for a resource "
 			"without memory, %u for a texture no image could be made of, %u for an image yet to be filled, %u for one the "
@@ -1958,11 +2005,18 @@ static void perf_line()
 			"shown to a draw while evicted there, %u times one could not be made ready and was shown as it was; %ld "
 			"submissions had nothing of the mods to execute while a resource was still being brought back, and had the "
 			"game's submission wait for it by the fence of the D3D12 device all the same, which held that fence up for "
-			"%.1f ms in all, each from the submission to the first look that found it reached%s",
+			"%.1f ms in all, each from the submission to the first look that found it reached%s. Since the last line the "
+			"game's device was given the memory of %u textures to read them where the D3D12 device has them; %u it was to "
+			"be given were not in the memory of the GPU yet at that time, which a draw waited for %u times and %.1f ms in "
+			"all, and %u of them were not there in time and got an image of their own",
 			missed[0] - last_missed[0], missed[1] - last_missed[1], missed[2] - last_missed[2], missed[3] - last_missed[3],
 			without_image, unshared - last_unshared, shown_evicted - last_shown_evicted, shown_stale - last_shown_stale,
 			residency_waits - last_waits, (residency_wait_ticks - last_wait_ticks) * 1000.0 / frequency.QuadPart,
-			residency_wait_fence ? "; one is still waited for" : "");
+			residency_wait_fence ? "; one is still waited for" : "",
+			shared[0] - last_shared[0], shared[1] - last_shared[1], shared[2] - last_shared[2],
+			(shared_wait_ticks - last_shared_wait_ticks) * 1000.0 / frequency.QuadPart, shared[3] - last_shared[3]);
+		memcpy(last_shared, shared, sizeof(shared));
+		last_shared_wait_ticks = shared_wait_ticks;
 		last_waits = residency_waits;
 		last_wait_ticks = residency_wait_ticks;
 		memcpy(last_missed, missed, sizeof(missed));

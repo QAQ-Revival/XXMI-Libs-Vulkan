@@ -263,6 +263,12 @@ struct Dx12ResourceCreationTiming {
 HRESULT Dx12ShimCreateResource(const D3D12_RESOURCE_DESC *desc, ID3D12Resource **resource,
 		Dx12ResourceCreationTiming *timing = nullptr);
 void Dx12ShimResidencyWait(ID3D12CommandQueue *queue);
+// For a resource whose memory another device is about to be given, which no
+// queue waits for: whether it is in the memory of the GPU, asked back first
+// if it is evicted. resident says whether it was there at once; if not, the
+// calling thread waits for it for up to wait_ms, and wait_ticks is added how
+// long that took. False if it is still not there, or cannot be brought back.
+bool Dx12ShimAwaitResident(ShimResource *resource, DWORD wait_ms, bool *resident, LONGLONG *wait_ticks);
 // For a resource of the game that a list of ours is about to read, see
 // Dx12GameEvict: has it made resident if the game has it evicted, on the
 // GPU's time where that can be. False if it stays evicted, and the read has to

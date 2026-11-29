@@ -3526,6 +3526,14 @@ static UINT textures_unshared;
 // that device had it evicted, and when it could not be made ready there and
 // the draw was given what it held before
 static UINT textures_shown_evicted, textures_shown_stale;
+// Of the textures the game's device was to be given where the D3D12 device
+// has them (make_shared_image): those it was given, those the D3D12 device
+// did not have in the memory of the GPU yet at that time, the waits for those
+// and how long they took, and those that were not there in time and were
+// given an image of their own
+enum { SHARED_GIVEN, SHARED_NOT_RESIDENT, SHARED_WAITS, SHARED_NOT_IN_TIME, SHARED_COUNTS };
+static UINT textures_shared[SHARED_COUNTS];
+static LONGLONG textures_shared_wait_ticks;
 
 static VkImageView texture_missed(TextureMissed why)
 {
@@ -3603,6 +3611,14 @@ void VkModsTexturesMissed(UINT missed[4], UINT *unshared, UINT *shown_evicted, U
 	*without_image = 0;
 	for (const auto &texture : mod_textures)
 		*without_image += !texture.second.view;
+}
+
+void VkModsTexturesShared(UINT counts[4], LONGLONG *wait_ticks)
+{
+	static_assert(SHARED_COUNTS == 4, "as many as the caller has room for");
+
+	memcpy(counts, textures_shared, sizeof(textures_shared));
+	*wait_ticks = textures_shared_wait_ticks;
 }
 
 // A descriptor set made with the view of one is held for as long as a buffer
@@ -3725,6 +3741,35 @@ static bool shared_format(VkFormat format)
 // wrote, and the texture is in the memory of the GPU once. For a texture made
 // with a shared heap (Dx12ShimCreateResource). False where that cannot be, and
 // the image is made the other way.
+//
+// The texture is to be in the memory of the GPU before its memory is given to
+// the game's device. The D3D12 device has it there on the GPU's time, which is
+// within a frame as a rule and may not be while a world loads and a thousand
+// resources are asked for in a few seconds: then it is waited for here, by
+// the thread that records the draw. Not for longer than SHARED_RESIDENT_WAIT_MS,
+// and after one that was not there in that time no other is waited for in the
+// same frame: those get an image of their own.
+const DWORD SHARED_RESIDENT_WAIT_MS = 2000;
+
+static bool resident_to_share(ShimResource *resource)
+{
+	static UINT gave_up_frame = UINT_MAX;
+	const LONGLONG waited = textures_shared_wait_ticks;
+	bool resident;
+
+	if (Dx12ShimAwaitResident(resource, gave_up_frame == mods_frame ? 0 : SHARED_RESIDENT_WAIT_MS, &resident,
+			&textures_shared_wait_ticks)) {
+		textures_shared[SHARED_NOT_RESIDENT] += !resident;
+		textures_shared[SHARED_WAITS] += !resident;
+		return true;
+	}
+	textures_shared[SHARED_NOT_RESIDENT]++;
+	textures_shared[SHARED_WAITS] += textures_shared_wait_ticks != waited;
+	textures_shared[SHARED_NOT_IN_TIME]++;
+	gave_up_frame = mods_frame;
+	return false;
+}
+
 static bool make_shared_image(ModTexture *texture, ShimResource *resource, const D3D12_RESOURCE_DESC *desc, VkFormat format,
 		const SpirvBinding *slot)
 {
@@ -3751,6 +3796,8 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 	    || desc->DepthOrArraySize != 1 || !shared_format(format))
 		return false;
 	if (FAILED(resource->resource->GetHeapProperties(&heap, &heap_flags)) || !(heap_flags & D3D12_HEAP_FLAG_SHARED))
+		return false;
+	if (!resident_to_share(resource))
 		return false;
 	if (FAILED(dx12_shim->device->CreateSharedHandle(resource->resource, NULL, GENERIC_ALL, NULL, &handle)))
 		return false;
@@ -3810,6 +3857,7 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 	texture->backing->AddRef();
 	shared_textures++;
 	shared_texture_bytes += needed.size;
+	textures_shared[SHARED_GIVEN]++;
 	return true;
 }
 
@@ -4175,8 +4223,21 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 		barrier.subresourceRange.levelCount = upload.mips;
 		barrier.subresourceRange.layerCount = upload.layers;
 		if (upload.shared) {
-			// What the D3D12 device wrote is there already, and stays
-			// through the change of layout
+			// What the D3D12 device wrote is there already, and is to
+			// stay through the change of layout. From UNDEFINED it need
+			// not ("the contents of that range may be discarded", Image
+			// Layout Transitions of the specification), and what is
+			// shared with another API by external memory is to have its
+			// ownership passed between the external queue family and
+			// that of the queue (Queue Family Ownership Transfer). So
+			// the image is acquired from the external family, in the
+			// layout an API that is not Vulkan has an image in: GENERAL
+			// (issue 3 of VK_KHR_external_memory, and what
+			// VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-12332
+			// has for a D3D11 texture).
+			barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+			barrier.dstQueueFamilyIndex = family->second;
 			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 			barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 			api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,

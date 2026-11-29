@@ -388,6 +388,21 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 	if (view && view->resource->resource)
 		ShimUploadShadow(view->resource);
 	if (!view || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
+		// Not one to try again for, so whatever reads it goes on with
+		// nothing there
+		if (view && !ShimNotReady(view->resource)) {
+			static unsigned noted;
+
+			if (noted < 4) {
+				noted++;
+				Dx12EventNote("*** A shader of a mod reads nothing where a resource is set for it (t%u, a %s of %llu x %u, "
+					"format %d): the resource %s. What the shader draws or computes is made without it",
+					slot, view->resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER ? "buffer" : "texture",
+					view->resource->desc.Width, view->resource->desc.Height, view->format,
+					!view->resource->resource ? "has no memory on the D3D12 device"
+					: "could not be taken to the state it is read in");
+			}
+		}
 		return Dx12ShimNullSrv(shader->srv_dimension[slot], shader->srv_buffer[slot], handle)
 			&& (!view || !ShimNotReady(view->resource));
 	}
