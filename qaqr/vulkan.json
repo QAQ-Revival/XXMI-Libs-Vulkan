@@ -24,7 +24,8 @@
     "A ShaderRegex group with vk_material_textures puts what a mod sets at RabbitFX's t70-t72 on the game's textures of the material in each of its draws, found by the formats of the textures the pixel shader samples in its set 1, for the SetTextures of RabbitFX and for a mod that sets them itself alike",
     "A texture of the game's material that is a stand-in while the game streams the real one is taken for the format its place had before, so that where RabbitFX's textures go does not change meanwhile",
     "A draw of the game that a mod bound something for (a texture, a constant buffer, a vertex or index buffer) without drawing or skipping it is made with what it bound, as D3D11 does, as a draw of the mod with the game's arguments in place of the game's draw, unless what it bound is the game's own set again (also a constant buffer set again with a range of all of it) or the mod set a shader of its own; the report counts these draws and the ones that could not be made, which the game's draw was then made for",
-    "vk_draw_bound in [Rendering], on by default, turns that off: with 0 the game's draw is left as the game recorded it, whatever a mod bound for it; the log says which it is"
+    "vk_draw_bound in [Rendering], on by default, turns that off: with 0 the game's draw is left as the game recorded it, whatever a mod bound for it; the log says which it is",
+    "Constants a mod assigns to persistent variables on adjacent lines, which run as one batch, are in the periodic saves like any other assignment"
   ],
   "validation": "Isolated D3D11 WARP processes; the Vulkan path has no check without a game"
 }

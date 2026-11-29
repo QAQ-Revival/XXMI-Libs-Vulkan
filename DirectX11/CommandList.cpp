@@ -16781,7 +16781,7 @@ void ConstantAssignmentBatch::run(CommandListState *state)
 			assignment.var->fval = assignment.val;
 
 			if ((assignment.var->flags & VariableFlags::PERSIST) && assignment.val != orig)
-				G->user_config_dirty = true;
+				MarkPersistentVariableDirty(assignment.var);
 		} else {
 			float *dest = &(G->iniParams[assignment.param_idx].*assignment.param_component);
 			float orig = *dest;
