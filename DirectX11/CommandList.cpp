@@ -578,6 +578,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	// them anyway, so bail out before constructing the state:
 	if (command_list->ResolveCommandList()->commands.empty())
 		return;
+	if (Dx12ModsBelongElsewhere(mHackerContext))
+		return;
 	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, command_list->ini_section.c_str());
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_OTHER, true);
 

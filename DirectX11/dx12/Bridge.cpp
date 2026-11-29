@@ -27,6 +27,7 @@
 #include "../HackerDevice.h"
 #include "../IniHandler.h"
 #include "../profiling.h"
+#include "../vk/VkDrawPath.h"
 
 Dx12Shim *dx12_shim;
 bool dx12_unloading;
@@ -43,6 +44,11 @@ UINT dx12_shim_epoch = 1;
 UINT dx12_shim_view_increment;
 
 static Dx12Shim shim;
+
+bool Dx12ModsBelongElsewhere(const HackerContext *context)
+{
+	return shim_created && vk_mods_active && context != shim.hacker_context;
+}
 
 struct Allocator {
 	ID3D12CommandAllocator *allocator;

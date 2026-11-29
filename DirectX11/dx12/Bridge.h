@@ -97,6 +97,15 @@ extern std::atomic<bool> dx12_d3d11_presented;
 // was created keeps the extended rendering paths from taking over.
 bool Dx12IsD3D11Game();
 
+class HackerContext;
+// Whether the mods belong to the shared engine of a Vulkan game and the
+// context is not that engine's, but of a D3D11 device someone else made, such
+// as the one a driver presents the game's frames with from some time on. The
+// shaders and resources of the mods were made on the engine's device then, and
+// handing them to another crashes in the driver. Can be called without the
+// shim's lock.
+bool Dx12ModsBelongElsewhere(const HackerContext *context);
+
 bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_adapter);
 // For when the swap chain being presented is on another queue than before
 bool Dx12ShimSetQueue(ID3D12CommandQueue *queue);

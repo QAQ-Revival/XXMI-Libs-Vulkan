@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [tests] [fg] [upload] [lowmip] [filter]: the checks of the Vulkan side, in the
+# check.sh [tests] [fg] [upload] [lowmip] [filter] [d3d11]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
@@ -26,6 +26,10 @@
 #          and filter_identity (@FilterTest) have to show the game's texture
 #          as filter_base does; filter_leak, which binds the mod's texture,
 #          has to differ from it
+#   d3d11  a D3D11 swap chain presented as well from the 30th frame on
+#          (--d3d11): d3d11_present, whose [Present] runs a custom shader, has
+#          to show what it shows without, and fg_framenumber has to keep its
+#          triangle
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
 source "$here/ini_keys.sh"
@@ -190,14 +194,39 @@ run_filter() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
-for what in ${@:-tests fg upload lowmip filter}; do
+run_d3d11() {
+	local want got background out status
+	cp ../case/tests/d3d11_present.ini Mods/test.ini
+	want=$(picture --pool)
+	got=$(picture --pool --d3d11 30)
+	if [ "$want" = "$got" ] && echo "$got" | grep -q "^middle.*exit 0$"; then
+		echo "same  d3d11_present: $got"
+	else
+		echo "DIFF  d3d11_present: without [$want] with [$got]"
+		ok=0
+	fi
+	background=$(harness --pool --generated 1 --nodll 2>&1 | sed -n 's/^corner: //p')
+	cp ../case/tests/fg_framenumber.ini Mods/test.ini
+	out=$(timeout 60 ./harness.exe --frames 60 --min-seconds 0.5 --pool --generated 1 --d3d11 30 2>&1); status=$?
+	got=$(echo "$out" | sed -n 's/^corner: //p')
+	if [ $status = 0 ] && [ -n "$got" ] && [ "$got" != "$background" ]; then
+		echo "kept  fg_framenumber (--d3d11 30): corner $got"
+	else
+		echo "LOST  fg_framenumber (--d3d11 30): exit $status, corner ${got:-not reported}, without the DLL $background"
+		ok=0
+	fi
+	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+for what in ${@:-tests fg upload lowmip filter d3d11}; do
 	case $what in
 	tests) run_tests ;;
 	fg) run_fg ;;
 	upload) run_upload ;;
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
-	*) sed -n '2,20p' "$0"; exit 1 ;;
+	d3d11) run_d3d11 ;;
+	*) sed -n '2,24p' "$0"; exit 1 ;;
 	esac
 done
 [ $ok = 1 ] && echo "CHECK OK" || { echo "CHECK FAILED"; exit 1; }

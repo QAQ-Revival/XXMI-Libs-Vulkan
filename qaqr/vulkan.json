@@ -25,7 +25,8 @@
     "A texture of the game's material that is a stand-in while the game streams the real one is taken for the format its place had before, so that where RabbitFX's textures go does not change meanwhile",
     "A draw of the game that a mod bound something for (a texture, a constant buffer, a vertex or index buffer) without drawing or skipping it is made with what it bound, as D3D11 does, as a draw of the mod with the game's arguments in place of the game's draw, unless what it bound is the game's own set again (also a constant buffer set again with a range of all of it) or the mod set a shader of its own; the report counts these draws and the ones that could not be made, which the game's draw was then made for",
     "vk_draw_bound in [Rendering], on by default, turns that off: with 0 the game's draw is left as the game recorded it, whatever a mod bound for it; the log says which it is",
-    "Constants a mod assigns to persistent variables on adjacent lines, which run as one batch, are in the periodic saves like any other assignment"
+    "Constants a mod assigns to persistent variables on adjacent lines, which run as one batch, are in the periodic saves like any other assignment",
+    "While the mods of a Vulkan game belong to the engine of the D3D12 device that shows its frames, a D3D11 device that presents as well, as a driver does that goes over to D3D11, runs nothing of theirs (command lists, hotkeys, the frame count, the overlay): their shaders were made on the other device, and the user guide of EFMI (F12) crashed in the driver with them"
   ],
   "validation": "Isolated D3D11 WARP processes; the Vulkan path has no check without a game"
 }

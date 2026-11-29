@@ -8,7 +8,7 @@
 //               [--rewrite] [--bonetick] [--unmapped | --map2 | --gpufilled]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts]]
-//               [--reload 1|2|3] [--profile]
+//               [--reload 1|2|3] [--profile] [--d3d11 N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--cbring N] [--modular [--modular-vs file] [--vertex-offset N]] [--bigpool]
 //
@@ -41,14 +41,56 @@
 #include <thread>
 #include <functional>
 #include <dbghelp.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
 #include "../common/window.h"
 #include "../common/isolate.h"
 
 #pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "dxgi.lib")
 
 // The sampling profiler of the D3D12 harness: --profile, for what is between
 // beginning the command buffer of a frame and having handed it to the queue
 #include "../common/profile.inc"
+
+// A swap chain of a D3D11 device made through the DLL, presented from the
+// thread that presents the game's, as a driver that goes over to D3D11 for
+// showing the frames of a Vulkan game does
+struct D3D11Chain {
+	ID3D11Device *device = NULL;
+	ID3D11DeviceContext *context = NULL;
+	IDXGISwapChain1 *chain = NULL;
+
+	bool create()
+	{
+		PFN_D3D11_CREATE_DEVICE create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(GetModuleHandleA("d3d11.dll"), "D3D11CreateDevice");
+		IDXGIFactory2 *factory = NULL;
+		DXGI_SWAP_CHAIN_DESC1 desc = {};
+		HRESULT hr;
+
+		if (!create_device)
+			return false;
+		if (FAILED(hr = create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &device, NULL, &context))
+		    || FAILED(hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
+			printf("FAILED making the D3D11 device: 0x%lx\n", hr);
+			return false;
+		}
+		HWND window = CreateWindowA("VkHarness", "VkHarness D3D11", WS_OVERLAPPEDWINDOW, 760, 100, 320, 240,
+			NULL, NULL, GetModuleHandle(NULL), NULL);
+		desc.Width = 320;
+		desc.Height = 240;
+		desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		desc.SampleDesc.Count = 1;
+		desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		desc.BufferCount = 2;
+		desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+		hr = factory->CreateSwapChainForHwnd(device, window, &desc, NULL, NULL, &chain);
+		factory->Release();
+		if (FAILED(hr))
+			printf("FAILED making the D3D11 swap chain: 0x%lx\n", hr);
+		return SUCCEEDED(hr);
+	}
+};
 
 #define INSTANCE_FUNCS(X) \
 	X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceQueueFamilyProperties) \
@@ -208,6 +250,10 @@ int main(int argc, char **argv)
 	// the command buffer of the last frame fills ib with zeroes before its
 	// draw.
 	const char *upload = "";
+	// --d3d11 N: from frame N on, every frame also presents a swap chain of a
+	// D3D11 device, see D3D11Chain
+	int d3d11_from = -1;
+	D3D11Chain d3d11_chain;
 	// --rewrite: halfway through, the indices in the pool are written in
 	// another order, which is other indices with another hash for the same draw
 	bool rewrite = false;
@@ -330,6 +376,8 @@ int main(int argc, char **argv)
 			unsignalled_parts = true;
 		else if (!strcmp(argv[i], "--reload") && i + 1 < argc)
 			reload = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--d3d11") && i + 1 < argc)
+			d3d11_from = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
 			draws = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
@@ -1662,6 +1710,15 @@ int main(int argc, char **argv)
 		present.pImageIndices = &image;
 		CHECK(vk.QueuePresentKHR(queue, &present));
 		CHECK(vk.QueueWaitIdle(queue));
+		if (d3d11_from >= 0 && frames >= (unsigned)d3d11_from) {
+			if (!d3d11_chain.chain && !d3d11_chain.create())
+				return 1;
+			HRESULT hr = d3d11_chain.chain->Present(0, 0);
+			if (FAILED(hr)) {
+				printf("FAILED the D3D11 present: 0x%lx\n", hr);
+				return 1;
+			}
+		}
 		pacer_job = [&]() {
 			for (int n = 0; n < generated; n++) {
 				CHECK(vk.AcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &image));

@@ -645,7 +645,8 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
 	LogDebug("  Flags = %d\n", Flags);
 
-	if (!(Flags & DXGI_PRESENT_TEST)) {
+	const bool frame = !(Flags & DXGI_PRESENT_TEST) && !Dx12ModsBelongElsewhere(mHackerContext);
+	if (frame) {
 		Profiling::Spike::frame();
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 
@@ -679,7 +680,7 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 		GpuWatch::after_present(hr);
 	}
 
-	if (!(Flags & DXGI_PRESENT_TEST)) {
+	if (frame) {
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 
 		if (profiling)
@@ -969,7 +970,8 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 	LogDebug("  SyncInterval = %d\n", SyncInterval);
 	LogDebug("  Flags = %d\n", PresentFlags);
 
-	if (!(PresentFlags & DXGI_PRESENT_TEST)) {
+	const bool frame = !(PresentFlags & DXGI_PRESENT_TEST) && !Dx12ModsBelongElsewhere(mHackerContext);
+	if (frame) {
 		Profiling::Spike::frame();
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 
@@ -996,7 +998,7 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 		GpuWatch::after_present(hr);
 	}
 
-	if (!(PresentFlags & DXGI_PRESENT_TEST)) {
+	if (frame) {
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 
 		if (profiling)
