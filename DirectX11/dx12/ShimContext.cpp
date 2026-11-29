@@ -237,16 +237,19 @@ void ShimContext::GetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 // a texture between the two roles without unbinding it.
 bool ShimContext::IsOutput(const ShimView *input)
 {
+	// Nothing overlaps a slot with no view, and most of them have none: once
+	// a mod has set a UAV for a draw, every texture it binds after gets here
+	// with all the slots to go through
 	for (auto *rtv : mState->rtvs)
-		if (ShimViewsOverlap(input, ShimViewOf(rtv), UINT_MAX))
+		if (rtv && ShimViewsOverlap(input, ShimViewOf(rtv), UINT_MAX))
 			return true;
 	if (mState->cs_uavs_set)
 		for (auto *uav : mState->cs_uavs)
-			if (ShimViewsOverlap(input, ShimViewOf(uav), UINT_MAX))
+			if (uav && ShimViewsOverlap(input, ShimViewOf(uav), UINT_MAX))
 				return true;
 	if (mState->om_uavs_set)
 		for (auto *uav : mState->om_uavs)
-			if (ShimViewsOverlap(input, ShimViewOf(uav), UINT_MAX))
+			if (uav && ShimViewsOverlap(input, ShimViewOf(uav), UINT_MAX))
 				return true;
 	const ShimView *dsv = ShimViewOf(mState->dsv);
 	return dsv && ShimViewsOverlap(input, dsv, ~dsv->read_only_planes);

@@ -529,10 +529,42 @@ std::string CommandListPerfTop(double ms_per_tick)
 	return text;
 }
 
+// Runs a command, forgetting what is remembered of the bindings it may change
+static inline void run_command(CommandListCommand *command, CommandListState *state)
+{
+	if (command->leaves_bindings_alone) {
+		command->run(state);
+	} else if (command->binds_known_slots) {
+		// Looks nothing up itself, so there is nothing to
+		// forget up front:
+		if (state->active_check_texture_bindings)
+			forget_active_check_texture_bindings(state, command);
+		command->run(state);
+		state->mHackerContext->ForgetCheckTextureOverrideResults(command->bound_type,
+				command->bound_shader_type, command->bound_first_slot, command->bound_slot_count);
+		state->mHackerContext->ForgetGameBindings(command->bound_type,
+				command->bound_shader_type, command->bound_first_slot, command->bound_slot_count);
+	} else {
+		// Forget on both sides of the command: before, since it
+		// may look up bindings it is about to change itself, and
+		// after, since it may have noted results for bindings
+		// that it only had in place while it ran (as running a
+		// custom shader does):
+		if (state->active_check_texture_bindings)
+			forget_active_check_texture_bindings(state);
+		state->mHackerContext->ForgetCheckTextureOverrideResults();
+		state->mHackerContext->ForgetGameBindings();
+		command->run(state);
+		state->mHackerContext->ForgetCheckTextureOverrideResults();
+		state->mHackerContext->ForgetGameBindings();
+	}
+}
+
 static void _RunCommandList(CommandList *command_list, CommandListState *state, bool recursive=true)
 {
 	CommandList::Commands::iterator i;
 	command_list_profiling_state profiling_state;
+	UINT64 ran = 0;
 
 	command_list = command_list->ResolveCommandList();
 	
@@ -551,7 +583,24 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	profile_command_list_start(command_list, state, &profiling_state);
 
+	// What there is to a command besides running it all goes by what stays as
+	// it is while a list runs: a pass of [Present] that leaves commands out
+	// (a command that changes state->pass sets it back below, so it is the
+	// same for each command of the list), the profiling of commands, the line
+	// a spike is noted with and the timing for vk_perf.txt. None of that is
+	// looked at again for each command of a list that has none of it.
+	const bool noted = state->pass != CommandListPass::NORMAL
+		|| Profiling::mode == Profiling::Mode::TOP_COMMANDS
+		|| (Profiling::Spike::threshold && dx12_shim)
+		|| perf_kinds_timed;
+
 	for (i = command_list->commands.begin(); i < command_list->commands.end() && !state->aborted; i++) {
+		if (!noted) {
+			ran++;
+			run_command(i->get(), state);
+			continue;
+		}
+
 		bool presentation_owned = false;
 		const CommandListPass pass = state->pass;
 		if (pass == CommandListPass::STATE_ONLY) {
@@ -589,33 +638,8 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 		const UINT64 perf_start = perf_top || perf_kind ? __rdtsc() : 0;
 		const UINT64 perf_outer = perf_children;
 		perf_children = 0;
-		dx12_perf.commands++;
-		if ((*i)->leaves_bindings_alone) {
-			(*i)->run(state);
-		} else if ((*i)->binds_known_slots) {
-			// Looks nothing up itself, so there is nothing to
-			// forget up front:
-			if (state->active_check_texture_bindings)
-				forget_active_check_texture_bindings(state, i->get());
-			(*i)->run(state);
-			state->mHackerContext->ForgetCheckTextureOverrideResults((*i)->bound_type,
-					(*i)->bound_shader_type, (*i)->bound_first_slot, (*i)->bound_slot_count);
-			state->mHackerContext->ForgetGameBindings((*i)->bound_type,
-					(*i)->bound_shader_type, (*i)->bound_first_slot, (*i)->bound_slot_count);
-		} else {
-			// Forget on both sides of the command: before, since it
-			// may look up bindings it is about to change itself, and
-			// after, since it may have noted results for bindings
-			// that it only had in place while it ran (as running a
-			// custom shader does):
-			if (state->active_check_texture_bindings)
-				forget_active_check_texture_bindings(state);
-			state->mHackerContext->ForgetCheckTextureOverrideResults();
-			state->mHackerContext->ForgetGameBindings();
-			(*i)->run(state);
-			state->mHackerContext->ForgetCheckTextureOverrideResults();
-			state->mHackerContext->ForgetGameBindings();
-		}
+		ran++;
+		run_command(i->get(), state);
 		profile_command_list_cmd_end(i->get(), state, &profiling_state);
 		if (perf_top || perf_kind) {
 			const UINT64 taken = __rdtsc() - perf_start;
@@ -643,6 +667,7 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 		if (presentation_owned)
 			presentation_owned_depth--;
 	}
+	dx12_perf.commands += ran;
 
 	profile_command_list_end(command_list, state, &profiling_state);
 
@@ -16119,6 +16144,11 @@ void ResourceCopyOperation::CopyResourceToResource(
 	ID3D11Resource* dst_resource = NULL;
 	ID3D11View* dst_view = NULL;
 	UINT buf_dst_size = 0;
+	// Whether the destination is to share what is cached of the contents of
+	// the source (CustomResource::SetHandleInfo): only a buffer has contents
+	// cached, so for a texture there is nothing to look up
+	const bool cache_source = G->cache_resource_data != DataCacheBindFlags::INVALID
+		&& src_dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
 
 	if (G->analyse_frame) {
 		UINT src_bind_flags = get_resource_bind_flags(src_resource);
@@ -16184,7 +16214,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 		} else if (buf_dst_size) {
 			COMMAND_LIST_LOG(state, "  performing region copy (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", stride, offset, buf_src_size, buf_dst_size);
 			Profiling::buffer_region_copies++;
-			if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource)
+			if (cache_source && dst_custom_resource)
 				dst_custom_resource->SetHandleInfo(src_resource, offset, buf_dst_size);
 			if (!SpecialCopyBufferRegion(dst_resource, src_resource, state, stride, &offset, buf_src_size, buf_dst_size))
 				goto out_release;
@@ -16206,14 +16236,14 @@ void ResourceCopyOperation::CopyResourceToResource(
 					idle_copies.push_back(this);
 				}
 			}
-			if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource)
+			if (cache_source && dst_custom_resource)
 				dst_custom_resource->SetHandleInfo(src_resource, 0, buf_dst_size);
 			state->mOrigContext1->CopyResource(dst_resource, src_resource);
 		}
 	} else {
 		COMMAND_LIST_LOG(state, "  copying by reference (src_stride=%d src_offset=%d src_size=%d dst_size=%d)\n", stride, offset, buf_src_size, buf_dst_size);
 		Profiling::resource_reference_copies++;
-		if (G->cache_resource_data != DataCacheBindFlags::INVALID && dst_custom_resource)
+		if (cache_source && dst_custom_resource)
 			dst_custom_resource->SetHandleInfo(src_resource, offset, buf_dst_size ? buf_dst_size : buf_src_size);
 		dst_resource = src_resource;
 
