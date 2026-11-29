@@ -22,7 +22,8 @@
 // checksum and the mean colour for every square of 256 texels once the GPU is
 // done, and the copy is read again some 60 and 600 frames later and in the
 // frame after the game's device was first given it; with the key at 2 that
-// device's own image is read back there as well. What differs is written to
+// device's own image is read back then and at the later of these as well. What
+// differs is written to
 // vk_events.txt by square, with what the square holds now: what one of the
 // textures bound has there, zeros, what was copied, or none of those.
 //

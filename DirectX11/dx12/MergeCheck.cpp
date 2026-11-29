@@ -32,10 +32,13 @@ const UINT64 SIDE_MIN = 1024;
 // Frames of the engine after the copy at which it is read again
 const UINT FRAMES_SOON = 60, FRAMES_LATE = 600;
 // What the readback buffers with a copy the thread has yet to go through may
-// take of the memory of the system, and what the textures bound may bring it
-// to: a texture of 4096x2048 with four bytes a texel is 32 MB, and one
-// [Present] has a dozen of them copied with their layers when a world loads
-const UINT64 BYTES_MOST = 2048ull << 20, BYTES_MOST_INPUTS = 1024ull << 20;
+// take of the memory of the system: a quarter of what it has free, within
+// these. A texture of 4096x2048 with four bytes a texel is 32 MB, and one
+// [Present] has a dozen of them copied, each with up to ten layers as large,
+// when a world loads with a team of such characters. The textures bound may
+// bring it to three quarters of that, so that there is room left for what was
+// copied and the copy of the ones after.
+const UINT64 BYTES_LEAST = 512ull << 20, BYTES_MOST = 4096ull << 20;
 // Buffers kept for the next copies, and for how long: making one of 32 MB
 // takes 10-20 ms
 const UINT64 POOL_BYTES_MOST = 768ull << 20;
@@ -235,6 +238,21 @@ static std::atomic<UINT64> bytes_hashed;
 static std::atomic<LONGLONG> ticks_hashed;
 static LONGLONG ticks_copied, ticks_copied_most, ticks_looked, ticks_looked_most;
 
+// See BYTES_MOST
+static UINT64 bytes_allowed(bool input)
+{
+	static ULONGLONG asked;
+	static UINT64 allowed;
+	const ULONGLONG now = GetTickCount64();
+	MEMORYSTATUSEX memory = { sizeof(memory) };
+
+	if (!allowed || now - asked >= 1000) {
+		asked = now;
+		allowed = GlobalMemoryStatusEx(&memory) ? min(max(memory.ullAvailPhys / 4, BYTES_LEAST), BYTES_MOST) : BYTES_LEAST;
+	}
+	return input ? allowed / 4 * 3 : allowed;
+}
+
 static LONGLONG ticks_now()
 {
 	LARGE_INTEGER now;
@@ -399,7 +417,7 @@ static const char *const NOT_READY = "the D3D12 device could not make it ready t
 // Has the list of the shim copy the first level of the texture, as it is at
 // this point of the list, to a buffer the thread reads once the list has been
 // executed. None, with why, if that cannot be.
-static ReadPtr record_read(ShimResource *resource, UINT64 most, const char **why)
+static ReadPtr record_read(ShimResource *resource, bool input, const char **why)
 {
 	D3D12_TEXTURE_COPY_LOCATION to = {}, from = {};
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed;
@@ -411,7 +429,7 @@ static ReadPtr record_read(ShimResource *resource, UINT64 most, const char **why
 		return NULL;
 	bytes = (UINT64)placed.Footprint.RowPitch * read->layout.rows;
 	*why = OVER_BUDGET;
-	if (bytes_held.load() + bytes > most)
+	if (bytes_held.load() + bytes > bytes_allowed(input))
 		return NULL;
 	*why = "no readback buffer could be made";
 	if (!take_buffer(bytes, &read->buffer))
@@ -481,6 +499,13 @@ struct Stage {
 	UINT frame = 0;
 	ReadPtr read;
 	const char *unread = NULL;
+	// With dx12_check_merges = 2 the game's device, which had been given the
+	// texture by then, reads its own image back as well: what it was asked
+	// by, and how that came out
+	bool vk_wanted = false, vk_asked = false;
+	UINT64 vk_id = 0;
+	enum { VK_NONE, VK_SAME, VK_DIFFERS, VK_UNREAD } vk = VK_NONE;
+	std::string vk_said;
 };
 
 struct Check {
@@ -504,11 +529,6 @@ struct Check {
 	// The frame the game's device was given it, 0 if it has not been
 	UINT shown_frame = 0;
 	bool shared = false;
-	// What that device was asked to read back of its own image
-	UINT64 vk_id = 0;
-	bool vk_asked = false, vk_differs = false;
-	ReadPtr vk;
-	std::string vk_said;
 
 	// Its line was written, and those of what it was put together of
 	bool reported = false, described = false;
@@ -784,11 +804,11 @@ static void copied(const ShimState *state, ID3D11Resource *dst11, ID3D11Resource
 	// again soonest, and the copy after what dx12_check_merges_fault does to it
 	if (dx12_check_merges_fault == 4 && recents.count(check->name + " of " + check->inputs))
 		check->faulted = spoil(check.get(), 1, 5, 3) && spoil(check.get(), 0, 5, 3);
-	check->watches[1].first = record_read(src, BYTES_MOST, &why);
+	check->watches[1].first = record_read(src, false, &why);
 	if (check->watches[1].first) {
 		if (dx12_check_merges_fault == 1 && !check_ids)
 			check->faulted = spoil(check.get(), 0, 2, 1);
-		check->watches[0].first = record_read(dst, BYTES_MOST, &why);
+		check->watches[0].first = record_read(dst, false, &why);
 	}
 	if (!check->watches[0].first) {
 		// What was recorded of it is gone through and comes to nothing
@@ -820,7 +840,7 @@ static void copied(const ShimState *state, ID3D11Resource *dst11, ID3D11Resource
 			watch.unread = NOT_READY;
 			continue;
 		}
-		watch.first = record_read(watch.resource, BYTES_MOST_INPUTS, &watch.unread);
+		watch.first = record_read(watch.resource, true, &watch.unread);
 		if (watch.first)
 			list_reads[watch.resource] = { watch.version, watch.first };
 	}
@@ -1009,7 +1029,7 @@ static bool start(Check *check, Stage *stage, UINT frame)
 		stage->waited = true;
 		return false;
 	}
-	stage->read = record_read(copy.resource, BYTES_MOST, &why);
+	stage->read = record_read(copy.resource, false, &why);
 	if (!stage->read) {
 		// Next frame again
 		if (why == OVER_BUDGET)
@@ -1018,6 +1038,8 @@ static bool start(Check *check, Stage *stage, UINT frame)
 	}
 	stage->started = true;
 	stage->frame = frame;
+	// Always after it was first given it, which then says why not if not
+	stage->vk_wanted = stage == &check->shown || (dx12_check_merges >= 2 && check->shown_frame && frame > check->shown_frame);
 	return true;
 }
 
@@ -1050,7 +1072,7 @@ static void start_others(Check *check)
 		if (watch.role == Watch::COPY || !watch.comparable || !squares_of(watch.first) || !still(watch) || watch.resource->evicted
 		    || ShimNotReady(watch.resource))
 			continue;
-		watch.again = record_read(watch.resource, BYTES_MOST_INPUTS, &why);
+		watch.again = record_read(watch.resource, true, &why);
 	}
 }
 
@@ -1078,37 +1100,42 @@ static void compare_others(Check *check)
 static UINT vk_hashed_frame = UINT_MAX;
 
 // What the game's device reads of the copy, against what the D3D12 device
-// holds of it in the same frame
-static void look_at_game_device(Check *check, UINT frame)
+// holds of it in the same frame: the stage has the read of that
+static void look_at_game_device(Check *check, Stage *stage, UINT frame)
 {
-	const Squares *now = squares_of(check->shown.read);
+	const Squares *now = squares_of(stage->read);
 	const BYTE *data = NULL;
 	const char *why = NULL;
 	std::vector<size_t> bad;
+	Squares squares;
 	Layout layout;
 	int there;
 
-	if (!check->vk_asked) {
-		check->vk_asked = true;
+	if (!stage->vk_wanted)
+		return;
+	if (!stage->vk_asked) {
+		stage->vk_asked = true;
+		stage->vk = Stage::VK_UNREAD;
 		if (dx12_check_merges < 2) {
-			check->vk_said = "not read there: dx12_check_merges is not 2";
+			stage->vk_said = "not read there: dx12_check_merges is not 2";
 		} else if (!now || !still(check->watches[0])) {
-			check->vk_said = "not read there: the D3D12 device has no read of it to compare with";
+			stage->vk_said = "not read there: the D3D12 device has no read of it to compare with";
 		} else {
 			// For dx12_check_merges_fault = 3, the second row of squares
 			const UINT64 band = check->layout.row_size * (SQUARE / check->layout.block);
+			const bool fault = dx12_check_merges_fault == 3 && check->id == 1 && stage == &check->shown;
 
-			check->vk_id = VkModsReadImage(check->watches[0].resource, check->watches[0].version,
-				check->layout.row_size * check->layout.rows, band, dx12_check_merges_fault == 3 && check->id == 1 ? band : 0, &why);
-			if (!check->vk_id)
-				check->vk_said = text("not read there: %s", why ? why : "unknown");
+			stage->vk_id = VkModsReadImage(check->watches[0].resource, check->watches[0].version,
+				check->layout.row_size * check->layout.rows, band, fault ? band : 0, &why);
+			if (!stage->vk_id)
+				stage->vk_said = text("not read there: %s", why ? why : "unknown");
 		}
 	}
-	if (!check->vk_id)
+	if (!stage->vk_id)
 		return;
 
-	there = VkModsImageRead(check->vk_id, &data);
-	if (!there && frame - check->shown.frame < FRAMES_LATE)
+	there = VkModsImageRead(stage->vk_id, &data);
+	if (!there && frame - stage->frame < FRAMES_LATE)
 		return;
 	// One a present: this is with the lock held, in memory of the game's
 	// device that no thread is to keep
@@ -1118,26 +1145,24 @@ static void look_at_game_device(Check *check, UINT frame)
 		vk_hashed_frame = frame;
 		layout = check->layout;
 		layout.row_pitch = layout.row_size;
-		check->vk = std::make_shared<Read>();
-		check->vk->layout = layout;
-		hash_squares(data, layout, &check->vk->squares);
-		check->vk->state.store(READ_DONE);
-		bad = differing(check->vk->squares, *now);
+		hash_squares(data, layout, &squares);
+		bad = differing(squares, *now);
 		if (bad.empty()) {
-			check->vk_said = "read there as well, the same";
+			stage->vk = Stage::VK_SAME;
+			stage->vk_said = "read there as well, the same";
 		} else {
-			check->vk_differs = true;
-			check->vk_said = "read there as well, AND NOT THE SAME";
+			stage->vk = Stage::VK_DIFFERS;
+			stage->vk_said = "read there as well, AND NOT THE SAME";
 			say(check, text("the game's device reads other than the D3D12 device holds of it, %u frames after it was put together, "
-				"%s", check->shown.frame - check->frame, check->shared ? "in the memory the two devices share"
+				"%s", stage->frame - check->frame, check->shared ? "in the memory the two devices share"
 				: "in the image of its own that it was copied to").c_str(),
-				check->vk->squares, *now, "as the D3D12 device holds it", bad, 0);
+				squares, *now, "as the D3D12 device holds it", bad, 0);
 		}
 	} else {
-		check->vk_said = there ? "not read there: the game's device could not copy it" : "not read there: it was not copied in 600 frames";
+		stage->vk_said = there ? "not read there: the game's device could not copy it" : "not read there: it was not copied in 600 frames";
 	}
-	VkModsImageReadDone(check->vk_id);
-	check->vk_id = 0;
+	VkModsImageReadDone(stage->vk_id);
+	stage->vk_id = 0;
 }
 
 static std::string stage_said(const Check *check, const Stage &stage, UINT wanted)
@@ -1153,8 +1178,9 @@ static std::string stage_said(const Check *check, const Stage &stage, UINT wante
 static void report(Check *check, UINT frame)
 {
 	const bool differs = check->first_differs || check->soon.differs || check->late.differs || check->shown.differs
-		|| check->vk_differs || check->others_differ || check->result_differs;
-	std::string same, other, rest;
+		|| check->soon.vk == Stage::VK_DIFFERS || check->late.vk == Stage::VK_DIFFERS || check->shown.vk == Stage::VK_DIFFERS
+		|| check->others_differ || check->result_differs;
+	std::string same, other, rest, there_same, there_other, there_rest;
 	const Stage *stages[] = { &check->soon, &check->late };
 	const UINT wanted[] = { FRAMES_SOON, FRAMES_LATE };
 	size_t i;
@@ -1175,6 +1201,13 @@ static void report(Check *check, UINT frame)
 			rest += text("; not read at %s: %s", said.c_str(), stages[i]->unread ? stages[i]->unread : "the list with the copy was not executed");
 		else
 			(stages[i]->differs ? other : same) += ((stages[i]->differs ? other : same).empty() ? "" : "/") + said;
+		// And what the game's device read of its own at these
+		if (stages[i]->vk == Stage::VK_SAME)
+			there_same += (there_same.empty() ? "" : "/") + said;
+		else if (stages[i]->vk == Stage::VK_DIFFERS)
+			there_other += (there_other.empty() ? "" : "/") + said;
+		else if (stages[i]->vk == Stage::VK_UNREAD)
+			there_rest += text("; at %s %s", said.c_str(), stages[i]->vk_said.c_str());
 	}
 	if (check->ended) {
 		rest += text("; %s in frame %u, %u frames after, and was not looked at from then on", check->ended, check->ended_frame,
@@ -1192,9 +1225,11 @@ static void report(Check *check, UINT frame)
 	else
 		line += text("checked, same at %s frames", same.empty() ? "no" : same.c_str());
 	if (check->shown.done) {
-		line += text(" %s on the game's device (given it %u frames after, %s; %s)", check->shown.differs ? "and NOT THE SAME" : "and",
+		line += text(" %s on the game's device (given it %u frames after, %s; %s%s%s%s)", check->shown.differs ? "and NOT THE SAME" : "and",
 			check->shown.frame - check->frame, check->shared ? "in the memory the two devices share" : "copied to an image of its own",
-			check->vk_said.c_str());
+			check->shown.vk_said.c_str(),
+			there_same.empty() ? "" : text("; the same when read there again at %s", there_same.c_str()).c_str(),
+			there_other.empty() ? "" : text("; NOT THE SAME when read there again at %s", there_other.c_str()).c_str(), there_rest.c_str());
 	} else if (!check->ended) {
 		line += check->shown_frame ? ", and yet to be read after the game's device was given it" : ", and not given to the game's device yet";
 	}
@@ -1223,7 +1258,7 @@ static void report(Check *check, UINT frame)
 // The line of one that the game's device was only given after its line
 static void report_shown(Check *check)
 {
-	const bool differs = check->shown.differs || check->vk_differs;
+	const bool differs = check->shown.differs || check->shown.vk == Stage::VK_DIFFERS;
 
 	tally_changed = true;
 	if (!differs && tally.same_lines >= SAME_LINES_MOST)
@@ -1233,7 +1268,8 @@ static void report_shown(Check *check)
 	Dx12EventNote("%sMerge check %u, %s put together in frame %u: given to the game's device %u frames after, %s, and then %s what it was "
 		"right after the copy was made; %s", differs ? "*** " : "", check->id, check->name.c_str(), check->frame,
 		check->shown.frame - check->frame, check->shared ? "in the memory the two devices share" : "copied to an image of its own",
-		check->shown.differs ? "NOT" : !squares_of(check->shown.read) ? "not read to tell whether it was" : "still", check->vk_said.c_str());
+		check->shown.differs ? "NOT" : !squares_of(check->shown.read) ? "not read to tell whether it was" : "still",
+		check->shown.vk_said.c_str());
 }
 
 // False once there is nothing left to look at
@@ -1272,15 +1308,20 @@ static bool advance(Check *check, UINT frame)
 
 		for (const Watch &watch : check->watches)
 			others &= settled(watch.again);
-		if (others) {
+		if (others)
+			look_at_game_device(check, &check->soon, frame);
+		if (others && !check->soon.vk_id) {
 			compare_later(check, &check->soon, "some 60 frames after");
 			compare_others(check);
 		}
 	}
 	if (frame - check->frame >= FRAMES_LATE && (check->soon.started || check->soon.skipped))
 		start(check, &check->late, frame);
-	if (check->late.started && !check->late.done && check->first_done && settled(check->late.read))
-		compare_later(check, &check->late, "some 600 frames after");
+	if (check->late.started && !check->late.done && check->first_done && settled(check->late.read)) {
+		look_at_game_device(check, &check->late, frame);
+		if (!check->late.vk_id)
+			compare_later(check, &check->late, "some 600 frames after");
+	}
 
 	// The frame after the game's device was given it: whatever that device
 	// did to have it is done or on its way, and the D3D12 device is read
@@ -1288,8 +1329,8 @@ static bool advance(Check *check, UINT frame)
 	if (check->shown_frame && frame > check->shown_frame)
 		start(check, &check->shown, frame);
 	if (check->shown.started && !check->shown.done && check->first_done && settled(check->shown.read)) {
-		look_at_game_device(check, frame);
-		if (!check->vk_id)
+		look_at_game_device(check, &check->shown, frame);
+		if (!check->shown.vk_id)
 			compare_later(check, &check->shown, "the frame after the game's device was first given it");
 	}
 
@@ -1306,6 +1347,16 @@ static bool advance(Check *check, UINT frame)
 		return false;
 	}
 	return !(check->reported && (check->ended || check->shown.skipped));
+}
+
+// Before it goes
+static void forget_check(Check *check)
+{
+	end_check(check, "it is no longer looked at");
+	for (Stage *stage : { &check->soon, &check->late, &check->shown }) {
+		if (stage->vk_id)
+			VkModsImageReadDone(stage->vk_id);
+	}
 }
 
 static void tell_tally()
@@ -1325,12 +1376,12 @@ static void tell_tally()
 		"%u not looked at: %u for the memory the reads took, %u for more than %Iu waiting to be read, %u of a texture copied to "
 		"again and again, %u that could not be read, and %u given up for more than %Iu kept. With the lock held, %.1f ms went to "
 		"having the copies read (%.1f ms the longest) and %.1f ms to looking at them (%.1f ms the longest present); the thread took "
-		"%.0f ms for %llu MB, and the reads held %llu MB at most",
+		"%.0f ms for %llu MB, and the reads held %llu MB at most, of the %llu MB they may now",
 		tally.seen, SIDE_MIN, tally.checked, tally.same, tally.differing, (unsigned)checks.size(), tally.ended_early, FRAMES_LATE,
 		tally.over_budget + tally.too_many + tally.quick + tally.not_ready + tally.dropped, tally.over_budget, tally.too_many,
 		CHECKS_UNREAD_MOST, tally.quick, tally.not_ready, tally.dropped, CHECKS_MOST,
 		ms_of(ticks_copied), ms_of(ticks_copied_most), ms_of(ticks_looked), ms_of(ticks_looked_most),
-		ms_of(ticks_hashed.load()), bytes_hashed.load() >> 20, bytes_held_most >> 20);
+		ms_of(ticks_hashed.load()), bytes_hashed.load() >> 20, bytes_held_most >> 20, bytes_allowed(false) >> 20);
 }
 
 void Dx12MergeCheckFrame()
@@ -1347,7 +1398,7 @@ void Dx12MergeCheckFrame()
 		Dx12EventNote("Merge checks are on (dx12_check_merges = %d%s): the textures a mod puts together are read back when they are "
 			"copied out, %u and %u frames later and when the game's device is first given them%s", dx12_check_merges,
 			dx12_check_merges_fault ? text(", dx12_check_merges_fault = %d", dx12_check_merges_fault).c_str() : "",
-			FRAMES_SOON, FRAMES_LATE, dx12_check_merges >= 2 ? ", there from its own image as well" : "");
+			FRAMES_SOON, FRAMES_LATE, dx12_check_merges >= 2 ? ", there and from then on from its own image as well" : "");
 	}
 
 	// The copies the GPU has made go to the thread. Of a device that is
@@ -1375,9 +1426,7 @@ void Dx12MergeCheckFrame()
 	kept = 0;
 	for (i = 0; i < checks.size(); i++) {
 		if (!advance(checks[i].get(), frame)) {
-			end_check(checks[i].get(), "it is no longer looked at");
-			if (checks[i]->vk_id)
-				VkModsImageReadDone(checks[i]->vk_id);
+			forget_check(checks[i].get());
 			continue;
 		}
 		if (kept != i)
@@ -1391,9 +1440,7 @@ void Dx12MergeCheckFrame()
 			i++;
 			continue;
 		}
-		end_check(checks[i].get(), "it is no longer looked at");
-		if (checks[i]->vk_id)
-			VkModsImageReadDone(checks[i]->vk_id);
+		forget_check(checks[i].get());
 		checks.erase(checks.begin() + i);
 		tally.dropped++;
 	}
