@@ -3654,6 +3654,11 @@ void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_coun
 		*buffer_bytes += block->size;
 }
 
+UINT64 VkModsSharedTextureBytes()
+{
+	return shared_texture_bytes;
+}
+
 void VkModsTexturesMissed(UINT missed[5], UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image)
 {
 	static_assert(TEXTURE_MISSED_REASONS == 5, "as many as the caller has room for");

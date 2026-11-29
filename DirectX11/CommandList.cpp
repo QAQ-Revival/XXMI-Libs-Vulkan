@@ -7961,9 +7961,32 @@ bail:
 
 CopyPoolStats copy_pool_stats;
 
+// The pools with a buffer trim() may let go of, each at its sweep_index, for
+// ReleaseIdlePoolBuffers. Never freed: the pools are in what is static here and
+// elsewhere, and go in an order that is not this file's to say.
+static std::vector<ResourcePool*>& TrimmablePools()
+{
+	static std::vector<ResourcePool*> *pools = new std::vector<ResourcePool*>;
+
+	return *pools;
+}
+
+static void ForgetTrimmablePool(ResourcePool *pool)
+{
+	if (pool->sweep_index == SIZE_MAX)
+		return;
+	std::vector<ResourcePool*> &pools = TrimmablePools();
+
+	pools.back()->sweep_index = pool->sweep_index;
+	pools[pool->sweep_index] = pools.back();
+	pools.pop_back();
+	pool->sweep_index = SIZE_MAX;
+}
+
 ResourcePool::~ResourcePool()
 {
 	clear();
+	ForgetTrimmablePool(this);
 }
 
 void ResourcePool::emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device,
@@ -7975,18 +7998,25 @@ void ResourcePool::emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device
 		return;
 	copy_pool_stats.buffers[of_custom_resource]++;
 	copy_pool_stats.buffer_bytes[of_custom_resource] += buffer_bytes;
+	if (trimmable && sweep_index == SIZE_MAX) {
+		sweep_index = TrimmablePools().size();
+		TrimmablePools().push_back(this);
+	}
 }
 
-ResourcePoolCache::iterator ResourcePool::release(ResourcePoolCache::iterator entry, bool trimmed)
+ResourcePoolCache::iterator ResourcePool::release(ResourcePoolCache::iterator entry, PoolRelease why)
 {
 	const ResourcePoolEntry &pooled = entry->second;
 
 	if (pooled.buffer_bytes) {
 		copy_pool_stats.buffers[of_custom_resource]--;
 		copy_pool_stats.buffer_bytes[of_custom_resource] -= pooled.buffer_bytes;
-		if (trimmed) {
+		if (why == PoolRelease::TRIMMED) {
 			copy_pool_stats.trimmed++;
 			copy_pool_stats.trimmed_bytes += pooled.buffer_bytes;
+		} else if (why == PoolRelease::SWEPT) {
+			copy_pool_stats.swept++;
+			copy_pool_stats.swept_bytes += pooled.buffer_bytes;
 		}
 	}
 	// Whatever it is still bound to, or was assigned to by reference, has
@@ -8011,7 +8041,7 @@ void ResourcePool::trim(ID3D11Resource *keep, ULONGLONG now)
 		if (!i->second.trimmable) {
 			i++;
 		} else if (i->second.resource != keep && now - i->second.used_time >= COPY_POOL_IDLE_MS) {
-			i = release(i, true);
+			i = release(i, PoolRelease::TRIMMED);
 		} else {
 			buffers++;
 			i++;
@@ -8029,8 +8059,45 @@ void ResourcePool::trim(ID3D11Resource *keep, ULONGLONG now)
 		}
 		if (oldest == cache.end())
 			break;
-		release(oldest, true);
+		release(oldest, PoolRelease::TRIMMED);
 		buffers--;
+	}
+}
+
+// What trim() would let go of if the pool were asked for another size, of the
+// pools that are not asked for any: the buffers no copy has asked for in
+// idle_ms, but for the one whoever the pool belongs to has now. now is
+// GetTickCount64(), as the entries have it. stale is for a call after a while
+// without calls, as with nothing presented: no copy could ask in that time,
+// and nothing is taken for unused.
+static void ReleaseIdlePoolBuffers(ULONGLONG now, ULONGLONG idle_ms, bool stale)
+{
+	std::vector<ResourcePool*> &pools = TrimmablePools();
+
+	// Backwards, as a pool that goes has the last take its place
+	for (size_t p = pools.size(); p-- > 0;) {
+		ResourcePool *pool = pools[p];
+		ID3D11Resource *keep = pool->held ? *pool->held : NULL;
+		bool left = false;
+
+		for (auto i = pool->cache.begin(); i != pool->cache.end();) {
+			ResourcePoolEntry &pooled = i->second;
+
+			if (!pooled.trimmable || !pooled.buffer_bytes) {
+				i++;
+				continue;
+			}
+			if (stale)
+				pooled.used_time = now;
+			if (pooled.resource == keep || pooled.used_time + idle_ms > now) {
+				left = true;
+				i++;
+			} else {
+				i = pool->release(i, PoolRelease::SWEPT);
+			}
+		}
+		if (!left)
+			ForgetTrimmablePool(pool);
 	}
 }
 
@@ -8843,6 +8910,7 @@ unsigned ReleaseIdleFileResources(ULONGLONG now, ULONGLONG idle_ms)
 	}
 	loaded_file_resources.resize(kept);
 	idle_copies_released += ReleaseIdleCopies(now, idle_ms, stale);
+	ReleaseIdlePoolBuffers(now, idle_ms, stale);
 	return released;
 }
 
@@ -16212,6 +16280,8 @@ void ResourceCopyOperation::CopyResourceToResource(
 	}
 
 	if (options & ResourceCopyOptions::COPY_MASK) {
+		// For ReleaseIdlePoolBuffers, which leaves what the copy has now
+		p_resource_pool->held = pp_cached_resource;
 		const bool resource_ready = RecreateCompatibleResource(&ini_line, &src, &dst, src_resource, pp_cached_resource, p_resource_pool, src_view, pp_cached_view,
 			state, options, stride, offset, format, &buf_src_size, &buf_dst_size);
 

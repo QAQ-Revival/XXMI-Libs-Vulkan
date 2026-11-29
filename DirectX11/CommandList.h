@@ -777,6 +777,12 @@ extern ResourceFilters resourceFilters;
 // a buffer for each for as long as the game runs. So the buffers of a pool
 // that a copy writes all of are let go of once no copy has asked for their
 // size for COPY_POOL_IDLE_MS, see trim().
+//
+// That is when the pool is asked for a size it does not have. A pool that is
+// no longer asked for anything, as that of a character who has left, would
+// keep what it had then for good: 363 buffers of 765 MB in one run. So the
+// pools with such buffers are looked through once a second as well, with the
+// unused resources of files, and by the same time (ReleaseIdlePoolBuffers).
 struct ResourcePoolEntry {
 	// NULL where the resource could not be made, which is not tried again
 	ID3D11Resource *resource;
@@ -795,19 +801,32 @@ struct ResourcePoolEntry {
 typedef unordered_map<uint32_t, ResourcePoolEntry> ResourcePoolCache;
 const ULONGLONG COPY_POOL_IDLE_MS = 2000;
 const size_t COPY_POOL_BUFFERS_MAX = 16;
+// Why a pool lets go of an entry, for copy_pool_stats
+enum class PoolRelease { OTHER, TRIMMED, SWEPT };
 class ResourcePool
 {
 public:
 	ResourcePoolCache cache;
 	// Which of the two counts of copy_pool_stats its buffers are in
 	bool of_custom_resource = false;
+	// Where whoever the pool belongs to keeps the resource it has of it now,
+	// the command's own or the custom resource's: set by the copy that asks.
+	// That one stays when ReleaseIdlePoolBuffers looks through the pool.
+	ID3D11Resource **held = nullptr;
+	// Where the pool is among those that have a buffer trim() may let go of,
+	// SIZE_MAX if it is not
+	size_t sweep_index = SIZE_MAX;
 
+	ResourcePool() {}
 	~ResourcePool();
+	// An entry is a reference, and the pool is in a list by its address
+	ResourcePool(const ResourcePool&) = delete;
+	ResourcePool& operator=(const ResourcePool&) = delete;
 
 	void emplace(uint32_t hash, ID3D11Resource *resource, ID3D11Device *device,
 			UINT buffer_bytes = 0, bool trimmable = false, ULONGLONG now = 0);
-	// Lets go of the entry. trimmed is for copy_pool_stats.
-	ResourcePoolCache::iterator release(ResourcePoolCache::iterator entry, bool trimmed = false);
+	// Lets go of the entry
+	ResourcePoolCache::iterator release(ResourcePoolCache::iterator entry, PoolRelease why = PoolRelease::OTHER);
 	void clear();
 	// Before a buffer is added: lets go of those no copy has asked for since
 	// COPY_POOL_IDLE_MS before now, and of the ones longest unused while
@@ -823,9 +842,9 @@ struct CopyPoolStats {
 	LONG buffers[2];
 	LONG64 buffer_bytes[2];
 	// Since the process started: buffers made for a size a pool had none
-	// of, and those trim() let go of
-	LONG made, trimmed;
-	LONG64 trimmed_bytes;
+	// of, those trim() let go of, and those ReleaseIdlePoolBuffers did
+	LONG made, trimmed, swept;
+	LONG64 trimmed_bytes, swept_bytes;
 };
 extern CopyPoolStats copy_pool_stats;
 
@@ -1023,7 +1042,8 @@ extern CustomResources customResources;
 // between its runs, counted in idle_copies_released: the next run copies all
 // of the source again, so only the making of the copy is saved by keeping it.
 // idle_copy_resources and idle_copy_bytes count the resources those commands
-// had kept.
+// had kept. And the buffers the pools of copies keep that no copy has asked
+// for in that time, see ResourcePoolEntry.
 unsigned ReleaseIdleFileResources(ULONGLONG now, ULONGLONG idle_ms);
 extern unsigned file_resources_loaded_again;
 extern unsigned idle_copies_released;

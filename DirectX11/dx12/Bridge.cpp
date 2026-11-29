@@ -1217,14 +1217,12 @@ static void evict_idle()
 const ULONGLONG SHARED_FILE_GRACE_MS = 10000;
 // Percent of the memory of the system in use
 const DWORD SYSTEM_MEMORY_LOAD_HIGH = 85;
-// What is evicted has gone to the memory of the system, where it would stay
-// for all of dx12_unload_idle_seconds, with the copies of meshes kept for a
-// Vulkan game's device there too
-const LONG64 UNLOAD_EVICTED_BYTES_HIGH = 2ll << 30;
 static LONG unloaded_resources;
 // For vk_perf.txt: the times unload_idle looked, one a second, and those it
 // found memory short
 static LONG unload_looks, unload_looks_short;
+// And how long the unused were kept for at the last look
+static ULONGLONG unload_idle_ms;
 
 static void unload_idle()
 {
@@ -1232,26 +1230,43 @@ static void unload_idle()
 	MEMORYSTATUSEX system = { sizeof(system) };
 	DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
 	ULONGLONG idle_ms;
+	UINT64 shared, used;
+	bool known;
 
 	if (!G->dx12_unload_idle || present_time - unloaded_time < EVICT_INTERVAL_MS)
 		return;
 	unloaded_time = present_time;
 	idle_ms = (ULONGLONG)G->dx12_unload_idle_seconds * 1000;
 	// Short is over dx12_unload_budget_percent of the budget, more evicted
-	// than UNLOAD_EVICTED_BYTES_HIGH, or the memory of the system nearly
-	// full. The use plus what was evicted against the share of the budget
-	// evict_idle goes by, as it was before, held nearly all the time at
-	// 3840x2160: the game alone took 59 to 81% of a budget that moves with
-	// the system, so some 2 GB of mods was enough, and a run with 1.9 to
-	// 3.9 GB of them let go of 1187 resources in its first minutes and read
-	// 249 back. 90% and 2 GB are set by those two runs and no more than that.
+	// than dx12_unload_evicted_percent of it, or the memory of the system
+	// nearly full. The use plus what was evicted against the share of the
+	// budget evict_idle goes by, as it was at first, held nearly all the
+	// time at 3840x2160: the game alone took 59 to 81% of a budget that
+	// moves with the system, so some 2 GB of mods was enough, and a run with
+	// 1.9 to 3.9 GB of them let go of 1187 resources in its first minutes
+	// and read 249 back. With 90% of the budget or 2 GB evicted, a later run
+	// with 2.0 to 5.3 GB evicted was short at nine looks of ten all the same
+	// and let go of 3099, so what is evicted is taken by the budget too: a
+	// quarter of the 15.2 GB of that run is 3.8 GB. Both numbers are from
+	// those few runs on one card and no more than that.
+	//
+	// A texture the game's Vulkan device reads where this device has it
+	// (make_shared_image) is in the use twice, once for each device, and in
+	// the memory of the GPU once, as a probe of one texture after another
+	// showed. So that much comes off the use here. evict_idle goes by the use
+	// as it is: whether the system holds a process to its budget by the one
+	// number or the other is not known.
 	unload_looks++;
-	if ((Dx12ShimProcessMemory(&memory) && memory.CurrentUsage > memory.Budget / 100 * G->dx12_unload_budget_percent)
-	    || dx12_memory.evicted_bytes > UNLOAD_EVICTED_BYTES_HIGH
+	known = Dx12ShimProcessMemory(&memory);
+	shared = VkModsSharedTextureBytes();
+	used = memory.CurrentUsage > shared ? memory.CurrentUsage - shared : 0;
+	if ((known && used > memory.Budget / 100 * G->dx12_unload_budget_percent)
+	    || (known && (UINT64)max(dx12_memory.evicted_bytes, 0ll) > memory.Budget / 100 * G->dx12_unload_evicted_percent)
 	    || (GlobalMemoryStatusEx(&system) && system.dwMemoryLoad >= SYSTEM_MEMORY_LOAD_HIGH)) {
 		unload_looks_short++;
 		idle_ms = min(idle_ms, (ULONGLONG)G->dx12_unload_pressure_seconds * 1000);
 	}
+	unload_idle_ms = idle_ms;
 	// A view the context remembers keeps its resource
 	if (dx12_shim && dx12_shim->hacker_context)
 		dx12_shim->hacker_context->ExpireUnusedShaderResourceViews();
@@ -1943,7 +1958,9 @@ static void perf_line()
 			"constant buffer %.0f; before submissions %.2f ms, %.1f waiting on the CPU and %.1f on the GPU; waiting for "
 			"the D3D12 device %.2f ms, %.2f times; list of mods executed %.1f times, %.2f ms; constants read %.2f ms, "
 			"%.0f KB; storage buffers %.2f ms, %.0f KB read, %.0f KB uploaded; the game's present calls %.2f ms. "
-			"GPU memory %llu of %llu MB, of mods %lld MB; mods evicted %ld (%lld MB), brought back %ld in %.1f ms; "
+			"GPU memory %llu of %llu MB (%llu MB of that is the textures the game's device reads where the D3D12 device has "
+			"them, which the system counts for each device: the memory they take is that much less), of mods %lld MB; "
+			"mods evicted %ld (%lld MB), brought back %ld in %.1f ms; "
 			"%ld MB of that evicted now; on the game's device %llu MB for textures of mods and %llu MB for their meshes; "
 			"%ld unused resources of files let go of, %u loaded again, %u copies kept by commands let go of "
 			"(%u resources, %llu MB); "
@@ -1975,7 +1992,8 @@ static void perf_line()
 			d.ticks[DX12_PERF_STORAGE] * ms, (now.storage_bytes - last.storage_bytes) * each / 1024,
 			(now.uploaded_bytes - last.uploaded_bytes) * each / 1024,
 			(now.game_present_ticks - last.game_present_ticks) * ms,
-			memory.CurrentUsage >> 20, memory.Budget >> 20, (dx12_memory.texture_bytes + dx12_memory.buffer_bytes) >> 20,
+			memory.CurrentUsage >> 20, memory.Budget >> 20, vk_shared_bytes >> 20,
+			(dx12_memory.texture_bytes + dx12_memory.buffer_bytes) >> 20,
 			evictions, eviction_bytes >> 20, restores, restore_ticks * 1000.0 / frequency.QuadPart,
 			(LONG)(dx12_memory.evicted_bytes >> 20), vk_textures >> 20, vk_buffers >> 20,
 			unloaded_resources, file_resources_loaded_again, idle_copies_released,
@@ -1991,13 +2009,17 @@ static void perf_line()
 			resources_gone - last_gone, (resources_gone_bytes - last_gone_bytes) >> 20, resource_kinds().c_str());
 
 		Dx12PerfNote("  Buffers that copies keep for the sizes they were asked for: %ld (%lld MB) by commands that copy to a slot "
-			"and %ld (%lld MB) by custom resources; since the last line %ld were made for a size none was kept for and "
-			"%ld (%lld MB) let go of, unused for %llu s or more than %zu to a command or resource",
+			"and %ld (%lld MB) by custom resources; since the last line %ld were made for a size none was kept for, "
+			"%ld (%lld MB) let go of when another size was asked for, unused for %llu s or more than %zu to a command or "
+			"resource, and %ld (%lld MB) let go of by the look once a second, which no copy had asked for in the time the "
+			"unused resources of files are kept (%llu s at the last look)",
 			copy_pool_stats.buffers[0], copy_pool_stats.buffer_bytes[0] >> 20,
 			copy_pool_stats.buffers[1], copy_pool_stats.buffer_bytes[1] >> 20,
 			copy_pool_stats.made - last_pools.made, copy_pool_stats.trimmed - last_pools.trimmed,
 			(copy_pool_stats.trimmed_bytes - last_pools.trimmed_bytes) >> 20,
-			COPY_POOL_IDLE_MS / 1000, COPY_POOL_BUFFERS_MAX);
+			COPY_POOL_IDLE_MS / 1000, COPY_POOL_BUFFERS_MAX,
+			copy_pool_stats.swept - last_pools.swept, (copy_pool_stats.swept_bytes - last_pools.swept_bytes) >> 20,
+			unload_idle_ms / 1000);
 
 		static UINT last_missed[5], last_unshared, last_shown_evicted, last_shown_stale;
 		static LONG last_waits;

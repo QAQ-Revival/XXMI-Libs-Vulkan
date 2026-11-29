@@ -154,6 +154,9 @@ void VkModsForgetDevice(VkDevice device);
 // shared_count and shared_bytes are of the textures it reads where the D3D12
 // device has them instead, which are in none of the blocks.
 void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_count, UINT64 *shared_bytes);
+// That shared_bytes alone, which any thread may ask for without the lock: one
+// number, as it was when another thread last changed it
+UINT64 VkModsSharedTextureBytes();
 // For vk_perf.txt, counted since the device was made: the times a draw was
 // left with the game's own texture where a mod had set one, by why (what it
 // set had no resource of the D3D12 device, no image could be made of it, the
