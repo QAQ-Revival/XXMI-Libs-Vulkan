@@ -1288,17 +1288,31 @@ HRESULT Dx12ShimCreateResource(const D3D12_RESOURCE_DESC *desc, ID3D12Resource *
 	D3D12_HEAP_PROPERTIES heap = {};
 	HRESULT hr;
 
-	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-	if (residency_device && SUCCEEDED(create_committed_default_resource(heap, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
-			desc, resource, timing))) {
-		hr = enqueue_make_resident(*resource, timing);
-		if (SUCCEEDED(hr))
-			return hr;
-		(*resource)->Release();
-		*resource = NULL;
-	}
+	// A texture the game's Vulkan device may be to draw with is made so that
+	// that device can have an image in the same memory (make_shared_image of
+	// vk/VkDrawPath.cpp) rather than a copy of it in memory of its own
+	const D3D12_HEAP_FLAGS shared = vk_mods_active && G->vk_share_textures
+		&& desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->DepthOrArraySize == 1
+		&& desc->SampleDesc.Count == 1 && !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+		? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE;
 
-	return create_committed_default_resource(heap, D3D12_HEAP_FLAG_NONE, desc, resource, timing);
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	hr = E_FAIL;
+	for (D3D12_HEAP_FLAGS flags : { shared, D3D12_HEAP_FLAG_NONE }) {
+		if (residency_device && SUCCEEDED(create_committed_default_resource(heap, flags | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+				desc, resource, timing))) {
+			hr = enqueue_make_resident(*resource, timing);
+			if (SUCCEEDED(hr))
+				return hr;
+			(*resource)->Release();
+			*resource = NULL;
+		}
+
+		hr = create_committed_default_resource(heap, flags, desc, resource, timing);
+		if (SUCCEEDED(hr) || !flags)
+			return hr;
+	}
+	return hr;
 }
 
 // Every use of an evicted resource is recorded after this and executed by a
@@ -1745,8 +1759,9 @@ static void perf_line()
 		ms = tick_ms / frames;
 		each = 1 / frames;
 		Dx12ShimProcessMemory(&memory);
-		UINT64 vk_textures, vk_buffers;
-		VkModsMemory(&vk_textures, &vk_buffers);
+		UINT64 vk_textures, vk_buffers, vk_shared_bytes;
+		UINT vk_shared;
+		VkModsMemory(&vk_textures, &vk_buffers, &vk_shared, &vk_shared_bytes);
 
 		Dx12PerfNote("%.1f frames a second of the game, %.1f presented by its Vulkan device and %.1f by the D3D12 swap chain. "
 			"For a frame: lock held %.2f ms in %.0f turns, waited for %.2f ms %.0f times; [Present] at the frame boundary "
@@ -1759,7 +1774,8 @@ static void perf_line()
 			"%.0f KB; storage buffers %.2f ms, %.0f KB read, %.0f KB uploaded; the game's present calls %.2f ms. "
 			"GPU memory %llu of %llu MB, of mods %lld MB; mods evicted %ld (%lld MB), brought back %ld in %.1f ms; "
 			"%ld MB of that evicted now; on the game's device %llu MB for textures of mods and %llu MB for their meshes; "
-			"%ld unused resources of files let go of, %u loaded again, %u copies kept by commands let go of",
+			"%ld unused resources of files let go of, %u loaded again, %u copies kept by commands let go of; "
+			"%u textures (%llu MB) read by the game's device where the D3D12 device has them",
 			numbered / seconds, game_frames / seconds, shown / seconds,
 			d.ticks[DX12_PERF_LOCK_HELD] * ms, d.count[DX12_PERF_LOCK_HELD] * each,
 			d.ticks[DX12_PERF_LOCK_WAIT] * ms, d.count[DX12_PERF_LOCK_WAIT] * each,
@@ -1788,7 +1804,8 @@ static void perf_line()
 			memory.CurrentUsage >> 20, memory.Budget >> 20, (dx12_memory.texture_bytes + dx12_memory.buffer_bytes) >> 20,
 			evictions, eviction_bytes >> 20, restores, restore_ticks * 1000.0 / frequency.QuadPart,
 			(LONG)(dx12_memory.evicted_bytes >> 20), vk_textures >> 20, vk_buffers >> 20,
-			unloaded_resources, file_resources_loaded_again, idle_copies_released);
+			unloaded_resources, file_resources_loaded_again, idle_copies_released,
+			vk_shared, vk_shared_bytes >> 20);
 
 		Dx12PerfNote("  Noting the variables at a frame boundary: %.2f ms for %zu global ones, %.2f ms for %zu local ones of "
 			"[Present], %.2f ms for %zu ini params, %.2f ms letting go of what was noted of %zu pools and %zu custom resources",

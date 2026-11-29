@@ -151,7 +151,9 @@ void VkModsForgetDevice(VkDevice device);
 // How much memory of the game's device the copies of the mods' textures and
 // meshes there have, by the blocks allocated for them. With the lock of
 // dx12/Bridge.h held.
-void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes);
+// shared_count and shared_bytes are of the textures it reads where the D3D12
+// device has them instead, which are in none of the blocks.
+void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_count, UINT64 *shared_bytes);
 // The device was made with the nullDescriptor of VK_EXT_robustness2: a texture
 // a patched shader is given and the mod has not set can be none
 void VkModsNullDescriptor(VkDevice device);

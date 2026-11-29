@@ -3384,6 +3384,18 @@ struct ModTexture {
 	UINT64 version;
 	// It has had contents before, which is the layout it is in
 	bool filled;
+	// Not an image with a copy of what the D3D12 resource holds but one in
+	// the memory of that resource itself, see make_shared_image: the
+	// resource, with a reference so that no other gets its address, and the
+	// memory as the game's device has it
+	ID3D12Resource *backing;
+	VkDeviceMemory shared_memory;
+	UINT64 shared_bytes;
+	// Nothing is shared, or not again: it could not be, or the mod writes
+	// the texture frame after frame
+	bool unshared;
+	// The frame what a shared one holds last changed, 0 if it has not
+	UINT changed_frame;
 };
 
 struct RetiredTexture {
@@ -3399,6 +3411,9 @@ struct Upload {
 	bool filled;
 	UINT mips, layers;
 	std::vector<VkBufferImageCopy> regions;
+	// The image is in the memory of the D3D12 resource, with what that
+	// holds: it only has to be given the layout the shaders read it in
+	bool shared;
 };
 
 struct UploadCommands {
@@ -3469,12 +3484,24 @@ static ImageBlock* place_image(const VkMemoryRequirements *needed, VkDeviceSize 
 	return NULL;
 }
 
+// Of the textures of mods the game's device reads where the D3D12 device has
+// them
+static UINT shared_textures;
+static UINT64 shared_texture_bytes;
+
 static void destroy_texture(const ModTexture *texture)
 {
 	if (texture->view)
 		api.DestroyImageView(mods_device, texture->view, NULL);
 	if (texture->image)
 		api.DestroyImage(mods_device, texture->image, NULL);
+	if (texture->shared_memory) {
+		api.FreeMemory(mods_device, texture->shared_memory, NULL);
+		shared_textures--;
+		shared_texture_bytes -= texture->shared_bytes;
+	}
+	if (texture->backing)
+		texture->backing->Release();
 	if (texture->block) {
 		texture->block->space.give_back(texture->block_offset, texture->block_bytes);
 		if (!texture->block->space.taken)
@@ -3497,8 +3524,10 @@ static void free_empty_image_blocks()
 	image_blocks.resize(kept);
 }
 
-void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes)
+void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_count, UINT64 *shared_bytes)
 {
+	*shared_count = shared_textures;
+	*shared_bytes = shared_texture_bytes;
 	*texture_bytes = *buffer_bytes = 0;
 	for (const ImageBlock *block : image_blocks)
 		*texture_bytes += block->size;
@@ -3591,6 +3620,156 @@ static bool make_image(ModTexture *texture, const D3D12_RESOURCE_DESC *desc, VkF
 
 	stats.textures_made++;
 	return true;
+}
+
+// Whether the game's device takes the memory of a D3D12 texture for an image
+// of this format
+static bool shared_format(VkFormat format)
+{
+	static PFN_vkGetPhysicalDeviceImageFormatProperties2 get_properties = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
+		GetProcAddress(VkLoaderModule(), "vkGetPhysicalDeviceImageFormatProperties2");
+	static std::unordered_map<int, bool> known;
+	VkPhysicalDeviceExternalImageFormatInfo external = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
+	VkPhysicalDeviceImageFormatInfo2 info = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &external };
+	VkExternalImageFormatProperties shared = { VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES };
+	VkImageFormatProperties2 properties = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &shared };
+
+	if (!get_properties || !mods_physical_device)
+		return false;
+	auto found = known.find((int)format);
+	if (found != known.end())
+		return found->second;
+
+	external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+	info.format = format;
+	info.type = VK_IMAGE_TYPE_2D;
+	info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+	return known[(int)format] = get_properties(mods_physical_device, &info, &properties) == VK_SUCCESS
+		&& (shared.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT);
+}
+
+// The image of a texture of a mod as make_image makes it, but in the memory
+// the D3D12 device has the texture in rather than in memory of its own that
+// the texture is copied to: the game's device then reads what the D3D12 device
+// wrote, and the texture is in the memory of the GPU once. For a texture made
+// with a shared heap (Dx12ShimCreateResource). False where that cannot be, and
+// the image is made the other way.
+static bool make_shared_image(ModTexture *texture, ShimResource *resource, const D3D12_RESOURCE_DESC *desc, VkFormat format,
+		const SpirvBinding *slot)
+{
+	const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT;
+	VkExternalMemoryImageCreateInfo external = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+	VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &external };
+	VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+	VkMemoryWin32HandlePropertiesKHR properties = { VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR };
+	VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+	VkImportMemoryWin32HandleInfoKHR import = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dedicated };
+	VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import };
+	D3D12_HEAP_PROPERTIES heap;
+	D3D12_HEAP_FLAGS heap_flags;
+	VkMemoryRequirements needed = {};
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	VkImageView view = VK_NULL_HANDLE;
+	VkImage image = VK_NULL_HANDLE;
+	HANDLE handle = NULL;
+	unsigned long index;
+	bool made = false;
+
+	// One layer, as the shader of the game samples it
+	if (!G->vk_share_textures || !handle_properties || !dx12_shim || resource->foreign || slot->dim != 1
+	    || desc->DepthOrArraySize != 1 || !shared_format(format))
+		return false;
+	if (FAILED(resource->resource->GetHeapProperties(&heap, &heap_flags)) || !(heap_flags & D3D12_HEAP_FLAG_SHARED))
+		return false;
+	if (FAILED(dx12_shim->device->CreateSharedHandle(resource->resource, NULL, GENERIC_ALL, NULL, &handle)))
+		return false;
+
+	external.handleTypes = type;
+	info.imageType = VK_IMAGE_TYPE_2D;
+	info.format = format;
+	info.extent.width = (uint32_t)desc->Width;
+	info.extent.height = desc->Height;
+	info.extent.depth = 1;
+	info.mipLevels = desc->MipLevels;
+	info.arrayLayers = 1;
+	info.samples = VK_SAMPLE_COUNT_1_BIT;
+	info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (api.CreateImage(mods_device, &info, NULL, &image) == VK_SUCCESS) {
+		api.GetImageMemoryRequirements(mods_device, image, &needed);
+		if (handle_properties(mods_device, type, handle, &properties) == VK_SUCCESS
+		    && _BitScanForward(&index, needed.memoryTypeBits & properties.memoryTypeBits)) {
+			dedicated.image = image;
+			import.handleType = type;
+			import.handle = handle;
+			allocate.allocationSize = needed.size;
+			allocate.memoryTypeIndex = index;
+			made = api.AllocateMemory(mods_device, &allocate, NULL, &memory) == VK_SUCCESS;
+			if (made && api.BindImageMemory(mods_device, image, memory, 0) != VK_SUCCESS)
+				made = false;
+		}
+		if (made) {
+			view_info.image = image;
+			view_info.viewType = slot->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+			view_info.format = format;
+			view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			view_info.subresourceRange.levelCount = info.mipLevels;
+			view_info.subresourceRange.layerCount = 1;
+			made = api.CreateImageView(mods_device, &view_info, NULL, &view) == VK_SUCCESS;
+		}
+		if (!made) {
+			api.DestroyImage(mods_device, image, NULL);
+			if (memory)
+				api.FreeMemory(mods_device, memory, NULL);
+		}
+	}
+	// The memory is the resource's, which the handle was only the name of
+	CloseHandle(handle);
+	if (!made)
+		return false;
+
+	texture->image = image;
+	texture->view = view;
+	texture->view_type = view_info.viewType;
+	texture->shared_memory = memory;
+	texture->shared_bytes = needed.size;
+	texture->backing = resource->resource;
+	texture->backing->AddRef();
+	shared_textures++;
+	shared_texture_bytes += needed.size;
+	return true;
+}
+
+// A shared image has what the D3D12 resource has without a copy, once the
+// list of the shim that writes the resource has been executed: the game's
+// submission waits for that list as it does for the copies to shared buffers
+// (finish_transfers). The image itself only needs its layout, the first time.
+static VkImageView show_shared(ModTexture *texture, ShimResource *resource, const D3D12_RESOURCE_DESC *desc)
+{
+	// So that what the engine has yet to write is written, and the resource
+	// is in the memory of the GPU
+	if (!Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COMMON))
+		return texture->filled ? texture->view : VK_NULL_HANDLE;
+
+	if (!texture->filled) {
+		Upload upload = {};
+
+		upload.image = texture->image;
+		upload.mips = desc->MipLevels;
+		upload.layers = 1;
+		upload.shared = true;
+		uploads.push_back(std::move(upload));
+	} else {
+		texture->changed_frame = max(mods_frame, 1u);
+	}
+	copies_pending = true;
+	transfers_pending = true;
+	texture->filled = true;
+	texture->version = resource->version;
+	return texture->view;
 }
 
 // Has a list of the shim copy what the resource holds to a shared buffer, which
@@ -3761,11 +3940,17 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 // texture, none if there cannot be one
 static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 {
+	// A shared texture written again within this many frames of the last
+	// time is one a mod writes as it goes. The game's draws of a frame would
+	// read what the D3D12 device writes for the next, as nothing orders the
+	// two queues, so it gets an image of its own that is filled in order.
+	const UINT SHARED_CHANGE_FRAMES = 30;
 	ShimResource *resource = view->resource;
 	D3D12_RESOURCE_DESC desc;
 	ModTexture *texture;
 	VkFormat format;
 	UINT64 copied;
+	bool make = false;
 
 	if (!resource->resource || queue_families.empty())
 		return VK_NULL_HANDLE;
@@ -3775,18 +3960,46 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 		texture = &found->second;
 		if (!texture->view)
 			return VK_NULL_HANDLE;
-		if (texture->filled && texture->version == resource->version && !resource->write_pending)
+		if (texture->backing && texture->backing != resource->resource) {
+			// The resource was given other memory (ShimRenameResource),
+			// and the image is of what it had before
+			retired_textures.push_back({ *texture, mods_frame });
+			*texture = {};
+			make = true;
+		} else if (texture->filled && texture->version == resource->version && !resource->write_pending) {
 			return texture->view;
+		} else if (texture->backing) {
+			if (!texture->changed_frame || texture->changed_frame == mods_frame
+			    || mods_frame - texture->changed_frame >= SHARED_CHANGE_FRAMES) {
+				desc = resource->resource->GetDesc();
+				return show_shared(texture, resource, &desc);
+			}
+			retired_textures.push_back({ *texture, mods_frame });
+			*texture = {};
+			texture->unshared = true;
+			make = true;
+		}
 	} else {
+		texture = &mod_textures[resource];
+		resource->mirrored = true;
+		make = true;
+	}
+
+	if (make) {
 		desc = resource->resource->GetDesc();
 		format = vk_texture_format(view->format);
 		if (!format)
 			format = vk_texture_format(desc.Format);
 
-		texture = &mod_textures[resource];
-		resource->mirrored = true;
-		if (resource->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || !format
-		    || !make_image(texture, &desc, format, slot)) {
+		if (resource->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || !format) {
+			*texture = {};
+			stats.textures_failed++;
+			return VK_NULL_HANDLE;
+		}
+		if (!texture->unshared && make_shared_image(texture, resource, &desc, format, slot))
+			return show_shared(texture, resource, &desc);
+		texture->unshared = true;
+		if (!make_image(texture, &desc, format, slot)) {
 			destroy_texture(texture);
 			*texture = {};
 			stats.textures_failed++;
@@ -3876,6 +4089,15 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 		barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		barrier.subresourceRange.levelCount = upload.mips;
 		barrier.subresourceRange.layerCount = upload.layers;
+		if (upload.shared) {
+			// What the D3D12 device wrote is there already, and stays
+			// through the change of layout
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+				0, NULL, 0, NULL, 1, &barrier);
+			continue;
+		}
 		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
 			0, NULL, 0, NULL, 1, &barrier);
 

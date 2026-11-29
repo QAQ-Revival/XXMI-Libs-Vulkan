@@ -534,6 +534,7 @@ struct Globals
 	bool vk_buffers_first;
 	bool vk_cache_patched_shaders;
 	bool vk_draw_bound;
+	bool vk_share_textures;
 	bool track_region_hashes;
 	DataCacheBindFlags cache_resource_data = (DataCacheBindFlags)0;
 	bool track_implicit_index_buffers;
@@ -819,6 +820,7 @@ struct Globals
 		vk_buffers_first(false),
 		vk_cache_patched_shaders(true),
 		vk_draw_bound(true),
+		vk_share_textures(true),
 		track_region_hashes(false),
 		track_implicit_index_buffers(false),
 		any_override_byte_width(false),
