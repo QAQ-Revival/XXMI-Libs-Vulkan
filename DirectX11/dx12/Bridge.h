@@ -196,8 +196,13 @@ void Dx12ShimBeforeSubmit(void (*callback)());
 // recorded, the fence is then still signalled anew if any resource is on its
 // way into the memory of the GPU, once it is there.
 void Dx12ShimSubmit(bool read_elsewhere = false);
-// Waits for the submitted work to finish or returns a failure HRESULT.
+// Waits for the submitted work to finish or returns a failure HRESULT. A wait
+// the queue is not known to get past is given up after a short time while
+// other threads are blocked on the lock.
 HRESULT Dx12ShimSubmitAndWait(bool read_elsewhere = false);
+// The same for the work submitted up to the fence value, with the lock held.
+// what names the wait in the spike log.
+HRESULT Dx12ShimWait(UINT64 value, const wchar_t *what);
 // The fence the queue signals after what was submitted, and the last value it
 // was told to. Shared where supported, for a Vulkan device to wait for.
 ID3D12Fence* Dx12ShimFence(UINT64 *signalled);

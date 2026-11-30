@@ -9,8 +9,9 @@
 //             [video] [planes=N] [streaming=N [streaming-count=K]] [buffers=N [buffer-count=K] [buffer-bytes=B]]
 //             [gpu-upload] [upload-queue=copy]
 //             [dxil] [no-srv] [rootconst] [debug] [threads=1] [rereach=K] [contend] [generated=N]
-//             [generated_thread=1] [interleave=1] [queue2=1] [markers=1]
+//             [generated_thread=1] [interleave=1] [queue2=1] [markers=1] [decay]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
+//             [direct-heap] [bundle | bundle-draws | bundle-initial]
 //             [scene=file [slot=vb0] [appear=N]]
 // Prints the median frame time of the frames after the first 300.
 //   dump=file.bmp  the last frame as a picture and its checksum
@@ -34,6 +35,12 @@
 //   upload-queue=copy  the copies of planes, streaming and buffers on a copy queue
 //   dxil           the game's shaders compiled to DXIL (dxcompiler.dll next to it)
 //   rootconst      root constants in the root signature
+//   direct-heap    the root signature 1.1 with CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+//                  which the shaders do not use
+//   bundle         the state of each mesh's draw set by a bundle the list
+//                  executes before the draw; bundle-draws: the draw in it too;
+//                  bundle-initial: the pipeline state given to the bundle's
+//                  Reset in place of a SetPipelineState in it
 //   threads=1      passes after the first recorded on a thread of their own
 //   generated=N    N more presents after each frame's, without draws, as frame
 //                  generation adds, from frame GENERATED_FROM on: the present
@@ -55,6 +62,7 @@
 //   test           the meshes and textures that Mods/test.ini looks for (check.sh)
 //   move, evict    with test: see move_test and evict_test below
 //   lowmip         with test: see lowmip_test below
+//   decay          the meshes' buffers left to D3D12's state decay, see decay below
 //   scene=file     the parts of real mods (cpu/dx12.sh); appear=N: a mod at a time
 //                  for N frames, CYCLES=N in the environment repeats them,
 //                  STEADY profiles the steady frames in place of the first ones
@@ -229,6 +237,11 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // first, and with match_lower_mip_textures those with the second.
 static bool lowmip_test;
 static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
+// decay: the vertex and index buffers of the meshes are left in COPY_DEST
+// after their upload, as a game that counts on D3D12 taking a buffer back to
+// COMMON once its list is executed: the draws promote them from there, and
+// the buffers written again later go from COMMON
+static bool decay;
 static BYTE test_vb[VERTICES * 12], test_other_vb[VERTICES * 12];
 static UINT test_texels[TEXTURE_SIZE * TEXTURE_SIZE];
 static const UINT RING_VBS = 30;
@@ -330,6 +343,10 @@ struct Frame {
 	ID3D12Resource *new_buffer_upload;
 	BYTE *new_buffer_data;
 	ID3D12CommandAllocator *copy_allocator;
+	// One a list, as the passes may be recorded on two threads
+	ID3D12CommandAllocator *bundle_allocators[2];
+	// By pass and mesh
+	std::vector<ID3D12GraphicsCommandList*> bundles;
 };
 static Frame frames[BACK_BUFFERS];
 // The textures of planes and streaming by the frame they were made in, kept
@@ -512,6 +529,8 @@ static bool root_constants;
 static bool root_signature_11;
 static bool root_signature_12;
 static bool root_signature_gap;
+static bool direct_heap;
+static bool bundle_state, bundle_draws, bundle_initial;
 static bool root_uav;
 static bool game_shader_uav;
 static bool game_shader_uav_space1;
@@ -949,6 +968,8 @@ static void create_pipelines()
 	signature.NumStaticSamplers = 1;
 	signature.pStaticSamplers = &sampler;
 	signature.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	if (direct_heap)
+		signature.Flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
 	if (root_signature_11) {
 		D3D12_DESCRIPTOR_RANGE1 ranges1[3] = {};
 		UINT range_count = root_signature_gap ? 2 : 1;
@@ -1173,13 +1194,15 @@ static void create_scene(UINT mesh_count)
 		for (j = 0; j < 3; j++) {
 			mesh->vb[j] = create_buffer(vb_bytes[j], D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
 			list->CopyBufferRegion(mesh->vb[j], 0, upload, offset, vb_bytes[j]);
-			transition(list, mesh->vb[j], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			if (!decay)
+				transition(list, mesh->vb[j], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			mesh->views[j] = { mesh->vb[j]->GetGPUVirtualAddress(), (UINT)vb_bytes[j], strides[j] };
 			offset += vb_bytes[j];
 		}
 		mesh->ib = create_buffer(ib_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
 		list->CopyBufferRegion(mesh->ib, 0, upload, offset, ib_bytes);
-		transition(list, mesh->ib, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+		if (!decay)
+			transition(list, mesh->ib, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 		mesh->index_view = { mesh->ib->GetGPUVirtualAddress(), (UINT)ib_bytes, DXGI_FORMAT_R16_UINT };
 		mesh->texture = i % TEXTURES;
 		at += per_mesh;
@@ -1552,6 +1575,10 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;
 		else if (!strcmp(argv[a], "rootsig12")) root_signature_11 = root_signature_12 = true;
 		else if (!strcmp(argv[a], "rootsig11-gap")) root_signature_11 = root_signature_gap = true;
+		else if (!strcmp(argv[a], "direct-heap")) root_signature_11 = direct_heap = true;
+		else if (!strcmp(argv[a], "bundle")) bundle_state = true;
+		else if (!strcmp(argv[a], "bundle-draws")) bundle_state = bundle_draws = true;
+		else if (!strcmp(argv[a], "bundle-initial")) bundle_state = bundle_initial = true;
 		else if (!strcmp(argv[a], "game-uav-root")) root_uav = true;
 		else if (!strcmp(argv[a], "game-shader-uav")) { root_uav = true; game_shader_uav = true; }
 		else if (!strcmp(argv[a], "game-shader-uav-space1")) { root_uav = true; game_shader_uav = game_shader_uav_space1 = true; }
@@ -1570,6 +1597,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "move")) move_test = true;
 		else if (!strcmp(argv[a], "side")) side_test = true;
 		else if (!strcmp(argv[a], "lowmip")) lowmip_test = true;
+		else if (!strcmp(argv[a], "decay")) decay = true;
 		else if (!strncmp(argv[a], "evictstop=", 10)) evict_stop = atoi(argv[a] + 10);
 		else if (!strncmp(argv[a], "appear=", 7)) appear_frames = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "rereach=", 8)) rereach = atoi(argv[a] + 8);
@@ -1748,6 +1776,10 @@ int main(int argc, char **argv)
 	for (i = 0; i < BACK_BUFFERS; i++) {
 		CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frames[i].allocators[0])));
 		CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frames[i].allocators[1])));
+		if (bundle_state) {
+			CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&frames[i].bundle_allocators[0])));
+			CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, IID_PPV_ARGS(&frames[i].bundle_allocators[1])));
+		}
 		frames[i].ring = create_buffer(RING_BYTES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
 		CHECK(frames[i].ring->Map(0, NULL, (void**)&frames[i].ring_data));
 		if (video) {
@@ -1915,6 +1947,11 @@ int main(int argc, char **argv)
 		ring_at = test ? 0 : (UINT64)(rng() % 4096) * 256;
 		CHECK(frame->allocators[0]->Reset());
 		CHECK(frame->allocators[1]->Reset());
+		if (bundle_state) {
+			CHECK(frame->bundle_allocators[0]->Reset());
+			CHECK(frame->bundle_allocators[1]->Reset());
+			frame->bundles.resize((size_t)passes * mesh_count);
+		}
 
 		for (i = 0; i < 2; i++) {
 			ID3D12GraphicsCommandList *list = lists[i];
@@ -2006,13 +2043,15 @@ int main(int argc, char **argv)
 
 			at = ring_alloc(frame, sizeof(test_vb), &data);
 			memcpy(data, test_vb, sizeof(test_vb));
-			transition(lists[0], meshes[TEST_B].vb[0], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+			transition(lists[0], meshes[TEST_B].vb[0], decay ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+				D3D12_RESOURCE_STATE_COPY_DEST);
 			lists[0]->CopyBufferRegion(meshes[TEST_B].vb[0], 0, frame->ring, at, sizeof(test_vb));
 			transition(lists[0], meshes[TEST_B].vb[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 
 			at = ring_alloc(frame, sizeof(test_other_vb), &data);
 			memcpy(data, test_other_vb, sizeof(test_other_vb));
-			transition(lists[0], meshes[TEST_C].vb[0], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+			transition(lists[0], meshes[TEST_C].vb[0], decay ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+				D3D12_RESOURCE_STATE_COPY_DEST);
 			lists[0]->CopyBufferRegion(meshes[TEST_C].vb[0], 0, frame->ring, at, sizeof(test_other_vb));
 			transition(lists[0], meshes[TEST_C].vb[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 
@@ -2304,7 +2343,8 @@ int main(int argc, char **argv)
 				}
 				if (f / 8 / ((mesh_count - plain + rereach - 1) / rereach) & 1)
 					std::swap(indices[0], indices[1]);
-				transition(lists[0], mesh->ib, D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+				transition(lists[0], mesh->ib, decay ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_INDEX_BUFFER,
+					D3D12_RESOURCE_STATE_COPY_DEST);
 				lists[0]->CopyBufferRegion(mesh->ib, 0, frame->ring, at, INDICES * 2);
 				transition(lists[0], mesh->ib, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 			}
@@ -2327,7 +2367,9 @@ int main(int argc, char **argv)
 		lists[0]->ClearRenderTargetView(target, clear, 0, NULL);
 
 		auto record_pass = [&](UINT pass) {
-			ID3D12GraphicsCommandList *list = lists[pass < first_list_passes ? 0 : 1];
+			UINT which = pass < first_list_passes ? 0 : 1;
+			ID3D12GraphicsCommandList *list = lists[which];
+			ID3D12PipelineState *pipeline = NULL;
 			UINT m;
 
 			list->OMSetRenderTargets(1, &target, FALSE, NULL);
@@ -2344,9 +2386,30 @@ int main(int argc, char **argv)
 				UINT t;
 
 				// A material per mesh: most draws come with a
-				// pipeline state other than the one before
-				if (m % 4 != 3)
-					list->SetPipelineState(pipelines[(m * 5 + pass) % PIPELINES]);
+				// pipeline state other than the one before. A
+				// bundle starts without one, so it is given the
+				// one before or, first in the pass, its own.
+				if (m % 4 != 3 || (bundle_state && !pipeline))
+					pipeline = pipelines[(m * 5 + pass) % PIPELINES];
+
+				// What sets the state of the draw: the list, or a
+				// bundle it executes
+				ID3D12GraphicsCommandList *state = list, *bundle = NULL;
+				if (bundle_state) {
+					ID3D12GraphicsCommandList *&slot = frame->bundles[(size_t)pass * mesh_count + m];
+					ID3D12PipelineState *initial = bundle_initial ? pipeline : NULL;
+					if (slot)
+						CHECK(slot->Reset(frame->bundle_allocators[which], initial));
+					else
+						CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, frame->bundle_allocators[which], initial, IID_PPV_ARGS(&slot)));
+					state = bundle = slot;
+					bundle->SetDescriptorHeaps(1, &gpu_heap);
+					bundle->SetGraphicsRootSignature(root_signature);
+					bundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				}
+
+				if (bundle ? !bundle_initial : m % 4 != 3)
+					state->SetPipelineState(pipeline);
 
 				// Positions a buffer uploaded this frame, or handed
 				// out from the upload buffer of the frame. Not a scene
@@ -2398,11 +2461,18 @@ int main(int argc, char **argv)
 					device->CreateUnorderedAccessView(game_uav_buffer, NULL, &empty, { dest.ptr + (SIZE_T)TABLE * view_size });
 				}
 
-				list->IASetVertexBuffers(0, 3, views);
-				list->IASetIndexBuffer(&mesh->index_view);
-				list->SetGraphicsRootConstantBufferView(0, frame->ring->GetGPUVirtualAddress() + at);
-				list->SetGraphicsRootDescriptorTable(1, table);
-				list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
+				state->IASetVertexBuffers(0, 3, views);
+				state->IASetIndexBuffer(&mesh->index_view);
+				state->SetGraphicsRootConstantBufferView(0, frame->ring->GetGPUVirtualAddress() + at);
+				state->SetGraphicsRootDescriptorTable(1, table);
+				if (bundle_draws)
+					bundle->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
+				if (bundle) {
+					CHECK(bundle->Close());
+					list->ExecuteBundle(bundle);
+				}
+				if (!bundle_draws)
+					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
 			}
 		};
 

@@ -22,6 +22,7 @@
 #include "ShimPipeline.h"
 #include "HashDump.h"
 #include "MergeCheck.h"
+#include "PresentPass.h"
 #include "PresentTimeline.h"
 #include "ResourceTracker.h"
 
@@ -236,6 +237,9 @@ static BOOL CALLBACK init_shim_lock(PINIT_ONCE once, PVOID parameter, PVOID *con
 	return TRUE;
 }
 
+// Threads blocked on the lock, see wait_for_value
+static volatile LONG shim_lock_waiters;
+
 void Dx12ShimLock()
 {
 	InitOnceExecuteOnce(&shim_lock_once, init_shim_lock, NULL, NULL);
@@ -243,12 +247,14 @@ void Dx12ShimLock()
 	if (!TryEnterCriticalSection(&shim_lock)) {
 		const UINT64 start = __rdtsc();
 
+		InterlockedIncrement(&shim_lock_waiters);
 		if (Profiling::Spike::threshold) {
 			Profiling::Spike::Scope spike(Profiling::Spike::LOCK_WAIT, L"the D3D12 shim's");
 			EnterCriticalSection(&shim_lock);
 		} else {
 			EnterCriticalSection(&shim_lock);
 		}
+		InterlockedDecrement(&shim_lock_waiters);
 		dx12_perf.ticks[DX12_PERF_LOCK_WAIT] += __rdtsc() - start;
 		dx12_perf.count[DX12_PERF_LOCK_WAIT]++;
 	}
@@ -821,6 +827,16 @@ static bool prepare_transition(ShimResource *resource, bool write, bool overwrit
 {
 	if (resource->present_queue && resource->present_queue != shim.queue)
 		return false;
+	// Outside the present pass the game may have the buffer in any state,
+	// and nothing puts back what we leave it in before it is presented
+	if (resource->present_queue && !Dx12ShimPresentBufferUsable(resource)) {
+		static bool reported;
+		if (!reported) {
+			reported = true;
+			Dx12LogInfo("*** On D3D12 only the [Present] command lists can use a swap chain buffer, and only the one being presented; other uses are ignored\n");
+		}
+		return false;
+	}
 	if (!resource->resource || !Dx12ShimUseResource(resource)
 	    || (!resource->deferred_writes.empty() && !ShimApplyDeferredWrites(resource))
 	    || (resource->write_pending && !ShimFlushWrite(resource))) {
@@ -2826,6 +2842,88 @@ bool Dx12ShimSubmissionDiscarded(UINT64 value)
 	return std::find(discarded.begin(), discarded.end(), value) != discarded.end();
 }
 
+// A wait the queue is not known to get past with what the queues were handed
+// (Dx12QueueCanWait) is given up after this long with threads blocked on the
+// lock: the signal it is behind may be one of theirs to hand. Without them
+// it is a fence signalled where that is not seen, as by the CPU, and waited
+// for as any other.
+const DWORD UNREACHABLE_WAIT_MS = 100;
+const DWORD UNREACHABLE_SLICE_MS = 10;
+
+// With the lock held: waits for the fence of the shim to reach value, for up
+// to 10 s, see UNREACHABLE_WAIT_MS
+static HRESULT wait_for_value(UINT64 value, DWORD unreachable_ms, const wchar_t *what)
+{
+	static ULONGLONG last_logged;
+	static unsigned given_up;
+	char why[512] = "";
+	bool early = false;
+	HRESULT hr;
+
+	UINT64 completed = fence->GetCompletedValue();
+	if (completed == UINT64_MAX)
+		return DXGI_ERROR_DEVICE_REMOVED;
+	if (completed >= value)
+		return S_OK;
+
+	bool reachable = Dx12QueueCanWait(NULL, fence, value);
+	Profiling::Spike::Scope spike(Profiling::Spike::DX12_GPU_WAIT, what);
+	Dx12PerfScope perf(DX12_PERF_GPU_WAIT);
+	Dx12ShimDoing doing(residency_wait_fence == value
+		? "waiting for the GPU to have a resource of a mod back in its memory, which nothing was recorded for"
+		: "waiting for the GPU to reach the fence of the D3D12 shim");
+
+	hr = fence->SetEventOnCompletion(value, fence_event);
+	if (SUCCEEDED(hr)) {
+		const ULONGLONG deadline = GetTickCount64() + 10000;
+		DWORD remaining = 10000, stuck = 0;
+		for (;;) {
+			DWORD slice = reachable ? remaining : min(remaining, UNREACHABLE_SLICE_MS);
+			DWORD result = WaitForSingleObject(fence_event, slice);
+			if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT) {
+				hr = HRESULT_FROM_WIN32(GetLastError());
+				break;
+			}
+
+			// A registration from an earlier timed-out wait can still signal this event.
+			if (fence->GetCompletedValue() >= value)
+				break;
+			ULONGLONG now = GetTickCount64();
+			if (now >= deadline)
+				break;
+			remaining = (DWORD)(deadline - now);
+			if (result == WAIT_TIMEOUT && !reachable && !(reachable = Dx12QueueCanWait(NULL, fence, value))
+			    && shim_lock_waiters && (stuck += slice) >= unreachable_ms) {
+				given_up++;
+				early = true;
+				if (GetTickCount64() - last_logged >= 10000) {
+					Dx12QueueCanWait(NULL, fence, value, why, sizeof(why));
+					Dx12LogInfo("*** Gave up waiting %u times for the shim queue with threads waiting for its lock, "
+						"which it may be behind: %s\n", given_up, why);
+					Dx12EventNote("*** Gave up waiting for the GPU %u times, each after %lu ms with the lock of the D3D12 shim "
+						"and threads waiting for that lock, which its queue may be behind: %s", given_up, unreachable_ms, why);
+					last_logged = GetTickCount64();
+					given_up = 0;
+				}
+				break;
+			}
+		}
+	}
+	completed = fence->GetCompletedValue();
+	if (completed == UINT64_MAX || (FAILED(hr) && FAILED(shim.device->GetDeviceRemovedReason())))
+		return DXGI_ERROR_DEVICE_REMOVED;
+	if (completed >= value)
+		return S_OK;
+	if (SUCCEEDED(hr))
+		hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+	if (!early) {
+		Dx12EventNote("*** Gave up waiting for the GPU, which the thread with the lock of the D3D12 shim did for 10 s unless the wait "
+			"itself failed (0x%x): its fence has reached %llu of the %llu waited for, with %llu signalled",
+			hr, completed, value, fence_signalled);
+	}
+	return hr;
+}
+
 // An allocator of the pool the GPU is done with, reset
 static size_t free_allocator(std::vector<Allocator> *pool)
 {
@@ -2839,13 +2937,26 @@ static size_t free_allocator(std::vector<Allocator> *pool)
 	}
 	if (i == pool->size()) {
 		allocator.fence = 0;
-		// Recording to the allocator of an executing list is not an
-		// option, so there is nothing to fall back to
-		if (FAILED(shim.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.allocator)))) {
-			Dx12LogInfo("*** Failed to create a command allocator\n");
-			DoubleBeepExit();
+		HRESULT hr = shim.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.allocator));
+		if (SUCCEEDED(hr)) {
+			pool->push_back(allocator);
+		} else {
+			// Recording to the allocator of an executing list is not an
+			// option: the one the GPU gets to first is waited for. All
+			// of them were submitted: the list that records to this pool
+			// is not open.
+			Dx12LogInfo("*** Failed to create a command allocator (0x%x), waiting for the GPU to finish with one\n", hr);
+			size_t oldest = 0;
+			for (i = 1; i < pool->size(); i++) {
+				if ((*pool)[i].fence < (*pool)[oldest].fence)
+					oldest = i;
+			}
+			if (pool->empty() || FAILED(hr = wait_for_value((*pool)[oldest].fence, 10000, L"for a command allocator to be free"))) {
+				Dx12LogInfo("*** No command allocator to record to (0x%x)\n", hr);
+				return SIZE_MAX;
+			}
+			i = oldest;
 		}
-		pool->push_back(allocator);
 	}
 	(*pool)[i].allocator->Reset();
 	return i;
@@ -2858,6 +2969,9 @@ ID3D12GraphicsCommandList* Dx12ShimList()
 		return shim_list;
 
 	current_allocator = free_allocator(&allocators);
+	// Every caller records to the list it is given
+	if (current_allocator == SIZE_MAX)
+		DoubleBeepExit();
 	shim_list->Reset(allocators[current_allocator].allocator, NULL);
 	list_open = true;
 	bound_view_heap = NULL;
@@ -2873,6 +2987,8 @@ ID3D12GraphicsCommandList* Dx12ShimEarlyList()
 	// Which is what submits it
 	Dx12ShimList();
 	current_early_allocator = free_allocator(&early_allocators);
+	if (current_early_allocator == SIZE_MAX)
+		return NULL;
 	if (early_list) {
 		early_list->Reset(early_allocators[current_early_allocator].allocator, NULL);
 	} else if (FAILED(shim.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -3015,47 +3131,21 @@ HRESULT Dx12ShimSubmitAndWait(bool read_elsewhere)
 		return S_OK;
 
 	HRESULT hr = last_shim_signal < fence_signalled ? signal_shim_queue(fence_signalled) : S_OK;
-	if (SUCCEEDED(hr)) {
-		Profiling::Spike::Scope spike(Profiling::Spike::DX12_GPU_WAIT, L"for a mod to read back or a swap chain to resize");
-		Dx12PerfScope perf(DX12_PERF_GPU_WAIT);
-		Dx12ShimDoing doing(residency_wait_fence == fence_signalled
-			? "waiting for the GPU to have a resource of a mod back in its memory, which nothing was recorded for"
-			: "waiting for the GPU to reach the fence of the D3D12 shim");
-
-		hr = fence->SetEventOnCompletion(fence_signalled, fence_event);
-		if (SUCCEEDED(hr)) {
-			const ULONGLONG deadline = GetTickCount64() + 10000;
-			DWORD remaining = 10000;
-			for (;;) {
-				DWORD result = WaitForSingleObject(fence_event, remaining);
-				if (result != WAIT_OBJECT_0) {
-					hr = HRESULT_FROM_WIN32(result == WAIT_FAILED ? GetLastError() : ERROR_TIMEOUT);
-					break;
-				}
-
-				// A registration from an earlier timed-out wait can still signal this event.
-				if (fence->GetCompletedValue() >= fence_signalled)
-					break;
-				ULONGLONG now = GetTickCount64();
-				if (now >= deadline)
-					break;
-				remaining = (DWORD)(deadline - now);
-			}
-		}
-	}
-	completed = fence->GetCompletedValue();
+	if (SUCCEEDED(hr))
+		hr = wait_for_value(fence_signalled, UNREACHABLE_WAIT_MS, L"for a mod to read back or a swap chain to resize");
+	else if (fence->GetCompletedValue() == UINT64_MAX || FAILED(shim.device->GetDeviceRemovedReason()))
+		hr = DXGI_ERROR_DEVICE_REMOVED;
 	residency_wait_over();
 	release_retired();
-	if (completed == UINT64_MAX || (FAILED(hr) && FAILED(shim.device->GetDeviceRemovedReason())))
-		return DXGI_ERROR_DEVICE_REMOVED;
-	if (completed >= fence_signalled)
-		return S_OK;
-	if (SUCCEEDED(hr))
-		hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+	if (SUCCEEDED(hr) || hr == DXGI_ERROR_DEVICE_REMOVED)
+		return hr;
 	Dx12LogInfo("*** Gave up waiting for the GPU to reach fence value %llu (0x%x)\n", fence_signalled, hr);
-	Dx12EventNote("*** Gave up waiting for the GPU, which the thread with the lock of the D3D12 shim did for 10 s unless the wait "
-		"itself failed (0x%x): its fence has reached %llu of the %llu signalled", hr, completed, fence_signalled);
 	return hr;
+}
+
+HRESULT Dx12ShimWait(UINT64 value, const wchar_t *what)
+{
+	return wait_for_value(min(value, fence_signalled), UNREACHABLE_WAIT_MS, what);
 }
 
 ID3D12Fence* Dx12ShimFence(UINT64 *signalled)

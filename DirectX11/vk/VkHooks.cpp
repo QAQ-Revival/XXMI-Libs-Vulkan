@@ -54,7 +54,9 @@
 	X(CmdFillBuffer) \
 	X(CmdBindPipeline) \
 	X(CmdBindVertexBuffers) \
+	X(CmdBindVertexBuffers2) \
 	X(CmdBindIndexBuffer) \
+	X(CmdBindIndexBuffer2KHR) \
 	X(CreateDescriptorSetLayout) \
 	X(DestroyDescriptorSetLayout) \
 	X(AllocateDescriptorSets) \
@@ -62,6 +64,12 @@
 	X(CreateDescriptorUpdateTemplate) \
 	X(UpdateDescriptorSetWithTemplate) \
 	X(CmdBindDescriptorSets) \
+	X(CmdBindDescriptorSets2KHR) \
+	X(CmdPushDescriptorSetKHR) \
+	X(CmdPushDescriptorSetWithTemplateKHR) \
+	X(CmdPushDescriptorSet2KHR) \
+	X(CmdPushDescriptorSetWithTemplate2KHR) \
+	X(CmdBindShadersEXT) \
 	X(QueueSubmit) \
 	X(QueueSubmit2) \
 	X(CmdDraw) \
@@ -693,6 +701,37 @@ static void VKAPI_CALL Hooked_vkCmdBindIndexBuffer(VkCommandBuffer cmd, VkBuffer
 	next_CmdBindIndexBuffer(cmd)(cmd, buffer, offset, type);
 }
 
+static void VKAPI_CALL Hooked_vkCmdBindVertexBuffers2(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+		const VkBuffer *buffers, const VkDeviceSize *offsets, const VkDeviceSize *sizes, const VkDeviceSize *strides)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_dump_active)
+			VkDumpBindVertexBuffers(cmd, first, count, buffers, offsets);
+		// Bound again with vkCmdBindVertexBuffers after the draws of mods,
+		// which leaves the strides as they are and binds the rest of each
+		// buffer from the offset on
+		if (vk_mods_active)
+			VkModsBindVertexBuffers(cmd, first, count, buffers, offsets);
+	}
+	next_CmdBindVertexBuffers2(cmd)(cmd, first, count, buffers, offsets, sizes, strides);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBindIndexBuffer2KHR(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
+		VkIndexType type)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_dump_active)
+			VkDumpBindIndexBuffer(cmd, buffer, offset, type);
+		if (vk_mods_active)
+			VkModsBindIndexBuffer(cmd, buffer, offset, type);
+	}
+	next_CmdBindIndexBuffer2KHR(cmd)(cmd, buffer, offset, size, type);
+}
+
 static VkResult VKAPI_CALL Hooked_vkCreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkDescriptorSetLayout *layout)
 {
@@ -776,6 +815,78 @@ static void VKAPI_CALL Hooked_vkCmdBindDescriptorSets(VkCommandBuffer cmd, VkPip
 			VkModsBindDescriptorSets(cmd, bind_point, layout, first, count, sets, dynamic_count, dynamic_offsets);
 	}
 	next_CmdBindDescriptorSets(cmd)(cmd, bind_point, layout, first, count, sets, dynamic_count, dynamic_offsets);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBindDescriptorSets2KHR(VkCommandBuffer cmd, const VkBindDescriptorSetsInfoKHR *info)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_mods_active && info && (info->stageFlags & VK_MODS_GRAPHICS_STAGES)) {
+			VkModsBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, info->layout, info->firstSet,
+				info->descriptorSetCount, info->pDescriptorSets, info->dynamicOffsetCount, info->pDynamicOffsets);
+		}
+	}
+	next_CmdBindDescriptorSets2KHR(cmd)(cmd, info);
+}
+
+static void VKAPI_CALL Hooked_vkCmdPushDescriptorSetKHR(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout,
+		uint32_t set, uint32_t write_count, const VkWriteDescriptorSet *writes)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_mods_active && bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+			VkModsPushDescriptors(cmd, layout, set);
+	}
+	next_CmdPushDescriptorSetKHR(cmd)(cmd, bind_point, layout, set, write_count, writes);
+}
+
+static void VKAPI_CALL Hooked_vkCmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer cmd, VkDescriptorUpdateTemplate update_template,
+		VkPipelineLayout layout, uint32_t set, const void *data)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_mods_active)
+			VkModsPushDescriptorsWithTemplate(cmd, update_template, layout, set);
+	}
+	next_CmdPushDescriptorSetWithTemplateKHR(cmd)(cmd, update_template, layout, set, data);
+}
+
+static void VKAPI_CALL Hooked_vkCmdPushDescriptorSet2KHR(VkCommandBuffer cmd, const VkPushDescriptorSetInfoKHR *info)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_mods_active && info && (info->stageFlags & VK_MODS_GRAPHICS_STAGES))
+			VkModsPushDescriptors(cmd, info->layout, info->set);
+	}
+	next_CmdPushDescriptorSet2KHR(cmd)(cmd, info);
+}
+
+static void VKAPI_CALL Hooked_vkCmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer cmd,
+		const VkPushDescriptorSetWithTemplateInfoKHR *info)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_mods_active && info)
+			VkModsPushDescriptorsWithTemplate(cmd, info->descriptorUpdateTemplate, info->layout, info->set);
+	}
+	next_CmdPushDescriptorSetWithTemplate2KHR(cmd)(cmd, info);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBindShadersEXT(VkCommandBuffer cmd, uint32_t count, const VkShaderStageFlagBits *stages,
+		const VkShaderEXT *shaders)
+{
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_RECORD);
+
+		if (vk_mods_active)
+			VkModsBindShaders(cmd, count, stages);
+	}
+	next_CmdBindShadersEXT(cmd)(cmd, count, stages, shaders);
 }
 
 static void VKAPI_CALL Hooked_vkCmdDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance)
@@ -907,7 +1018,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	VkD3D12FenceSubmitInfoKHR fences = { VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR };
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	VkSubmitInfo waiting;
-	UINT64 value = 0;
+	UINT64 value = 0, needed = 0;
 	unsigned shown = 0, render_draws = 0, draws;
 	bool signals_present = false;
 	uint32_t i, j;
@@ -920,7 +1031,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 			signals_present |= submits[i].signalSemaphoreCount != 0;
 			for (j = 0; j < submits[i].commandBufferCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBuffers[j]);
-				draws = VkModsCommandsShown(submits[i].pCommandBuffers[j], render_draws);
+				draws = VkModsCommandsShown(submits[i].pCommandBuffers[j], render_draws, needed);
 				if (draws)
 					shown_cmds.push_back(submits[i].pCommandBuffers[j]);
 				shown += draws;
@@ -933,7 +1044,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 		// For vk_perf.txt: why the thread may have to wait in place of the GPU
 		if (shown && !can_wait)
 			InterlockedIncrement64(count != 1 ? &dx12_perf.submit_many : &dx12_perf.submit_valued);
-		semaphore = VkModsBeforeSubmit(queue, can_wait ? &value : NULL, !!shown);
+		semaphore = VkModsBeforeSubmit(queue, can_wait ? &value : NULL, !!shown, needed);
 	}
 	const VkSubmitInfo *driver_submits = submits;
 	if (semaphore) {
@@ -973,6 +1084,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	static thread_local std::vector<VkCommandBuffer> shown_cmds;
 	VkFrameEvent event = { "submit2", queue, 0, fence != VK_NULL_HANDLE, true, false, count };
 	unsigned draws, render_draws = 0;
+	UINT64 needed = 0;
 	bool signals_present = false;
 	uint32_t i, j;
 	VkResult result;
@@ -984,7 +1096,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 			signals_present |= submits[i].signalSemaphoreInfoCount != 0;
 			for (j = 0; j < submits[i].commandBufferInfoCount; j++) {
 				VkModsIndexWritesSubmitting(submits[i].pCommandBufferInfos[j].commandBuffer);
-				draws = VkModsCommandsShown(submits[i].pCommandBufferInfos[j].commandBuffer, render_draws);
+				draws = VkModsCommandsShown(submits[i].pCommandBufferInfos[j].commandBuffer, render_draws, needed);
 				if (draws)
 					shown_cmds.push_back(submits[i].pCommandBufferInfos[j].commandBuffer);
 				event.shown += draws;
@@ -1005,7 +1117,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	if (vk_mods_active) {
 		if (event.shown)
 			InterlockedIncrement64(&dx12_perf.submit2_unchained);
-		VkModsBeforeSubmit(queue, NULL, !!event.shown);
+		VkModsBeforeSubmit(queue, NULL, !!event.shown, needed);
 	}
 	submits = VkGpuTimingSubmit2(queue, count, submits);
 	{
@@ -1130,6 +1242,14 @@ static ExportHook device_export_hooks[] = {
 	// The Vulkan 1.4 names, which a loader that new exports
 	{ "vkMapMemory2", (void**)&exports.MapMemory2KHR, (void*)Hooked_vkMapMemory2KHR },
 	{ "vkUnmapMemory2", (void**)&exports.UnmapMemory2KHR, (void*)Hooked_vkUnmapMemory2KHR },
+	{ "vkCmdBindIndexBuffer2", (void**)&exports.CmdBindIndexBuffer2KHR, (void*)Hooked_vkCmdBindIndexBuffer2KHR },
+	{ "vkCmdBindDescriptorSets2", (void**)&exports.CmdBindDescriptorSets2KHR, (void*)Hooked_vkCmdBindDescriptorSets2KHR },
+	{ "vkCmdPushDescriptorSet", (void**)&exports.CmdPushDescriptorSetKHR, (void*)Hooked_vkCmdPushDescriptorSetKHR },
+	{ "vkCmdPushDescriptorSetWithTemplate", (void**)&exports.CmdPushDescriptorSetWithTemplateKHR,
+		(void*)Hooked_vkCmdPushDescriptorSetWithTemplateKHR },
+	{ "vkCmdPushDescriptorSet2", (void**)&exports.CmdPushDescriptorSet2KHR, (void*)Hooked_vkCmdPushDescriptorSet2KHR },
+	{ "vkCmdPushDescriptorSetWithTemplate2", (void**)&exports.CmdPushDescriptorSetWithTemplate2KHR,
+		(void*)Hooked_vkCmdPushDescriptorSetWithTemplate2KHR },
 };
 static bool device_exports_wanted;
 
@@ -1324,6 +1444,17 @@ static void hook_device_exports()
 	FreeLibrary(vulkan);
 }
 
+// What the device has by the name, or the hooked export where that is what
+// it answers with, as calling that would lead back to the hook
+static PFN_vkVoidFunction by_core_name(PFN_vkGetDeviceProcAddr get, VkDevice device, HINSTANCE vulkan, const char *name, void *exported)
+{
+	PFN_vkVoidFunction found = get(device, name);
+
+	if (exported && (void*)found == NktHookLibHelpers::GetProcedureAddress(vulkan, name))
+		return (PFN_vkVoidFunction)exported;
+	return found;
+}
+
 static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore)
 {
 	HINSTANCE vulkan = VkLoaderModule();
@@ -1361,6 +1492,27 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		next.CmdCopyBuffer2 = (PFN_vkCmdCopyBuffer2)get(device, "vkCmdCopyBuffer2KHR");
 	if (!next.CmdCopyImage2)
 		next.CmdCopyImage2 = (PFN_vkCmdCopyImage2)get(device, "vkCmdCopyImage2KHR");
+	if (!next.CmdBindVertexBuffers2)
+		next.CmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)get(device, "vkCmdBindVertexBuffers2EXT");
+	// And these by their Vulkan 1.4 names
+	if (!next.CmdBindIndexBuffer2KHR)
+		next.CmdBindIndexBuffer2KHR = (PFN_vkCmdBindIndexBuffer2KHR)by_core_name(get, device, vulkan,
+			"vkCmdBindIndexBuffer2", (void*)exports.CmdBindIndexBuffer2KHR);
+	if (!next.CmdBindDescriptorSets2KHR)
+		next.CmdBindDescriptorSets2KHR = (PFN_vkCmdBindDescriptorSets2KHR)by_core_name(get, device, vulkan,
+			"vkCmdBindDescriptorSets2", (void*)exports.CmdBindDescriptorSets2KHR);
+	if (!next.CmdPushDescriptorSetKHR)
+		next.CmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)by_core_name(get, device, vulkan,
+			"vkCmdPushDescriptorSet", (void*)exports.CmdPushDescriptorSetKHR);
+	if (!next.CmdPushDescriptorSetWithTemplateKHR)
+		next.CmdPushDescriptorSetWithTemplateKHR = (PFN_vkCmdPushDescriptorSetWithTemplateKHR)by_core_name(get, device, vulkan,
+			"vkCmdPushDescriptorSetWithTemplate", (void*)exports.CmdPushDescriptorSetWithTemplateKHR);
+	if (!next.CmdPushDescriptorSet2KHR)
+		next.CmdPushDescriptorSet2KHR = (PFN_vkCmdPushDescriptorSet2KHR)by_core_name(get, device, vulkan,
+			"vkCmdPushDescriptorSet2", (void*)exports.CmdPushDescriptorSet2KHR);
+	if (!next.CmdPushDescriptorSetWithTemplate2KHR)
+		next.CmdPushDescriptorSetWithTemplate2KHR = (PFN_vkCmdPushDescriptorSetWithTemplate2KHR)by_core_name(get, device, vulkan,
+			"vkCmdPushDescriptorSetWithTemplate2", (void*)exports.CmdPushDescriptorSetWithTemplate2KHR);
 	// Before Vulkan 1.2
 	if (!next.CmdDrawIndirectCount)
 		next.CmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)get(device, "vkCmdDrawIndirectCountKHR");
@@ -1891,6 +2043,8 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 		return (PFN_vkVoidFunction)Hooked_vkCmdCopyBuffer2;
 	if (!strcmp(name, "vkCmdCopyImage2KHR") && dispatch->next.CmdCopyImage2)
 		return (PFN_vkVoidFunction)Hooked_vkCmdCopyImage2;
+	if (!strcmp(name, "vkCmdBindVertexBuffers2EXT") && dispatch->next.CmdBindVertexBuffers2)
+		return (PFN_vkVoidFunction)Hooked_vkCmdBindVertexBuffers2;
 	if (!strcmp(name, "vkCreateDescriptorUpdateTemplateKHR") && dispatch->next.CreateDescriptorUpdateTemplate)
 		return (PFN_vkVoidFunction)Hooked_vkCreateDescriptorUpdateTemplate;
 	if (!strcmp(name, "vkUpdateDescriptorSetWithTemplateKHR") && dispatch->next.UpdateDescriptorSetWithTemplate)
@@ -1909,6 +2063,18 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 		return (PFN_vkVoidFunction)Hooked_vkMapMemory2KHR;
 	if (!strcmp(name, "vkUnmapMemory2") && dispatch->next.UnmapMemory2KHR && real)
 		return (PFN_vkVoidFunction)Hooked_vkUnmapMemory2KHR;
+	if (!strcmp(name, "vkCmdBindIndexBuffer2") && dispatch->next.CmdBindIndexBuffer2KHR)
+		return (PFN_vkVoidFunction)Hooked_vkCmdBindIndexBuffer2KHR;
+	if (!strcmp(name, "vkCmdBindDescriptorSets2") && dispatch->next.CmdBindDescriptorSets2KHR)
+		return (PFN_vkVoidFunction)Hooked_vkCmdBindDescriptorSets2KHR;
+	if (!strcmp(name, "vkCmdPushDescriptorSet") && dispatch->next.CmdPushDescriptorSetKHR)
+		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetKHR;
+	if (!strcmp(name, "vkCmdPushDescriptorSetWithTemplate") && dispatch->next.CmdPushDescriptorSetWithTemplateKHR)
+		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetWithTemplateKHR;
+	if (!strcmp(name, "vkCmdPushDescriptorSet2") && dispatch->next.CmdPushDescriptorSet2KHR)
+		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSet2KHR;
+	if (!strcmp(name, "vkCmdPushDescriptorSetWithTemplate2") && dispatch->next.CmdPushDescriptorSetWithTemplate2KHR)
+		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetWithTemplate2KHR;
 
 	return real;
 }

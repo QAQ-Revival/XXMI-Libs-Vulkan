@@ -79,7 +79,12 @@
 //     is the game's buffer.
 //
 // Not yet: shaders of its own for a draw to the targets of the game, vertex
-// buffers the game fills on the GPU, indirect draws, dispatches.
+// buffers the game fills on the GPU, indirect draws, dispatches. Draws with
+// shader objects (VK_EXT_shader_object) or descriptor buffers
+// (VK_EXT_descriptor_buffer) are not shown to the engine, nor are sets of push
+// descriptors a mod could set a buffer or texture in. A pipeline linked from
+// graphics pipeline libraries has the shaders of its libraries, but no
+// variants with other vertex bindings.
 
 // Set once a device has been taken on, for the hooks to tell whether to
 // report here
@@ -251,6 +256,15 @@ void VkModsUpdateTemplate(VkDescriptorUpdateTemplate update_template, const VkDe
 void VkModsSetUpdatedWithTemplate(VkDescriptorSet set, VkDescriptorUpdateTemplate update_template, const void *data);
 void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipelineLayout layout, uint32_t first,
 		uint32_t count, const VkDescriptorSet *sets, uint32_t dynamic_count, const uint32_t *dynamic_offsets);
+// The stages whose bindings by stage flags (VK_KHR_maintenance6) are those of
+// the graphics bind point
+const VkShaderStageFlags VK_MODS_GRAPHICS_STAGES = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT
+	| VK_SHADER_STAGE_MESH_BIT_EXT;
+// Push descriptors for the graphics bind point at the set number
+void VkModsPushDescriptors(VkCommandBuffer cmd, VkPipelineLayout layout, uint32_t set);
+void VkModsPushDescriptorsWithTemplate(VkCommandBuffer cmd, VkDescriptorUpdateTemplate update_template, VkPipelineLayout layout,
+		uint32_t set);
+void VkModsBindShaders(VkCommandBuffer cmd, uint32_t count, const VkShaderStageFlagBits *stages);
 
 // Before command buffers are handed to a queue: what their draws read of the
 // mods has to be where they read it by then. The caller is the one using the
@@ -262,8 +276,9 @@ void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 // and not before. Nothing is waited for here in that case.
 //
 // shown is whether any of the command buffers has draws the engine was shown,
-// see VkModsCommandsShown: no other submission is one to wait.
-VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown);
+// see VkModsCommandsShown: no other submission is one to wait. needed is the
+// highest shim_fence VkModsCommandsShown gave for them.
+VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 needed);
 // The value of the last such fence a submission was made to wait for, 0 before
 // any. From any thread, without a lock: for a note of where things stand.
 UINT64 VkModsChainedFence();
@@ -272,8 +287,9 @@ UINT64 VkModsChainedFence();
 // indirect ones, at most as many as the call may make
 void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws);
 // How many draws of the command buffer the engine was shown. render_draws is
-// given all draws recorded to it.
-unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws);
+// given all draws recorded to it, shim_fence the D3D12 fence value of the
+// copies its draws read if that is higher.
+unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws, UINT64 &shim_fence);
 // After a submission with draws was handed to the queue: draws is all of
 // them, signals whether it signals a semaphore, shown whether the engine was
 // shown any. The game's frames, which the engine counts by, are told from

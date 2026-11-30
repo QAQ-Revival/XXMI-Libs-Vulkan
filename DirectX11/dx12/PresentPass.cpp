@@ -95,6 +95,12 @@ bool Dx12ShimNoPicture()
 	return no_picture;
 }
 
+bool Dx12ShimPresentBufferUsable(const ShimResource *resource)
+{
+	return phase_buffer < ARRAYSIZE(back_buffers) && !boundary_commands
+		&& back_buffers[phase_buffer] && &back_buffers[phase_buffer]->r == resource;
+}
+
 static bool needs_present_state(const ShimTexture2D *buffer)
 {
 	return buffer && buffer->r.resource

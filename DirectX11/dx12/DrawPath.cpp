@@ -116,8 +116,9 @@ bool Dx12DrawPipelineWanted(Dx12GraphicsCommandList *list)
 	}
 
 	// Nothing of the mods goes on a list whose queue cannot be made to wait
-	// for it, see Dx12ShimQueueWaits
-	if (wanted && Dx12ShimQueueUnordered(list->mQueue))
+	// for it, see Dx12ShimQueueWaits. Nor on a bundle: it inherits root
+	// arguments the proxy does not see, and may not set heaps of its own.
+	if (wanted && (list->mBundle || Dx12ShimQueueUnordered(list->mQueue)))
 		wanted = false;
 
 	if (memo->pipeline == state) {
@@ -539,52 +540,33 @@ static void reach_ring_free()
 	reach_ring.FreeOldest();
 }
 
-// The barriers that let a list of ours copy from a buffer of the game and
-// leave it as the game expects it. False if it is in no state to be read, or
-// evicted.
-static bool reach_barrier(ID3D12Resource *resource, D3D12_RESOURCE_BARRIER *barrier, bool *needed)
+// Whether a list of ours can copy from a buffer of the game, which it does
+// without a barrier: the buffer is in COMMON for our lists (see decays in
+// ResourceTracker.cpp), which the copy promotes from, or in upload memory,
+// which is always in a state to be read. False for readback memory, a state
+// not known, or a buffer the game has evicted.
+static bool reach_readable(ID3D12Resource *resource)
 {
 	Dx12ResourceInfo info;
 
 	if (!Dx12GetResourceInfo(resource, &info) || info.state == DX12_STATE_UNKNOWN)
 		return false;
-	if (info.state & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+	if (info.state && !(info.state & D3D12_RESOURCE_STATE_COPY_SOURCE))
 		return false;
-	if (!Dx12ShimReadGameResource(resource))
-		return false;
-
-	// From the common state D3D12 promotes a buffer by itself
-	*needed = info.state && !(info.state & D3D12_RESOURCE_STATE_COPY_SOURCE);
-	*barrier = {};
-	barrier->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-	barrier->Transition.pResource = resource;
-	barrier->Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-	barrier->Transition.StateBefore = (D3D12_RESOURCE_STATES)info.state;
-	barrier->Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-	return true;
+	return Dx12ShimReadGameResource(resource);
 }
 
 static bool start_reach(const ReachKey *key, VertexReach *reach, UINT64 vb_bytes)
 {
 	D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
-	D3D12_RESOURCE_BARRIER barriers[2];
 	D3D12_RESOURCE_DESC desc = {};
 	ID3D12GraphicsCommandList *list;
 	ID3D12Resource *destination;
-	bool needed[2] = {};
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_REACH, L"start, bytes", vb_bytes);
-	UINT count = 0, i;
+	UINT i;
 
-	if (!reach_barrier(key->vb, &barriers[0], &needed[0]))
+	if (!reach_readable(key->vb) || (key->ib != key->vb && !reach_readable(key->ib)))
 		return false;
-	if (needed[0])
-		count = 1;
-	if (key->ib != key->vb) {
-		if (!reach_barrier(key->ib, &barriers[count], &needed[1]))
-			return false;
-		if (needed[1])
-			count++;
-	}
 
 	reach->in_ring = reach_ring_alloc(key->ib_bytes + vb_bytes, &reach->readback_offset);
 	if (reach->in_ring) {
@@ -613,14 +595,8 @@ static bool start_reach(const ReachKey *key, VertexReach *reach, UINT64 vb_bytes
 	}
 
 	list = Dx12ShimList();
-	if (count)
-		list->ResourceBarrier(count, barriers);
 	list->CopyBufferRegion(destination, reach->readback_offset, key->ib, key->ib_offset, key->ib_bytes);
 	list->CopyBufferRegion(destination, reach->readback_offset + key->ib_bytes, key->vb, key->vb_offset, vb_bytes);
-	for (i = 0; i < count; i++)
-		std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
-	if (count)
-		list->ResourceBarrier(count, barriers);
 	// The game may be rid of its buffers before our list is executed, if
 	// it drops the list that draws with them
 	Dx12ShimDeferRelease(key->ib);
@@ -2336,37 +2312,62 @@ ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot)
 	return entry->standin_uav;
 }
 
+static void forget_standins(UINT64 written_scope)
+{
+	for (auto &entry : published) {
+		if (entry.second.standin_scope != written_scope)
+			entry.second.standin_valid = false;
+	}
+}
+
+static void forget_standin(ID3D12Resource *resource, UINT64 written_scope)
+{
+	auto found = published.find({ resource, 0, PUBLISHED_RESOURCE });
+	if (found != published.end() && found->second.standin && found->second.standin_scope != written_scope)
+		found->second.standin_valid = false;
+}
+
+// Calls written for each buffer a dispatch on the list can write through the
+// UAVs its shader declares, or all of the compute root signature's where the
+// shader is not known. False where that cannot be told: no signature known,
+// or with own_state, a UAV the list did not set itself, as a bundle inherits
+// what the list that executes it set.
+template <typename Written>
+static bool dispatch_writes(Dx12GraphicsCommandList *list, bool own_state, Written written)
+{
+	const Dx12PipelineInfo *pipeline = Dx12ListPipeline(list);
+	const Dx12ShaderInfo *shader = pipeline ? pipeline->shaders[DX12_STAGE_CS] : NULL;
+	const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, true);
+	UINT64 mask = shader && shader->reflected && !shader->unmasked ? shader->uav : ~0ull, offset;
+	Dx12RegisterLocation location;
+	Dx12DescriptorSlot view;
+	ID3D12Resource *resource;
+
+	if (!signature)
+		return false;
+	for (; mask; mask &= mask - 1) {
+		UINT slot = std::countr_zero(mask);
+		if (own_state && Dx12LocateRegister(signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &location)
+		    && !(list->mState.compute.set & (1ull << location.parameter)))
+			return false;
+		if (!Dx12ResolveRegister(&list->mState, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view))
+			continue;
+		resource = view.resource;
+		if (!resource && (!view.offset || !Dx12FindBuffer(view.offset, &resource, &offset)))
+			continue;
+		written(resource);
+	}
+	return true;
+}
+
 // After a dispatch of the game that is on its list: what it wrote that no mod
 // wrote a buffer of ours for in the scope, if it had one, is the game's alone
 // from here on. Where there is no telling what it wrote, that goes for every
 // buffer.
 static void game_wrote_buffers(Dx12GraphicsCommandList *list, UINT64 written_scope)
 {
-	const Dx12PipelineInfo *pipeline = Dx12ListPipeline(list);
-	const Dx12ShaderInfo *shader = pipeline ? pipeline->shaders[DX12_STAGE_CS] : NULL;
-	const Dx12RootSignatureInfo *signature = Dx12ListRootSignature(list, true);
-	UINT64 mask = shader && shader->reflected && !shader->unmasked ? shader->uav : ~0ull, offset;
-	Dx12DescriptorSlot view;
-	ID3D12Resource *resource;
-
-	if (!signature) {
-		for (auto &entry : published) {
-			if (entry.second.standin_scope != written_scope)
-				entry.second.standin_valid = false;
-		}
-		return;
-	}
-	for (; mask; mask &= mask - 1) {
-		UINT slot = std::countr_zero(mask);
-		if (!Dx12ResolveRegister(&list->mState, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view))
-			continue;
-		resource = view.resource;
-		if (!resource && (!view.offset || !Dx12FindBuffer(view.offset, &resource, &offset)))
-			continue;
-		auto found = published.find({ resource, 0, PUBLISHED_RESOURCE });
-		if (found != published.end() && found->second.standin && found->second.standin_scope != written_scope)
-			found->second.standin_valid = false;
-	}
+	if (!dispatch_writes(list, false, [&](ID3D12Resource *resource) { forget_standin(resource, written_scope); }))
+		forget_standins(written_scope);
 }
 
 void Dx12GameDispatched(Dx12GraphicsCommandList *list)
@@ -2375,6 +2376,32 @@ void Dx12GameDispatched(Dx12GraphicsCommandList *list)
 	// No scope of this dispatch has a number: 0 is none
 	if (dx12_standins_live)
 		game_wrote_buffers(list, 0);
+	Dx12ShimUnlock();
+}
+
+void Dx12BundleDispatched(Dx12GraphicsCommandList *bundle)
+{
+	// Only worked out while mods write buffers of the game's. If they
+	// start before the bundle is executed, it forgets them all.
+	if (!dx12_standins_live) {
+		bundle->mBundleWritesUnknown = true;
+		return;
+	}
+	Dx12ShimLock();
+	if (!dispatch_writes(bundle, true, [&](ID3D12Resource *resource) { bundle->mBundleWrites.push_back(resource); }))
+		bundle->mBundleWritesUnknown = true;
+	Dx12ShimUnlock();
+}
+
+void Dx12BundleExecuted(Dx12GraphicsCommandList *bundle)
+{
+	Dx12ShimLock();
+	if (dx12_standins_live && bundle->mBundleWritesUnknown) {
+		forget_standins(0);
+	} else if (dx12_standins_live) {
+		for (ID3D12Resource *resource : bundle->mBundleWrites)
+			forget_standin(resource, 0);
+	}
 	Dx12ShimUnlock();
 }
 
@@ -2823,6 +2850,16 @@ static bool prepare_side_tables()
 	bool found = !heap && game->heap_count == (game->sampler_heap ? 1u : 0u);
 	size_t i, count = 0, heap_count = game->heap_count;
 
+	// Its shaders may index whatever heap is set, which the game's own draw
+	// in the scope would then read in place of the game's
+	if (signature && (signature->flags & D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)) {
+		static bool directly_indexed;
+
+		log_once(&directly_indexed, "A mod replaces something the game binds through a descriptor table of a root signature "
+			"whose shaders can index the descriptor heap directly, and the game's heap has no room of ours. Ignored.");
+		scope->side_impossible = true;
+		return false;
+	}
 	if (signature)
 		count = min(signature->parameters.size(), (size_t)DX12_MAX_ROOT_ARGUMENTS);
 
@@ -4348,14 +4385,13 @@ static std::unordered_set<UINT64> skin_dumped;
 static void dump_skin_source(const SkinDispatch *skin, UINT64 shader)
 {
 	D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_READBACK };
-	D3D12_RESOURCE_BARRIER barrier;
 	D3D12_RESOURCE_DESC desc = {};
 	ID3D12GraphicsCommandList *list;
 	Dx12BufferHash hash = {}, weights_hash = {};
 	ID3D12Resource *resource, *weights;
 	UINT64 offset, weights_offset;
 	SkinDump dump = {};
-	bool needed, hashed, weights_hashed;
+	bool hashed, weights_hashed;
 
 	if (skin_dumped.size() >= 600 || !skin_dumped.insert(skin->source_va ^ (UINT64)skin->count << 48).second)
 		return;
@@ -4373,7 +4409,7 @@ static void dump_skin_source(const SkinDispatch *skin, UINT64 shader)
 		weights_hash.bytes, weights_hashed ? "" : ", not uploaded as one");
 
 	dump.bytes = (UINT64)skin->count * skin->stride;
-	if (skin_dumps.size() >= 16 || dump.bytes > (16 << 20) || !reach_barrier(resource, &barrier, &needed))
+	if (skin_dumps.size() >= 16 || dump.bytes > (16 << 20) || !reach_readable(resource))
 		return;
 
 	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -4388,13 +4424,7 @@ static void dump_skin_source(const SkinDispatch *skin, UINT64 shader)
 		return;
 
 	list = Dx12ShimList();
-	if (needed)
-		list->ResourceBarrier(1, &barrier);
 	list->CopyBufferRegion(dump.readback, 0, resource, offset, dump.bytes);
-	if (needed) {
-		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-		list->ResourceBarrier(1, &barrier);
-	}
 	// As in start_reach
 	Dx12ShimDeferRelease(resource);
 

@@ -4,6 +4,7 @@
 #include <cstdint>
 
 class Dx12SwapChain;
+struct ShimResource;
 
 // What HackerSwapChain does around Present for D3D11: the engine's per frame
 // work, with the [Present] command list before the frame is presented and the
@@ -35,3 +36,9 @@ ID3D11Resource* Dx12ShimBackBuffer();
 // resource leaves the resource as it is, as it was left when such a frame
 // had none of this run.
 bool Dx12ShimNoPicture();
+
+// Whether a list of ours may use this swap chain buffer: only the one being
+// presented, while the command lists of the present run outside the boundary
+// pass. Only then is its state known, and put back before it is presented.
+// The others may be queued for presentation. With the shim lock held.
+bool Dx12ShimPresentBufferUsable(const ShimResource *resource);

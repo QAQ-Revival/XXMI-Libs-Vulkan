@@ -1,9 +1,11 @@
 #!/bin/bash
-# check.sh [test] [refetch] [fold] [move] [lowmip] [filter] [present] [ref]: the checks of the
-# D3D12 shim, in the run folder setup.sh makes (default: test refetch fold move lowmip filter
-# present).
+# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [filter] [present] [rename] [ref]: the
+# checks of the D3D12 shim, in the run folder setup.sh makes (default: test decay refetch fold
+# move lowmip filter present rename).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
+#   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
+#          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
 #   fold   conditions on targets in a list of a game's draw: which meshes each
 #          form leaves hidden
@@ -32,9 +34,15 @@
 #   blend-stream  a custom shader's blend state on game pipelines made from
 #          pipeline state streams (harness.cpp stream) gives the picture it
 #          gives on pipelines made from descriptions
+#   bb-scope  a copy of bb in the command list of a game's draw (case/bb-scope.ini)
+#          records no barrier the D3D12 debug layer reports; needs the debug
+#          layer (Graphics Tools)
 #   side   a mod's per-draw copy on lists of a second direct queue whose
 #          earlier wait is for a fence only the CPU signals (harness.cpp side)
 #          gives the picture it gives on the swap chain's queue
+#   rename  the mod's vertex buffer copied whole from a constant buffer at
+#          every draw, which a game list still uses from the draw before: the
+#          picture has to be that of the mod without the copies, with renames
 #   ref    the pictures of test and of the mod in case/Mods against those of
 #          the ref folder (setup.sh ref <older d3d11.dll>)
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
@@ -60,6 +68,15 @@
 #   dxbc-converted-pipeline  run a converted DXBC shader with a DXIL vertex shader
 #   dxbc-patch-conversion  reassemble a modified DXBC shader and execute its DXIL
 #   dxil-legacy  report unsupported legacy assembly patterns once per group
+#   direct-heap  the mod draws of case/Mods in a heap without room for a
+#          reserve of ours copy tables to the side heap, but not where the root
+#          signature lets shaders index the heap directly (harness.cpp
+#          direct-heap); with room the flag leaves the picture as it was
+#   bundle  test with the state of each draw set by a bundle (harness.cpp
+#          bundle), also with the pipeline state given to the bundle's Reset
+#          (bundle-initial): the list that executes it goes by what it set
+#   bundle-draws  the draws in the bundles too: the draw path leaves them
+#          alone, so test.ini changes nothing
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 [ -x run/harness.exe ] || { echo "no run folder: run setup.sh first"; exit 1; }
@@ -98,6 +115,30 @@ run_test() {
 	else
 		echo "test: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
 		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
+		ok=0
+	fi
+}
+
+run_decay() {
+	local out status got reaches known failed
+	cp run/d3dx.ini run/d3dx.ini.decay-backup || { ok=0; return; }
+	cp case/test.ini run/Mods/test.ini
+	# The counts of index reaches are in dx12_report.txt, which only the
+	# hash dump writes
+	sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' run/d3dx.ini
+	rm -f run/dx12_report.txt
+	out=$(cd run && timeout 60 ./harness.exe frames=900 test decay dump=test-decay.bmp 2>&1); status=$?
+	mv run/d3dx.ini.decay-backup run/d3dx.ini
+	rm -f run/Mods/test.ini
+	got=$(echo "$out" | watched)
+	reaches=$(grep -o 'index reach worked out [0-9]*, failed [0-9]*' run/dx12_report.txt 2>/dev/null \
+		| awk '{ known += $5; failed += $7 } END { print known + 0, failed + 0 }')
+	read known failed <<< "$reaches"
+	if [ $status = 0 ] && [ "$got" = "$expect_test" ] && [ "${known:-0}" -gt 0 ] && [ "${failed:-1}" = 0 ]; then
+		echo "decay: OK ($known index reaches worked out)"
+	else
+		echo "decay: FAILED (exit $status, index reaches worked out ${known:-?}, failed ${failed:-?})"
+		echo "  expected: $expect_test"; echo "  got:      $got"
 		ok=0
 	fi
 }
@@ -591,6 +632,67 @@ run_dxil_existing_space_uav_blocked() {
 	fi
 }
 
+run_direct_heap() {
+	local run args status=() copies=() same differ i=0 n
+	cp run/d3dx.ini run/d3dx.ini.direct-heap-backup || { ok=0; return; }
+	# The mod draws and the notes are in dx12_report.txt
+	sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' run/d3dx.ini
+	# side: no reserve fits, so the side heap; reserve: the flag with a heap
+	# that has room for the reserve; direct: the flag without
+	for run in side reserve direct; do
+		case $run in
+		side) args="rootsig11 heap=1000000" ;;
+		reserve) args="direct-heap" ;;
+		direct) args="direct-heap heap=1000000" ;;
+		esac
+		rm -f run/dx12_report.txt
+		(cd run && timeout 35 ./harness.exe $args frames=60 dump=direct-heap-$run.bmp >direct-heap-$run.log 2>&1)
+		status[$i]=$?
+		n=$(grep -c 'tables in our heap' run/dx12_report.txt 2>/dev/null)
+		copies[$i]=${n:-0}
+		rm -f run/direct-heap-$run-report.txt
+		cp run/dx12_report.txt run/direct-heap-$run-report.txt 2>/dev/null
+		i=$((i + 1))
+	done
+	mv run/d3dx.ini.direct-heap-backup run/d3dx.ini
+	cmp -s run/direct-heap-side.bmp run/direct-heap-reserve.bmp; same=$?
+	cmp -s run/direct-heap-side.bmp run/direct-heap-direct.bmp; differ=$?
+	if [ "${status[*]}" = "0 0 0" ] && [ "${copies[0]}" -gt 0 ] && [ "${copies[2]}" = 0 ] && [ $same = 0 ] && [ $differ = 1 ] \
+	   && grep -q 'index the descriptor heap directly' run/direct-heap-direct-report.txt; then
+		echo "direct-heap: OK (${copies[0]} mod draws with tables in the side heap without the flag, none with it)"
+	else
+		echo "direct-heap: FAILED (exit ${status[*]}; mod draws with tables in the side heap ${copies[*]}; reserve picture $same, flagged picture $differ)"; ok=0
+	fi
+}
+
+run_bundle() {
+	local out status got mode
+	cp case/test.ini run/Mods/test.ini
+	for mode in bundle bundle-initial; do
+		out=$(cd run && timeout 50 ./harness.exe frames=900 test $mode dump=test-$mode.bmp 2>&1); status=$?
+		got=$(echo "$out" | watched)
+		if [ $status = 0 ] && [ "$got" = "$expect_test" ]; then
+			echo "$mode: OK ($got)"
+		else
+			echo "$mode: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"; ok=0
+		fi
+	done
+	rm -f run/Mods/test.ini
+}
+
+run_bundle_draws() {
+	local a b
+	cp case/test.ini run/Mods/test.ini
+	(cd run && timeout 55 ./harness.exe frames=900 test bundle-draws dump=bundle-draws-on.bmp >bundle-draws.log 2>&1); a=$?
+	rm -f run/Mods/test.ini
+	(cd run && timeout 55 ./harness.exe frames=900 test bundle-draws dump=bundle-draws-off.bmp >>bundle-draws.log 2>&1); b=$?
+	if [ "$a$b" = 00 ] && cmp -s run/bundle-draws-on.bmp run/bundle-draws-off.bmp; then
+		echo "bundle-draws: OK"
+	else
+		echo "bundle-draws: FAILED (exit $a, $b)"; ok=0
+	fi
+}
+
 run_dxil_sampler() {
 	local a b same debug="" frames=60 args="" name="dxil-${1:+$1-}sampler"
 	[ "${DX12_DEBUG:-0}" = 1 ] && debug=debug
@@ -716,6 +818,30 @@ run_blend_stream() {
 	fi
 }
 
+run_bb_scope() {
+	local status errors
+	cp run/d3dx.ini run/d3dx.ini.keep || { ok=0; return; }
+	cp case/bb-scope.ini run/Mods/bb-scope.ini || { ok=0; return; }
+	sed -i 's/^;\?dx12_debug_layer *=.*/dx12_debug_layer = 1/; s/^log_level *=.*/log_level = info/' run/d3dx.ini
+	rm -f run/d3d11_log.txt
+	(cd run && timeout 60 ./harness.exe frames=300 dump=bb-scope.bmp >bb-scope.out 2>&1); status=$?
+	cp run/d3d11_log.txt run/bb-scope.log 2>/dev/null
+	rm -f run/Mods/bb-scope.ini
+	mv run/d3dx.ini.keep run/d3dx.ini
+	if [ $status != 0 ]; then
+		echo "bb-scope: FAILED (exit $status)"; ok=0; return
+	fi
+	if ! grep -q 'dx12_debug_layer: debug layer enabled' run/bb-scope.log 2>/dev/null; then
+		echo "bb-scope: FAILED, the D3D12 debug layer is not available (install Graphics Tools)"; ok=0; return
+	fi
+	errors=$(grep -c 'debug layer \(corruption\|error\)' run/bb-scope.log)
+	if [ "$errors" = 0 ]; then
+		echo "bb-scope: OK"
+	else
+		echo "bb-scope: FAILED ($errors debug layer errors or corruption messages, see run/bb-scope.log)"; ok=0
+	fi
+}
+
 run_side() {
 	local mod=run/Mods/mod/mod.ini name status one side nomod
 	cp "$mod" "$mod.side-backup" || { ok=0; return; }
@@ -737,6 +863,48 @@ run_side() {
 		echo "side: OK"
 	else
 		echo "side: FAILED (one queue: $one, second queue: $side, without the mod: $nomod)"; ok=0
+	fi
+}
+
+run_rename() {
+	local mod=run/Mods/mod/mod.ini name status renamed one rename nomod
+	cp "$mod" "$mod.rename-backup" || { ok=0; return; }
+	for name in one rename nomod; do
+		if [ $name = rename ]; then
+			# The source has its contents in CPU memory (a constant buffer),
+			# the copy a D3D12 resource. One copy line, run again after the
+			# draw: it writes the buffer the game's list uses for that draw.
+			sed -n '/^\[ResourceModPositions\]/,/^$/p' "$mod" | sed '/^$/d; s/^\[ResourceModPositions\]/[ResourceRenameSource]/' >> "$mod"
+			printf 'bind_flags = vertex_buffer constant_buffer\n\n[ResourceRenamed]\nbind_flags = vertex_buffer\n\n' >> "$mod"
+			printf '[CommandListRename]\nResourceRenamed = copy ResourceRenameSource\n' >> "$mod"
+			sed -i 's/^vb0 = ResourceModPositions$/run = CommandListRename\nvb0 = ResourceRenamed/; s/^drawindexed = auto$/drawindexed = auto\nrun = CommandListRename/' "$mod"
+		fi
+		[ $name = nomod ] && sed -i 's/^hash = .*/hash = 00000000/' "$mod"
+		# The count of renames is in dx12_report.txt, which only the hash
+		# dump writes
+		if [ $name = rename ]; then
+			cp run/d3dx.ini run/d3dx.ini.rename-backup || { mv "$mod.rename-backup" "$mod"; ok=0; return; }
+			sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' run/d3dx.ini
+			rm -f run/dx12_report.txt
+		fi
+		(cd run && timeout 60 ./harness.exe frames=600 dump=rename-$name.bmp >rename-$name.out 2>&1)
+		status=$?
+		[ $name = rename ] && mv run/d3dx.ini.rename-backup run/d3dx.ini
+		if [ $status != 0 ]; then
+			mv "$mod.rename-backup" "$mod"; echo "rename: FAILED ($name: exit $status)"; ok=0; return
+		fi
+		printf -v "$name" '%s' "$(sed -n 's/^picture checksum //p' run/rename-$name.out)"
+		[ $name = rename ] && renamed=$(grep -o '[0-9]* times a resource of a mod' run/dx12_report.txt 2>/dev/null \
+			| awk '{ n += $1 } END { print n + 0 }')
+	done
+	mv "$mod.rename-backup" "$mod"
+	if [[ "$one" =~ ^[0-9a-f]+$ && "$nomod" =~ ^[0-9a-f]+$ ]] && [ "$one" = "$rename" ] && [ "$one" != "$nomod" ] \
+	   && [ "${renamed:-0}" -gt 0 ]; then
+		echo "rename: OK ($renamed renames)"
+	elif [ "${renamed:-0}" = 0 ]; then
+		echo "rename: FAILED, nothing renamed (pictures: mod $one, with the copies $rename, without the mod $nomod)"; ok=0
+	else
+		echo "rename: FAILED (mod: $one, with the copies: $rename, without the mod: $nomod, $renamed renames)"; ok=0
 	fi
 }
 
@@ -927,9 +1095,10 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test refetch fold move lowmip filter present}; do
+for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	case $what in
 	test) run_test; run_null_ib ;;
+	decay) run_decay ;;
 	refetch) run_refetch ;;
 	fold) run_fold ;;
 	move) run_move ;;
@@ -940,7 +1109,9 @@ for what in ${@:-test refetch fold move lowmip filter present}; do
 	present-fg-bb) run_present_fg $what bb ;;
 	present-fg-var) run_present_fg $what var ;;
 	blend-stream) run_blend_stream ;;
+	bb-scope) run_bb_scope ;;
 	side) run_side ;;
+	rename) run_rename ;;
 	ref) run_ref ;;
 	root-uav) run_root_uav ;;
 	dxil-iniparams) run_dxil_iniparams '' ;;
@@ -965,6 +1136,9 @@ for what in ${@:-test refetch fold move lowmip filter present}; do
 	dxil-sampler-switch) run_dxil_sampler_states switch ;;
 	dxil-sampler-existing) run_dxil_sampler_existing ;;
 	custom-sampler-restore) run_custom_sampler_restore ;;
+	direct-heap) run_direct_heap ;;
+	bundle) run_bundle ;;
+	bundle-draws) run_bundle_draws ;;
 	*) sed -n '2,/^[^#]/{ /^[^#]/!p; }' "$here/check.sh"; exit 1 ;;
 	esac
 done
