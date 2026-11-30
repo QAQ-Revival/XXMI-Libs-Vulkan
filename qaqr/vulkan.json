@@ -41,5 +41,5 @@
     "dx12_check_merges in [Rendering] reads back the textures a mod puts together when they are copied out and later, and tells by squares of 256 texels what differs and which texture bound has the same there; dx12_trace_variables notes each write of the variables and [Resource] sections it names, the pass it was in and whether it was put back",
     "RabbitFX's Vulkan edition (tools/rabbitfx/build_vkini.py) leaves out the discard the game fades a character by while RabbitFX's censor key is on, in the draws of mods"
   ],
-  "validation": "Isolated D3D11 WARP processes; the Vulkan path has no check without a game"
+  "validation": "Isolated D3D11 WARP processes; tools/harness/vk draws through a Vulkan device and the D3D12 present path with no game, and compares the pictures of two builds"
 }
