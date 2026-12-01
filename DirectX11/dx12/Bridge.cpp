@@ -262,11 +262,57 @@ void Dx12ShimLock()
 		shim_lock_taken = __rdtsc();
 }
 
+// See dx12_shim_doomed
+bool dx12_shim_doomed;
+static std::vector<IUnknown*> doomed_references;
+
+// With the lock held: lets go of a reference that was kept until the GPU was
+// done with the object. The last one destroys the object, in the driver, which
+// is left for when the lock has been let go of.
+static void release_kept(IUnknown *object)
+{
+	object->AddRef();
+	if (object->Release() > 1) {
+		object->Release();
+		return;
+	}
+	doomed_references.push_back(object);
+	dx12_shim_doomed = true;
+}
+
+// Lets go of the lock, held once, and destroys what was left for then
+static void unlock_and_destroy()
+{
+	std::vector<IUnknown*> references;
+	VkModsDoomed *doomed = VkModsTakeDoomed();
+	UINT64 took;
+
+	references.swap(doomed_references);
+	dx12_shim_doomed = false;
+	LeaveCriticalSection(&shim_lock);
+
+	took = __rdtsc();
+	VkModsDestroyDoomed(doomed);
+	for (IUnknown *object : references)
+		object->Release();
+	took = __rdtsc() - took;
+
+	InterlockedAdd64(&dx12_perf.doomed_references, (LONG64)references.size());
+	InterlockedIncrement64(&dx12_perf.doomed_turns);
+	InterlockedAdd64(&dx12_perf.doomed_ticks, (LONG64)took);
+	for (LONG64 longest = dx12_perf.doomed_longest; (LONG64)took > longest; longest = dx12_perf.doomed_longest)
+		InterlockedCompareExchange64(&dx12_perf.doomed_longest, (LONG64)took, longest);
+}
+
 void Dx12ShimUnlock()
 {
 	if (shim_lock.RecursionCount == 1) {
 		dx12_perf.ticks[DX12_PERF_LOCK_HELD] += __rdtsc() - shim_lock_taken;
 		dx12_perf.count[DX12_PERF_LOCK_HELD]++;
+		if (dx12_shim_doomed) {
+			unlock_and_destroy();
+			return;
+		}
 	}
 	LeaveCriticalSection(&shim_lock);
 }
@@ -2026,6 +2072,14 @@ static void perf_line()
 			resources_made - last_made, (resources_made_bytes - last_made_bytes) >> 20,
 			resources_gone - last_gone, (resources_gone_bytes - last_gone_bytes) >> 20, resource_kinds().c_str());
 
+		Dx12PerfNote("  Destroyed once the lock was let go of, since the last line: %lld objects of the game's device, with %lld MB "
+			"of its memory (%lld MB of that the memory of textures the D3D12 device has), and %lld references to objects of "
+			"the D3D12 device, by a thread %lld times, in %.1f ms in all and %.1f ms at the longest",
+			now.doomed_objects - last.doomed_objects, (now.doomed_bytes - last.doomed_bytes) >> 20,
+			(now.doomed_shared_bytes - last.doomed_shared_bytes) >> 20, now.doomed_references - last.doomed_references,
+			now.doomed_turns - last.doomed_turns, (now.doomed_ticks - last.doomed_ticks) * tick_ms,
+			InterlockedExchange64(&dx12_perf.doomed_longest, 0) * tick_ms);
+
 		Dx12PerfNote("  Buffers that copies keep for the sizes they were asked for: %ld (%lld MB) by commands that copy to a slot "
 			"and %ld (%lld MB) by custom resources; since the last line %ld were made for a size none was kept for, "
 			"%ld (%lld MB) let go of when another size was asked for, unused for %llu s or more than %zu to a command or "
@@ -2722,7 +2776,7 @@ static bool release_completed(std::deque<Retired> &entries, UINT64 completed)
 	while (!entries.empty() && entries.front().fence <= completed) {
 		IUnknown *object = entries.front().object;
 		entries.pop_front();
-		object->Release();
+		release_kept(object);
 		released = true;
 	}
 	return released;
@@ -3056,7 +3110,7 @@ void Dx12ShimSubmit(bool read_elsewhere)
 		// what was retired since
 		if (!retired.empty() && fence->GetCompletedValue() >= fence_signalled) {
 			for (Retired &entry : retired)
-				entry.object->Release();
+				release_kept(entry.object);
 			retired.clear();
 		}
 		release_retired();

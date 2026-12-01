@@ -2230,6 +2230,151 @@ static VkPhysicalDevice mods_physical_device;
 // The game enabled VK_EXT_memory_budget
 static bool budget_known;
 
+// -----------------------------------------------------------------------------
+// What is destroyed once the lock is let go of
+//
+// Destroying a buffer, an image or memory is a call into the driver of the
+// game's device, and for memory one into the kernel, which can wait there. One
+// game stopped for good in vkFreeMemory of the memory of a texture the D3D12
+// device has (D3DKMTDestroyAllocation2), at a present of the game's device with
+// the lock of dx12/Bridge.h held, with the thread the driver presents by on
+// the D3D12 device kept from that lock. So with the lock, what goes is only
+// taken out of use: out of what is kept here, with what is counted of it
+// settled, and onto this list in the order it is to be destroyed in. The
+// thread that lets go of the lock destroys it then (Dx12ShimUnlock). Nothing
+// here knows the objects by then, so no other thread uses or destroys them,
+// and the device is there for as long as that takes: VkModsForgetDevice waits
+// for the threads that are at it (doomed_gate). A command buffer is not left
+// for then: freeing one takes its pool to be used by nothing else meanwhile,
+// and the pools are used with the lock.
+struct Doomed {
+	// VK_OBJECT_TYPE_UNKNOWN for a reference to an object of the D3D12 device
+	VkObjectType type;
+	UINT64 handle;
+};
+
+struct VkModsDoomed {
+	// As they were when the first was left
+	VkDevice device;
+	VkModsApi api;
+	std::vector<Doomed> objects;
+	UINT64 references;
+	// Of the memory among them, and of that the memory of textures the D3D12
+	// device has
+	UINT64 bytes, shared_bytes;
+};
+
+static VkModsDoomed doomed;
+// Held shared from when a list is taken until all of it is destroyed
+static SRWLOCK doomed_gate = SRWLOCK_INIT;
+
+template <typename Handle>
+static void doom(VkObjectType type, Handle handle)
+{
+	if (!handle)
+		return;
+	if (doomed.objects.empty()) {
+		doomed.device = mods_device;
+		doomed.api = api;
+	}
+	doomed.objects.push_back({ type, (UINT64)(uintptr_t)handle });
+	dx12_shim_doomed = true;
+}
+
+static void doom_memory(VkDeviceMemory memory, UINT64 bytes, bool shared = false)
+{
+	doom(VK_OBJECT_TYPE_DEVICE_MEMORY, memory);
+	doomed.bytes += bytes;
+	if (shared)
+		doomed.shared_bytes += bytes;
+}
+
+// After the memory the game's device has of the object, where it has any: the
+// memory object of that device holds a reference of its own to what it was
+// imported from, so neither has to go first, but what the game's device reads
+// there it reads without the D3D12 device knowing, which is to keep a resource
+// for as long as the GPU uses it
+static void doom_reference(IUnknown *object)
+{
+	if (!object)
+		return;
+	doom(VK_OBJECT_TYPE_UNKNOWN, object);
+	doomed.references++;
+}
+
+VkModsDoomed* VkModsTakeDoomed()
+{
+	VkModsDoomed *taken;
+
+	if (doomed.objects.empty())
+		return NULL;
+	taken = new VkModsDoomed(std::move(doomed));
+	doomed.objects.clear();
+	doomed.references = doomed.bytes = doomed.shared_bytes = 0;
+	AcquireSRWLockShared(&doomed_gate);
+	return taken;
+}
+
+void VkModsDestroyDoomed(VkModsDoomed *taken)
+{
+	if (!taken)
+		return;
+
+	const VkModsApi &of = taken->api;
+	const VkDevice device = taken->device;
+
+	for (const Doomed &object : taken->objects) {
+		switch (object.type) {
+			case VK_OBJECT_TYPE_BUFFER:
+				of.DestroyBuffer(device, (VkBuffer)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_IMAGE_VIEW:
+				of.DestroyImageView(device, (VkImageView)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_IMAGE:
+				of.DestroyImage(device, (VkImage)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_DEVICE_MEMORY:
+				of.FreeMemory(device, (VkDeviceMemory)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_PIPELINE:
+				of.DestroyPipeline(device, (VkPipeline)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_PIPELINE_LAYOUT:
+				of.DestroyPipelineLayout(device, (VkPipelineLayout)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT:
+				of.DestroyDescriptorSetLayout(device, (VkDescriptorSetLayout)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
+				of.DestroyDescriptorPool(device, (VkDescriptorPool)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_COMMAND_POOL:
+				of.DestroyCommandPool(device, (VkCommandPool)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_FENCE:
+				of.DestroyFence(device, (VkFence)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_SEMAPHORE:
+				of.DestroySemaphore(device, (VkSemaphore)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_SAMPLER:
+				of.DestroySampler(device, (VkSampler)object.handle, NULL);
+				break;
+			case VK_OBJECT_TYPE_UNKNOWN:
+				((IUnknown*)(uintptr_t)object.handle)->Release();
+				break;
+		}
+	}
+	ReleaseSRWLockShared(&doomed_gate);
+
+	InterlockedAdd64(&dx12_perf.doomed_objects, (LONG64)(taken->objects.size() - taken->references));
+	InterlockedAdd64(&dx12_perf.doomed_references, (LONG64)taken->references);
+	InterlockedAdd64(&dx12_perf.doomed_bytes, (LONG64)taken->bytes);
+	InterlockedAdd64(&dx12_perf.doomed_shared_bytes, (LONG64)taken->shared_bytes);
+	delete taken;
+}
+
 static bool memory_budget(VkPhysicalDeviceMemoryProperties2 *properties, VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget)
 {
 	static PFN_vkGetPhysicalDeviceMemoryProperties2 get_properties = (PFN_vkGetPhysicalDeviceMemoryProperties2)
@@ -2421,7 +2566,7 @@ static MirrorBlock* new_mirror_block(const VkMemoryRequirements *needed)
 			if (api.AllocateMemory(mods_device, &info, NULL, &memory) != VK_SUCCESS)
 				continue;
 			if (api.MapMemory(mods_device, memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) {
-				api.FreeMemory(mods_device, memory, NULL);
+				doom_memory(memory, info.allocationSize);
 				continue;
 			}
 
@@ -2485,7 +2630,7 @@ static void destroy_retired_mirrors(bool all)
 			retired_mirrors[kept++] = retired;
 			continue;
 		}
-		api.DestroyBuffer(mods_device, retired.buffer, NULL);
+		doom(VK_OBJECT_TYPE_BUFFER, retired.buffer);
 		unplace(retired.block, retired.block_offset, retired.block_bytes);
 	}
 	retired_mirrors.resize(kept);
@@ -2556,12 +2701,12 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 
 	api.GetBufferMemoryRequirements(mods_device, mirror.buffer, &needed);
 	if (!place_mirror(&mirror, &needed, &offset)) {
-		api.DestroyBuffer(mods_device, mirror.buffer, NULL);
+		doom(VK_OBJECT_TYPE_BUFFER, mirror.buffer);
 		return NULL;
 	}
 	if (api.BindBufferMemory(mods_device, mirror.buffer, mirror.block->memory, offset) != VK_SUCCESS) {
 		unplace(mirror.block, mirror.block_offset, mirror.block_bytes);
-		api.DestroyBuffer(mods_device, mirror.buffer, NULL);
+		doom(VK_OBJECT_TYPE_BUFFER, mirror.buffer);
 		return NULL;
 	}
 
@@ -2570,7 +2715,7 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 	} else {
 		if (!transfer_from_gpu(resource, 0, info.size, mirror.block->data + offset)) {
 			unplace(mirror.block, mirror.block_offset, mirror.block_bytes);
-			api.DestroyBuffer(mods_device, mirror.buffer, NULL);
+			doom(VK_OBJECT_TYPE_BUFFER, mirror.buffer);
 			return NULL;
 		}
 		stats.mirrored_from_gpu++;
@@ -2629,12 +2774,12 @@ static Transient* new_transient(VkDeviceSize size)
 
 	api.GetBufferMemoryRequirements(mods_device, transient.buffer, &needed);
 	if (!place_mirror(&placed, &needed, &offset)) {
-		api.DestroyBuffer(mods_device, transient.buffer, NULL);
+		doom(VK_OBJECT_TYPE_BUFFER, transient.buffer);
 		return NULL;
 	}
 	if (api.BindBufferMemory(mods_device, transient.buffer, placed.block->memory, offset) != VK_SUCCESS) {
 		unplace(placed.block, placed.block_offset, placed.block_bytes);
-		api.DestroyBuffer(mods_device, transient.buffer, NULL);
+		doom(VK_OBJECT_TYPE_BUFFER, transient.buffer);
 		return NULL;
 	}
 
@@ -2699,7 +2844,7 @@ static void destroy_idle_transients()
 			transients[kept++] = transient;
 			continue;
 		}
-		api.DestroyBuffer(mods_device, transient.buffer, NULL);
+		doom(VK_OBJECT_TYPE_BUFFER, transient.buffer);
 		unplace(transient.block, transient.block_offset, transient.block_bytes);
 		release_patch_sets(transient.buffer);
 	}
@@ -2731,7 +2876,7 @@ static void free_empty_mirror_blocks()
 			mirror_blocks[kept++] = block;
 			continue;
 		}
-		api.FreeMemory(mods_device, block->memory, NULL);
+		doom_memory(block->memory, block->size);
 		delete block;
 	}
 	mirror_blocks.resize(kept);
@@ -2853,7 +2998,7 @@ static void release_idle_readbacks()
 		return;
 	if (GetTickCount64() - readbacks_used >= READBACK_IDLE_MS) {
 		for (Readback &readback : readbacks)
-			readback.resource->Release();
+			doom_reference(readback.resource);
 		readbacks.clear();
 		return;
 	}
@@ -2866,7 +3011,7 @@ static void release_idle_readbacks()
 				biggest = i;
 		}
 		total -= readbacks[biggest].size;
-		readbacks[biggest].resource->Release();
+		doom_reference(readbacks[biggest].resource);
 		readbacks.erase(readbacks.begin() + biggest);
 	}
 }
@@ -2995,17 +3140,17 @@ static SharedBuffer* new_shared_buffer(VkDeviceSize size)
 			allocate.memoryTypeIndex = index;
 			made = api.AllocateMemory(mods_device, &allocate, NULL, &shared.memory) == VK_SUCCESS;
 			if (made && api.BindBufferMemory(mods_device, shared.buffer, shared.memory, 0) != VK_SUCCESS) {
-				api.FreeMemory(mods_device, shared.memory, NULL);
+				doom_memory(shared.memory, needed.size);
 				made = false;
 			}
 		}
 		if (!made)
-			api.DestroyBuffer(mods_device, shared.buffer, NULL);
+			doom(VK_OBJECT_TYPE_BUFFER, shared.buffer);
 	}
 	// The memory is the resource's, which the handle was only the name of
 	CloseHandle(handle);
 	if (!made) {
-		shared.resource->Release();
+		doom_reference(shared.resource);
 		return NULL;
 	}
 
@@ -3120,9 +3265,9 @@ static void destroy_shared_buffers(bool all)
 			shared_buffers[kept++] = shared;
 			continue;
 		}
-		api.DestroyBuffer(mods_device, shared.buffer, NULL);
-		api.FreeMemory(mods_device, shared.memory, NULL);
-		shared.resource->Release();
+		doom(VK_OBJECT_TYPE_BUFFER, shared.buffer);
+		doom_memory(shared.memory, shared.size);
+		doom_reference(shared.resource);
 	}
 	shared_buffers.resize(kept);
 }
@@ -3164,7 +3309,7 @@ static VkSemaphore shim_semaphore(ID3D12Fence *fence)
 		import.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
 		import.handle = handle;
 		if (import_semaphore(mods_device, &import) != VK_SUCCESS) {
-			api.DestroySemaphore(mods_device, made.semaphore, NULL);
+			doom(VK_OBJECT_TYPE_SEMAPHORE, made.semaphore);
 			made.semaphore = VK_NULL_HANDLE;
 		}
 	}
@@ -3186,8 +3331,8 @@ static VkSemaphore shim_semaphore(ID3D12Fence *fence)
 static void destroy_shim_semaphores()
 {
 	for (const ShimSemaphore &made : shim_semaphores) {
-		api.DestroySemaphore(mods_device, made.semaphore, NULL);
-		made.fence->Release();
+		doom(VK_OBJECT_TYPE_SEMAPHORE, made.semaphore);
+		doom_reference(made.fence);
 	}
 	shim_semaphores.clear();
 }
@@ -3708,17 +3853,14 @@ static void note_no_resource(const ShimView *view, UINT reg)
 
 static void destroy_texture(const ModTexture *texture)
 {
-	if (texture->view)
-		api.DestroyImageView(mods_device, texture->view, NULL);
-	if (texture->image)
-		api.DestroyImage(mods_device, texture->image, NULL);
+	doom(VK_OBJECT_TYPE_IMAGE_VIEW, texture->view);
+	doom(VK_OBJECT_TYPE_IMAGE, texture->image);
 	if (texture->shared_memory) {
-		api.FreeMemory(mods_device, texture->shared_memory, NULL);
+		doom_memory(texture->shared_memory, texture->shared_bytes, true);
 		shared_textures--;
 		shared_texture_bytes -= texture->shared_bytes;
 	}
-	if (texture->backing)
-		texture->backing->Release();
+	doom_reference(texture->backing);
 	if (texture->block) {
 		texture->block->space.give_back(texture->block_offset, texture->block_bytes);
 		if (!texture->block->space.taken)
@@ -3735,7 +3877,7 @@ static void free_empty_image_blocks()
 			image_blocks[kept++] = block;
 			continue;
 		}
-		api.FreeMemory(mods_device, block->memory, NULL);
+		doom_memory(block->memory, block->size);
 		delete block;
 	}
 	image_blocks.resize(kept);
@@ -3800,6 +3942,7 @@ static void destroy_retired_textures(bool all)
 			upload_commands[kept++] = commands;
 			continue;
 		}
+		// With the lock, as its pool is used with it
 		api.FreeCommandBuffers(mods_device, commands.pool, 1, &commands.cmd);
 	}
 	upload_commands.resize(kept);
@@ -4005,9 +4148,8 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 			made = api.CreateImageView(mods_device, &view_info, NULL, &view) == VK_SUCCESS;
 		}
 		if (!made) {
-			api.DestroyImage(mods_device, image, NULL);
-			if (memory)
-				api.FreeMemory(mods_device, memory, NULL);
+			doom(VK_OBJECT_TYPE_IMAGE, image);
+			doom_memory(memory, memory ? needed.size : 0, true);
 		}
 	}
 	// The memory is the resource's, which the handle was only the name of
@@ -4494,12 +4636,12 @@ void VkModsImageReadFunction(VkDevice device, PFN_vkCmdCopyImageToBuffer functio
 
 static void destroy_image_read(const ImageRead &read)
 {
-	if (read.fence)
-		api.DestroyFence(mods_device, read.fence, NULL);
+	doom(VK_OBJECT_TYPE_FENCE, read.fence);
+	// With the lock, as its pool is used with it
 	if (read.cmd)
 		api.FreeCommandBuffers(mods_device, read.pool, 1, &read.cmd);
-	api.DestroyBuffer(mods_device, read.buffer, NULL);
-	api.FreeMemory(mods_device, read.memory, NULL);
+	doom(VK_OBJECT_TYPE_BUFFER, read.buffer);
+	doom_memory(read.memory, 0);
 }
 
 UINT64 VkModsReadImage(ShimResource *resource, UINT64 version, UINT64 bytes, UINT64 zero_from, UINT64 zero_bytes, const char **why)
@@ -4548,9 +4690,8 @@ UINT64 VkModsReadImage(ShimResource *resource, UINT64 version, UINT64 bytes, UIN
 	}
 	if (!read.memory || api.MapMemory(mods_device, read.memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS
 	    || api.BindBufferMemory(mods_device, read.buffer, read.memory, 0) != VK_SUCCESS) {
-		api.DestroyBuffer(mods_device, read.buffer, NULL);
-		if (read.memory)
-			api.FreeMemory(mods_device, read.memory, NULL);
+		doom(VK_OBJECT_TYPE_BUFFER, read.buffer);
+		doom_memory(read.memory, 0);
 		return 0;
 	}
 
@@ -4772,7 +4913,7 @@ void VkModsForgetDevice(VkDevice device)
 		for (auto &mirror : mirrors) {
 			mirror.first->mirrored = false;
 			if (!mirror.second.shared)
-				api.DestroyBuffer(mods_device, mirror.second.buffer, NULL);
+				doom(VK_OBJECT_TYPE_BUFFER, mirror.second.buffer);
 		}
 		mirrors.clear();
 		destroy_retired_mirrors(true);
@@ -4799,20 +4940,20 @@ void VkModsForgetDevice(VkDevice device)
 		image_reads.clear();
 		copy_image_to_buffer = NULL;
 		for (auto &pool : upload_pools)
-			api.DestroyCommandPool(mods_device, pool.second, NULL);
+			doom(VK_OBJECT_TYPE_COMMAND_POOL, pool.second);
 		upload_pools.clear();
 		queue_families.clear();
 		for (ImageBlock *block : image_blocks) {
-			api.FreeMemory(mods_device, block->memory, NULL);
+			doom_memory(block->memory, block->size);
 			delete block;
 		}
 		image_blocks.clear();
 		brought.clear();
 		for (Transient &transient : transients)
-			api.DestroyBuffer(mods_device, transient.buffer, NULL);
+			doom(VK_OBJECT_TYPE_BUFFER, transient.buffer);
 		transients.clear();
 		for (MirrorBlock *block : mirror_blocks) {
-			api.FreeMemory(mods_device, block->memory, NULL);
+			doom_memory(block->memory, block->size);
 			delete block;
 		}
 		mirror_blocks.clear();
@@ -4821,7 +4962,11 @@ void VkModsForgetDevice(VkDevice device)
 		mods_device = NULL;
 		mods_device_key = NULL;
 	}
+	// Which destroys what was left above, before the device goes
 	Dx12ShimUnlock();
+	// As whatever other thread is at what it took before has to have
+	AcquireSRWLockExclusive(&doomed_gate);
+	ReleaseSRWLockExclusive(&doomed_gate);
 	ReleaseSRWLockExclusive(&variant_build_lock);
 }
 
@@ -5948,7 +6093,7 @@ static bool update_done_frame()
 		else if (api.ResetFences(mods_device, 1, &submission.fence) == VK_SUCCESS)
 			spare_fences.push_back(submission.fence);
 		else
-			api.DestroyFence(mods_device, submission.fence, NULL);
+			doom(VK_OBJECT_TYPE_FENCE, submission.fence);
 	}
 	submissions.resize(kept);
 
@@ -5959,10 +6104,10 @@ static bool update_done_frame()
 static void destroy_fences()
 {
 	for (const Submission &submission : submissions)
-		api.DestroyFence(mods_device, submission.fence, NULL);
+		doom(VK_OBJECT_TYPE_FENCE, submission.fence);
 	submissions.clear();
 	for (VkFence fence : spare_fences)
-		api.DestroyFence(mods_device, fence, NULL);
+		doom(VK_OBJECT_TYPE_FENCE, fence);
 	spare_fences.clear();
 	for (CmdState *state : pending_cmds)
 		state->pending = false;
@@ -6009,8 +6154,7 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 		fence = VK_NULL_HANDLE;
 	}
 	if (!fence || api.QueueSubmit(queue, 0, NULL, fence) != VK_SUCCESS) {
-		if (fence)
-			api.DestroyFence(mods_device, fence, NULL);
+		doom(VK_OBJECT_TYPE_FENCE, fence);
 		// Left to MIRROR_KEEP_FRAMES, and to being recorded again
 		for (CmdState *state : states)
 			state->resubmitted = true;
@@ -6374,7 +6518,7 @@ static void release_unused_mod_sets()
 static void destroy_mod_sets()
 {
 	for (VkDescriptorPool pool : set_pools)
-		api.DestroyDescriptorPool(mods_device, pool, NULL);
+		doom(VK_OBJECT_TYPE_DESCRIPTOR_POOL, pool);
 	set_pools.clear();
 	spare_sets.clear();
 	mod_sets.clear();
@@ -6601,7 +6745,7 @@ static void destroy_variants(bool all)
 	ReleaseSRWLockExclusive(&registry_lock);
 
 	for (VkPipeline pipeline : dead)
-		api.DestroyPipeline(mods_device, pipeline, NULL);
+		doom(VK_OBJECT_TYPE_PIPELINE, pipeline);
 }
 
 // -----------------------------------------------------------------------------
@@ -9842,20 +9986,7 @@ static void destroy_retired_objects(bool all)
 			i++;
 			continue;
 		}
-		switch (retired.type) {
-			case VK_OBJECT_TYPE_PIPELINE:
-				api.DestroyPipeline(mods_device, (VkPipeline)retired.handle, NULL);
-				break;
-			case VK_OBJECT_TYPE_PIPELINE_LAYOUT:
-				api.DestroyPipelineLayout(mods_device, (VkPipelineLayout)retired.handle, NULL);
-				break;
-			case VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT:
-				api.DestroyDescriptorSetLayout(mods_device, (VkDescriptorSetLayout)retired.handle, NULL);
-				break;
-			case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
-				api.DestroyDescriptorPool(mods_device, (VkDescriptorPool)retired.handle, NULL);
-				break;
-		}
+		doom(retired.type, retired.handle);
 		retired_objects[i] = retired_objects.back();
 		retired_objects.pop_back();
 	}
@@ -9869,8 +10000,7 @@ static void forget_patching()
 {
 	retire_patching();
 	destroy_retired_objects(true);
-	if (patch_sampler)
-		api.DestroySampler(mods_device, patch_sampler, NULL);
+	doom(VK_OBJECT_TYPE_SAMPLER, patch_sampler);
 	patch_sampler = VK_NULL_HANDLE;
 	AcquireSRWLockExclusive(&registry_lock);
 	game_layouts.clear();
@@ -10856,8 +10986,8 @@ static void note_checkpoint(VkPipelineStageFlags stage, const void *marker)
 
 // What GPU addresses are bound to, see VkModsAddressBinding: those bound now,
 // by where they start, and the last that were let go of. ours is whether it
-// was bound or let go of with the lock of dx12/Bridge.h held, which is how
-// everything of ours is made and destroyed.
+// was bound with the lock of dx12/Bridge.h held, which is how everything of
+// ours is made, or let go of with it.
 struct AddressRange {
 	UINT64 base, size, handle;
 	VkObjectType type;

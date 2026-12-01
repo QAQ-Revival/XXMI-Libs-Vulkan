@@ -139,6 +139,13 @@ their existing duration defaults.
   frame is presented at once, late or not at all before the next frame
   ends (`dx12_present_fault = 1`), neither with `dx12_present_fault = 2`,
   and `dx12_trace_variables` has to tell each write.
+- `churn.sh [shared] [generated] [own]`: runs `case/tests/churn_textures.ini`
+  for 40 s with `dx12_unload_idle_seconds = 1` and
+  `share_duplicate_resources = 0`, so that the textures of the mod are let
+  go of and read again every second, also with generated presents by an
+  overlay thread and with `vk_share_textures = 0`. The picture has to stay
+  what it is, and `vk_perf.txt` has to count what the game's device had of
+  them as destroyed once the lock of the DLL was let go of.
 
 Run the other harness options by hand and read their output. These are
 `--overlay`, `--bonetick`, `--unmapped`, `--map2`, `--gpufilled`, `--reload`

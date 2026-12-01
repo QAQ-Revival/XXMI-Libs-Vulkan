@@ -153,6 +153,13 @@ struct VkModsApi {
 void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
+// What was taken out of use with the lock of dx12/Bridge.h held and is to be
+// destroyed without it (dx12_shim_doomed), for Dx12ShimUnlock: taken with the
+// lock, NULL if there is nothing, and destroyed once the lock is let go of, by
+// the same thread
+struct VkModsDoomed;
+VkModsDoomed* VkModsTakeDoomed();
+void VkModsDestroyDoomed(VkModsDoomed *taken);
 
 // For dx12/MergeCheck with [Rendering] dx12_check_merges = 2, with the lock of
 // dx12/Bridge.h held but for the first, which is to follow VkModsDevice.

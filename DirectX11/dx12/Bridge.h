@@ -121,6 +121,18 @@ void Dx12ShimUnlock();
 // By the calling thread
 bool Dx12ShimLockHeld();
 
+// A call that destroys something of a driver's can wait in the kernel for what
+// another thread is to do, and that thread may be waiting for the lock. One
+// game stopped for good that way: vkFreeMemory of the memory of a texture of a
+// mod never came back from D3DKMTDestroyAllocation2, called at a present of
+// the game's device with the lock held. So with the lock, what is to go is
+// only taken out of use and left on a list, and this is set: Dx12ShimUnlock
+// then has the thread that lets go of the lock destroy it, once it has let go.
+// What vk/VkDrawPath.cpp leaves is on a list of its own (VkModsTakeDoomed),
+// the last references to objects of the D3D12 device that were kept until the
+// GPU was done with them (Dx12ShimDeferRelease) on one here.
+extern bool dx12_shim_doomed;
+
 // What the thread that holds the lock is at where it may wait for long, and
 // since when by GetTickCount64: for the lines vk_events.txt gets once nothing
 // has been presented for a while (stall_watch_thread), from a thread that can
@@ -468,6 +480,13 @@ struct Dx12Perf {
 	// them with a pipeline no mod is for, and the time in the driver's
 	// vkQueuePresentKHR
 	LONG64 game_draws, unwanted_draws, game_present_ticks;
+	// By the threads that destroy what was left for when the lock is let go
+	// of (dx12_shim_doomed), with InterlockedAdd64: the objects of the game's
+	// device and the references to objects of the D3D12 device among them, the
+	// bytes of memory of the game's device and of those the ones of textures
+	// the D3D12 device has, the times a thread had any to destroy, and how
+	// long that took in all and at the longest
+	LONG64 doomed_objects, doomed_references, doomed_bytes, doomed_shared_bytes, doomed_turns, doomed_ticks, doomed_longest;
 };
 extern Dx12Perf dx12_perf;
 // The name of the first variable that differed, for written_differed
