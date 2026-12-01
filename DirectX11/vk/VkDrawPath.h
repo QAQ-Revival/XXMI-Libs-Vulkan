@@ -188,13 +188,14 @@ UINT64 VkModsSharedTextureBytes();
 // left with the game's own texture where a mod had set one, by why (what it
 // set had no resource of the D3D12 device, no image could be made of it, the
 // image had yet to be filled, what the D3D12 device has of it could not be made
-// ready, the queues of the game's device were not known), the
+// ready, the queues of the game's device were not known), the times what the
+// mod had set was a texture of the game's own, which is none of those, the
 // textures read where the D3D12 device has them that were given an image of
 // their own for being written again, the times one of those was shown to a
 // draw when the D3D12 device had it evicted, and when it could not be made
 // ready there and the draw got what it held before, and the textures no image
 // could be made of as of now. With the lock of dx12/Bridge.h held.
-void VkModsTexturesMissed(UINT missed[5], UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image);
+void VkModsTexturesMissed(UINT missed[5], UINT *of_game, UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image);
 // And of the textures the game's device was to read where the D3D12 device has
 // them: how many it was given, how many the D3D12 device did not have in the
 // memory of the GPU yet at that time, the times that was waited for with how

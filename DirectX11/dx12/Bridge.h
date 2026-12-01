@@ -140,7 +140,11 @@ extern bool dx12_shim_doomed;
 // without it changes nothing. Also around what is long with the lock held
 // without waiting for anything, the parts of a frame boundary and the engine
 // run for a draw: the lines are to say where a thread that never comes back
-// is, and it was in none of the waits the one time that happened.
+// is, and it was in none of the waits the one time that happened. A thread
+// that takes the lock starts with nothing noted, and one that has let go of it
+// puts nothing back: the thread that took the lock next had its own noted by
+// then, and was left for good with what this one put back over it, which is
+// how a present that never came back was told as a draw of 71 s before.
 extern const char *volatile dx12_shim_doing;
 extern volatile ULONGLONG dx12_shim_doing_since;
 struct Dx12ShimDoing {
@@ -159,7 +163,7 @@ struct Dx12ShimDoing {
 	}
 	~Dx12ShimDoing()
 	{
-		if (!held)
+		if (!held || !Dx12ShimLockHeld())
 			return;
 		dx12_shim_doing = previous;
 		dx12_shim_doing_since = previous_since;

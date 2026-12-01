@@ -3766,6 +3766,11 @@ enum TextureMissed {
 	TEXTURE_MISSED_REASONS
 };
 static UINT textures_missed[TEXTURE_MISSED_REASONS];
+// The times what a mod set there was a texture of the game's own, as one it
+// saved from a slot and puts back: nothing of the D3D12 device, which is as it
+// is to be, and the draw is left with what the game has in the slot. Not
+// counted among the above and not told in vk_events.txt.
+static UINT textures_of_game;
 // Textures read where the D3D12 device has them that were given an image of
 // their own after all, for being written again
 static UINT textures_unshared;
@@ -3899,11 +3904,12 @@ UINT64 VkModsSharedTextureBytes()
 	return shared_texture_bytes;
 }
 
-void VkModsTexturesMissed(UINT missed[5], UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image)
+void VkModsTexturesMissed(UINT missed[5], UINT *of_game, UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image)
 {
 	static_assert(TEXTURE_MISSED_REASONS == 5, "as many as the caller has room for");
 
 	memcpy(missed, textures_missed, sizeof(textures_missed));
+	*of_game = textures_of_game;
 	*unshared = textures_unshared;
 	*shown_evicted = textures_shown_evicted;
 	*shown_stale = textures_shown_stale;
@@ -4399,6 +4405,10 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 	bool make = false;
 
 	if (!resource->resource) {
+		if (resource->foreign) {
+			textures_of_game++;
+			return VK_NULL_HANDLE;
+		}
 		note_no_resource(view, reg);
 		return texture_missed(TEXTURE_MISSED_NO_RESOURCE);
 	}
@@ -10825,6 +10835,8 @@ static void report()
 // dx12/Bridge.h held.
 static void frame_over()
 {
+	Dx12ShimDoing doing("taking out of use what the frames before were given for mods, to be destroyed once the lock is let go of");
+
 	brought.clear();
 	forget_dead_buffers();
 	forget_unused_constants(false);
@@ -10854,6 +10866,9 @@ void VkModsPresent(VkQueue queue)
 	bool all;
 
 	Dx12ShimLock();
+	// For the lines of a game that stops presenting, where no part of this
+	// has one of its own
+	Dx12ShimDoing doing("at a present of the game's device, before the driver is handed it");
 	const bool frame_ended = !frames_by_submission || present_ready_frame.number != rendered_frame.number;
 	frame_presented = true;
 	if (!frames_by_submission)
