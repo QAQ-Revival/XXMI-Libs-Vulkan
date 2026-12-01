@@ -39,7 +39,8 @@
     "vk_events.txt, always written, notes the devices, the reads of the configuration, a present that failed and why, and a game that stops presenting: the thread with the lock, what it is doing, its stack as module+offset (tools/stack_names.py reads it with the d3d11.map of the build) and whether it runs or waits",
     "vk_perf.txt, always written, has a group of lines every 10 s: the frame rates, the lock, the draws the engine ran for and their time, the commands by kind and by what they are of, the memory of the GPU, what the resources of mods are, the buffers copies keep and the draws left with the game's own texture",
     "dx12_check_merges in [Rendering] reads back the textures a mod puts together when they are copied out and later, and tells by squares of 256 texels what differs and which texture bound has the same there; dx12_trace_variables notes each write of the variables and [Resource] sections it names, the pass it was in and whether it was put back",
-    "RabbitFX's Vulkan edition (tools/rabbitfx/build_vkini.py) leaves out the discard the game fades a character by while RabbitFX's censor key is on, in the draws of mods"
+    "RabbitFX's Vulkan edition (tools/rabbitfx/build_vkini.py) leaves out the discard the game fades a character by while RabbitFX's censor key is on, in the draws of mods",
+    "What the game's Vulkan device had of mods is destroyed, and the last references to D3D12 objects kept for the GPU are let go of, once the lock of the engine is let go of: a game with frame generation stopped for good in the driver's freeing of the memory of a texture with that lock held"
   ],
   "validation": "Isolated D3D11 WARP processes; tools/harness/vk draws through a Vulkan device and the D3D12 present path with no game, and compares the pictures of two builds"
 }
