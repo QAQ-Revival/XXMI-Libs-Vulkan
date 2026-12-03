@@ -212,6 +212,9 @@ void Dx12ShimBeforeSubmit(void (*callback)());
 // recorded, the fence is then still signalled anew if any resource is on its
 // way into the memory of the GPU, once it is there.
 void Dx12ShimSubmit(bool read_elsewhere = false);
+// Has the queue wait for the fence of another device to reach the value
+// before it executes the next submission that has anything recorded
+void Dx12ShimWaitFence(ID3D12Fence *fence, UINT64 value);
 // Waits for the submitted work to finish or returns a failure HRESULT. A wait
 // the queue is not known to get past is given up after a short time while
 // other threads are blocked on the lock.

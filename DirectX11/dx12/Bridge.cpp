@@ -895,6 +895,52 @@ static bool read_only(D3D12_RESOURCE_STATES state)
 	return state && !(state & ~READ_STATES);
 }
 
+// The states D3D12 promotes a resource to out of the common state on its first
+// use in an ExecuteCommandLists, without a barrier. Depth states are left out
+// of both, and a texture without simultaneous access only goes to these.
+const D3D12_RESOURCE_STATES BUFFER_PROMOTION_STATES = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+	| D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+	| D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+	| D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_COPY_DEST
+	| D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+const D3D12_RESOURCE_STATES TEXTURE_PROMOTION_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+	| D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+static bool is_buffer(const ShimResource *resource)
+{
+	return resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
+}
+
+// Whether the barrier from before to state can be left to promotion: from the
+// common state, or from read states promotion took the resource to, to more
+// read states. Only for resources the end of the submission returns to the
+// common state (touched), as the next one takes them to start there. Not for
+// depth-stencil textures, which the D3D12 documentation says are never
+// promoted.
+static bool promotes(const ShimResource *resource, UINT index, D3D12_RESOURCE_STATES before,
+		D3D12_RESOURCE_STATES state)
+{
+	if (index != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || resource->foreign
+	    || resource->touched_epoch != dx12_shim_epoch)
+		return false;
+	if (!is_buffer(resource) && (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+		return false;
+	if (state & ~(is_buffer(resource) ? BUFFER_PROMOTION_STATES : TEXTURE_PROMOTION_STATES))
+		return false;
+	return before == D3D12_RESOURCE_STATE_COMMON
+		|| (resource->promoted && read_only(before) && read_only(state));
+}
+
+// Whether the resource is back in the common state once the GPU has executed
+// the submission: a buffer whatever took it out of it, a texture only if
+// promotion alone took it to read states
+static bool decays(const ShimResource *resource)
+{
+	if (!resource->subresource_states.empty())
+		return false;
+	return is_buffer(resource) || (resource->promoted && read_only(resource->state));
+}
+
 static bool prepare_transition(ShimResource *resource, bool write, bool overwrite, bool *retry = nullptr)
 {
 	if (resource->present_queue && resource->present_queue != shim.queue)
@@ -957,7 +1003,13 @@ static bool transition_state(ShimResource *resource, UINT index, D3D12_RESOURCE_
 		state |= before;
 	if (before == state)
 		return state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+	if (promotes(resource, index, before, state)) {
+		resource->promoted = true;
+		before = state;
+		return false;
+	}
 
+	resource->promoted = false;
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 	barrier.Transition.pResource = resource->resource;
 	barrier.Transition.Subresource = index;
@@ -3178,6 +3230,31 @@ void Dx12ShimBeforeSubmit(void (*callback)())
 	before_submit = callback;
 }
 
+// Fences of other devices the next submission waits for, see Dx12ShimWaitFence
+static std::vector<std::pair<ID3D12Fence*, UINT64>> fence_waits;
+
+void Dx12ShimWaitFence(ID3D12Fence *fence, UINT64 value)
+{
+	for (auto &wait : fence_waits) {
+		if (wait.first == fence) {
+			wait.second = max(wait.second, value);
+			return;
+		}
+	}
+	fence->AddRef();
+	fence_waits.push_back({ fence, value });
+}
+
+static void release_fence_waits(bool wait)
+{
+	for (auto &entry : fence_waits) {
+		if (wait)
+			shim.queue->Wait(entry.first, entry.second);
+		entry.first->Release();
+	}
+	fence_waits.clear();
+}
+
 void Dx12ShimSubmit(bool read_elsewhere)
 {
 	ID3D12CommandList *lists[2];
@@ -3223,8 +3300,14 @@ void Dx12ShimSubmit(bool read_elsewhere)
 
 	// By index: the first transition of a resource in a submission is
 	// what adds it, which none of these is
-	for (size_t i = 0; i < touched.size(); i++)
-		Dx12ShimSetState(touched[i], D3D12_RESOURCE_STATE_COMMON);
+	for (size_t i = 0; i < touched.size(); i++) {
+		ShimResource *resource = touched[i];
+		if (decays(resource))
+			resource->state = D3D12_RESOURCE_STATE_COMMON;
+		else
+			Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
+		resource->promoted = false;
+	}
 	touched.clear();
 
 	if (early_open) {
@@ -3245,8 +3328,10 @@ void Dx12ShimSubmit(bool read_elsewhere)
 			replace_list(&early_list, early_allocators[current_early_allocator].allocator, L"3DMigoto mods, early");
 		if (FAILED(shim_hr))
 			replace_list(&shim_list, allocators[current_allocator].allocator, L"3DMigoto mods");
+		release_fence_waits(false);
 	} else {
 		Dx12ShimResidencyWait(shim.queue);
+		release_fence_waits(true);
 		shim.queue->ExecuteCommandLists(count, lists);
 	}
 	signal_shim_queue(++fence_signalled);

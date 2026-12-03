@@ -59,7 +59,6 @@
 #include "lock.h"
 
 #include "HackerDXGI.h"
-#include "HookedDevice.h"
 #include "HookedDXGI.h"
 
 #include "log.h"
@@ -76,6 +75,7 @@
 #include "vk/VkHooks.h"
 #include "desktop/Channel.h"
 #include "ReShadeRuntime.hpp"
+#include "HookSupport.h"
 
 
 // -----------------------------------------------------------------------------
@@ -116,11 +116,13 @@ void InstallSetWindowPosHook()
 		return;
 
 	HMODULE user32 = GetModuleHandleW(L"user32.dll");
-
-	bool success = QueueHook(user32, "SetWindowPos", Hooked_SetWindowPos, &fnOrigSetWindowPos);
-
-	if (success)
-		success = InstallQueuedHooks();
+	bool success;
+	{
+		HookLockGuard hook_lock;
+		success = QueueHook(user32, "SetWindowPos", Hooked_SetWindowPos, &fnOrigSetWindowPos);
+		if (success)
+			success = InstallQueuedHooks();
+	}
 
 	if (!success)
 	{
@@ -287,7 +289,8 @@ void HackerSwapChain::RunFrameActions()
 	uint64_t system_tick_count = GetSystemTicks();
 
 	G->gFrameTime = (system_tick_count - G->gSystemTickCount) / 1'000'000.0f;
-	G->gTime = (system_tick_count - G->ticks_at_launch) / 1'000'000.0f;
+	const float elapsed = (system_tick_count - G->ticks_at_launch) / 1'000'000.0f;
+	G->gTime.store(elapsed, std::memory_order_relaxed);
 
 	G->gSystemTickCount = system_tick_count;
 
@@ -302,6 +305,7 @@ void HackerSwapChain::RunFrameActions()
 	// affect something at the start of the frame.
 	RunCommandList(mHackerDevice, mHackerContext, &G->present_command_list, NULL, false);
 	PublishActivityChannel();
+	VideoFrameEnd(mHackerContext->GetPassThroughOrigContext1());
 
 	if (G->analyse_frame) {
 		// We don't allow hold to be changed mid-frame due to potential
@@ -343,13 +347,13 @@ void HackerSwapChain::RunFrameActions()
 	// This way resources will be loaded properly before modded object appear on screen and cause crash
 	if (G->gConfigInitialized) {
 		// Autosave persistent variables every gSettingsAutoSaveInterval seconds
-		if (G->gTime - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval) {
+		if (elapsed - G->gSettingsSaveTime > G->gSettingsAutoSaveInterval) {
 			SavePersistentSettings(false, true);
 			//LogOverlay(LOG_INFO, "Saved Persistent Variables\n");
 		}
 	}
 	else {
-		if (G->gTime > G->gConfigInitializationDelay) {
+		if (elapsed > G->gConfigInitializationDelay) {
 			G->gConfigInitialized = true;
 			ReloadConfig(mHackerDevice);
 		}
@@ -373,7 +377,7 @@ void HackerSwapChain::RunFrameActions()
 	// reload. It doesn't really matter which side we do it on at the
 	// moment, but let's do it last, because logically it makes sense to be
 	// incremented when we call the original present call:
-	G->frame_no++;
+	G->frame_no.fetch_add(1, std::memory_order_relaxed);
 	mHackerContext->ResetCallCounters();
 	// The overlay and the desktop channel bind on the context directly:
 	mHackerContext->ForgetGameBindings();
@@ -659,10 +663,6 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 
 		if (G->hunting == HUNTING_MODE_ENABLED)
 			UpdateHuntingBufferSelection(mHackerDevice);
-
-		if (G->track_region_hashes) {
-			ClearRegionHashesGlobalCache();
-		}
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs

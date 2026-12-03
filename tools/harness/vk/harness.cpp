@@ -28,6 +28,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VK_NO_PROTOTYPES
+#include "../common/dhash_fixture.h"
 #include <vulkan/vulkan.h>
 
 #include <stdio.h>
@@ -241,7 +242,9 @@ int main(int argc, char **argv)
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
-	bool lowmip = false;
+	bool lowmip = false, bc5_fixture = false, bc7_fixture = false;
+	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
+	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
 	// 1 being that of the level above it too
 	bool wide = false;
@@ -268,8 +271,7 @@ int main(int argc, char **argv)
 	// --rewrite: halfway through, the indices in the pool are written in
 	// another order, which is other indices with another hash for the same draw
 	bool rewrite = false;
-	// --bonetick: the first bone of the pool is another every frame, the
-	// last of which is printed, for the picture to be checked against
+	// The red and green channels on separate pages identify the frame each SRV read.
 	bool bonetick = false;
 	// --modular: the game's draw as the modular mods find it (uses the pool): three
 	// vertex streams (positions, colours, bone indices of 12 bytes), the constants
@@ -380,6 +382,32 @@ int main(int argc, char **argv)
 			gpufilled = true;
 		else if (!strcmp(argv[i], "--bigpool"))
 			bigpool = true;
+		else if (!strcmp(argv[i], "--bc5-khr-instance"))
+			bc5_fixture = khr_instance = true;
+		else if (!strcmp(argv[i], "--bc5-block-copy"))
+			bc5_fixture = block_copy = true;
+		else if (!strcmp(argv[i], "--bc5-mip-order"))
+			bc5_fixture = mip_order = true;
+		else if (!strcmp(argv[i], "--bc5-submit2"))
+			bc5_fixture = submit2_fixture = true;
+		else if (!strcmp(argv[i], "--bc5-stage"))
+			bc5_fixture = submit2_fixture = staged_signal = true;
+		else if (!strcmp(argv[i], "--bc5-inline"))
+			bc5_fixture = refresh_fixture = inline_refresh = true;
+		else if (!strcmp(argv[i], "--bc5-tiles"))
+			bc5_fixture = partial_fixture = tiled_fixture = true;
+		else if (!strcmp(argv[i], "--bc5-discard-mip"))
+			bc5_fixture = partial_fixture = discard_mip = true;
+		else if (!strcmp(argv[i], "--bc5-partial"))
+			bc5_fixture = partial_fixture = true;
+		else if (!strcmp(argv[i], "--bc5-refresh"))
+			bc5_fixture = refresh_fixture = true;
+		else if (!strcmp(argv[i], "--bc5-discard"))
+			bc5_fixture = refresh_fixture = discard_refresh = true;
+		else if (!strcmp(argv[i], "--bc5-mip"))
+			bc5_fixture = true;
+		else if (!strcmp(argv[i], "--bc7-mip"))
+			bc7_fixture = true;
 		else if (!strcmp(argv[i], "--lowmip"))
 			lowmip = true;
 		else if (!strcmp(argv[i], "--wide"))
@@ -450,23 +478,31 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	// vulkan-1.dll loaded and unloaded before the real use, as a probe of an
-	// engine would: 1 to load it again at the same address, 2 elsewhere
 	if (reload) {
-		// A D3D11 support check first, which opens the log of the DLL as a game would
+		if (reload == 1 || reload == 2) {
+			const bool inspect_only = reload == 2;
+			HMODULE probe = LoadLibraryExW(L"vulkan-1.dll", NULL, inspect_only ? DONT_RESOLVE_DLL_REFERENCES : 0);
+			if (!probe)
+				return 1;
+			HMODULE unrelated = LoadLibraryW(L"version.dll");
+			if (!unrelated || !FreeLibrary(unrelated) || !FreeLibrary(probe))
+				return 1;
+			HMODULE remaining = GetModuleHandleW(L"vulkan-1.dll");
+			if (inspect_only && remaining) {
+				printf("FAILED: the inspection-only Vulkan loader was pinned\n");
+				return 1;
+			}
+			if (!inspect_only && load_dll && remaining != probe) {
+				printf("FAILED: the executable Vulkan loader was not kept loaded\n");
+				return 1;
+			}
+		}
+		// A D3D11 support check opens the log of the DLL as a game would
 		HRESULT (WINAPI *create_device)(void*, int, HMODULE, UINT, const void*, UINT, UINT, void**, void*, void**) =
 			(HRESULT (WINAPI*)(void*, int, HMODULE, UINT, const void*, UINT, UINT, void**, void*, void**))GetProcAddress(GetModuleHandleA("d3d11.dll"), "D3D11CreateDevice");
 		printf("d3d11.dll %p, D3D11CreateDevice %p\n", GetModuleHandleA("d3d11.dll"), create_device);
 		if (create_device)
 			printf("D3D11CreateDevice %p = 0x%lx\n", create_device, create_device(NULL, 1, NULL, 0, NULL, 0, 7, NULL, NULL, NULL));
-		if (reload != 3) {
-			HMODULE probe = LoadLibraryW(L"vulkan-1.dll");
-			while (GetModuleHandleW(L"vulkan-1.dll"))
-				FreeLibrary(probe);
-			if (reload == 2 && !VirtualAlloc(probe, 0x10000, MEM_RESERVE, PAGE_NOACCESS))
-				printf("FAILED reserving the old address of vulkan-1.dll\n");
-			printf("vulkan-1.dll probed at %p and unloaded\n", probe);
-		}
 	}
 
 	// --reload 3: the code the DLL patched in vulkan-1.dll put back as it was,
@@ -522,7 +558,7 @@ int main(int argc, char **argv)
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
 	VkInstanceCreateInfo instance_info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 	VkInstance instance;
-	app.apiVersion = vb2 ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+	app.apiVersion = vb2 || submit2_fixture ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
 	instance_info.pApplicationInfo = &app;
 	instance_info.enabledExtensionCount = ARRAYSIZE(instance_extensions);
 	instance_info.ppEnabledExtensionNames = instance_extensions;
@@ -579,6 +615,8 @@ int main(int argc, char **argv)
 		VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME };
 	if (!share)
 		device_extensions.resize(1);
+	if (khr_instance)
+		device_extensions.push_back(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME);
 	if (map2)
 		device_extensions.push_back(VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
 	VkPhysicalDeviceExtendedDynamicStateFeaturesEXT dynamic_state_features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
@@ -613,12 +651,21 @@ int main(int argc, char **argv)
 	queue_info.queueFamilyIndex = family;
 	queue_info.queueCount = 1;
 	queue_info.pQueuePriorities = &priority;
+	VkPhysicalDeviceFeatures features{};
+	features.textureCompressionBC = bc5_fixture || bc7_fixture;
+	device_info.pEnabledFeatures = &features;
 	device_info.queueCreateInfoCount = 1;
 	device_info.pQueueCreateInfos = &queue_info;
 	device_info.enabledExtensionCount = (uint32_t)device_extensions.size();
 	device_info.ppEnabledExtensionNames = device_extensions.data();
 	if (vb2)
 		device_info.pNext = &dynamic_state_features;
+	VkPhysicalDeviceSynchronization2Features sync2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES};
+	if (submit2_fixture) {
+		sync2.synchronization2 = VK_TRUE;
+		sync2.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext = &sync2;
+	}
 	CHECK(vk.CreateDevice(physical, &device_info, NULL, &device));
 
 	if (instance_path) {
@@ -644,6 +691,12 @@ int main(int argc, char **argv)
 		}
 	}
 
+	auto queue_submit2 = (PFN_vkQueueSubmit2)vk.GetDeviceProcAddr(device, "vkQueueSubmit2");
+	VkSemaphore early_signal{};
+	if (staged_signal) {
+		VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+		CHECK(vk.CreateSemaphore(device, &semaphore_info, nullptr, &early_signal));
+	}
 	VkQueue queue;
 	vk.GetDeviceQueue(device, family, 0, &queue);
 
@@ -970,7 +1023,8 @@ int main(int argc, char **argv)
 	void *texels_mapped;
 	VkDeviceMemory texels_source_memory;
 	VkBuffer texels_source = VK_NULL_HANDLE;
-	VkDeviceSize texel_bytes = lowmip ? 80 : 16;
+	VkDeviceSize texel_bytes = lowmip || bc5_fixture || bc7_fixture ? 80 : 16;
+	if ((bc5_fixture || bc7_fixture) && (lowmip || gpufilled)) return 1;
 	VkBuffer texels = make_buffer(texel_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | (gpufilled ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &texels_memory);
 	if (gpufilled) {
@@ -991,6 +1045,9 @@ int main(int argc, char **argv)
 		CHECK(vk.MapMemory(device, texels_memory, 0, VK_WHOLE_SIZE, 0, &texels_mapped));
 	}
 	memset(texels_mapped, 0xff, (size_t)texel_bytes);
+	if (bc5_fixture || bc7_fixture)
+		for (unsigned block = 0; block < 5; ++block)
+			fill_dhash_block((char*)texels_mapped + block * 16, bc7_fixture, block == 4);
 	if (unmapped && map2) {
 		PFN_vkUnmapMemory2KHR unmap_memory2 = (PFN_vkUnmapMemory2KHR)vk.GetDeviceProcAddr(device, "vkUnmapMemory2KHR");
 		VkMemoryUnmapInfoKHR unmap_info = { VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR };
@@ -1003,6 +1060,11 @@ int main(int argc, char **argv)
 	texture_info.format = VK_FORMAT_R8G8B8A8_UNORM;
 	texture_info.extent = { 2, lowmip && wide ? 1u : 2u, 1 };
 	texture_info.mipLevels = 1;
+	if (bc5_fixture || bc7_fixture) {
+		texture_info.format = bc7_fixture ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC5_UNORM_BLOCK;
+		texture_info.extent = {8, 8, 1};
+		texture_info.mipLevels = 2;
+	}
 	texture_info.arrayLayers = 1;
 	texture_info.samples = VK_SAMPLE_COUNT_1_BIT;
 	texture_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -1015,8 +1077,13 @@ int main(int argc, char **argv)
 	CHECK(vk.BindImageMemory(device, texture, texture_memory, 0));
 	texture_view_info.image = texture;
 	texture_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	texture_view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+	texture_view_info.format = texture_info.format;
 	texture_view_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	texture_view_info.subresourceRange.baseMipLevel = partial_fixture ? 0 : texture_info.mipLevels - 1;
+	if (mip_order) {
+		texture_view_info.subresourceRange.baseMipLevel = 0;
+		texture_view_info.subresourceRange.levelCount = 2;
+	}
 	CHECK(vk.CreateImageView(device, &texture_view_info, NULL, &texture_view));
 	sampler_info.maxLod = 16;
 	CHECK(vk.CreateSampler(device, &sampler_info, NULL, &sampler));
@@ -1024,12 +1091,16 @@ int main(int argc, char **argv)
 	VkImage full = VK_NULL_HANDLE;
 	VkDeviceMemory full_memory;
 	UINT full_height = wide ? 1 : 4;
-	if (lowmip) {
+	if (lowmip || block_copy) {
 		VkImageCreateInfo full_info = texture_info;
 		VkMemoryRequirements full_needs;
 		VkMemoryAllocateInfo full_allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 
 		full_info.extent = { 4, full_height, 1 };
+		if (block_copy) {
+			full_info.format = VK_FORMAT_R32G32B32A32_UINT;
+			full_info.extent = {2, 2, 1};
+		}
 		full_info.mipLevels = 2;
 		full_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 		CHECK(vk.CreateImage(device, &full_info, NULL, &full));
@@ -1045,7 +1116,7 @@ int main(int argc, char **argv)
 	texture_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	texture_barrier.srcQueueFamilyIndex = texture_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	texture_barrier.image = texture;
-	texture_barrier.subresourceRange = texture_view_info.subresourceRange;
+	texture_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, texture_info.mipLevels, 0, 1};
 	texture_copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	texture_copy.imageExtent = texture_info.extent;
 	CHECK(vk.BeginCommandBuffer(cmd, &begin));
@@ -1058,7 +1129,7 @@ int main(int argc, char **argv)
 		vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &filled, 0, NULL, 0, NULL);
 	}
 	vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &texture_barrier);
-	if (lowmip) {
+	if (lowmip || block_copy) {
 		VkImageMemoryBarrier full_barrier = texture_barrier;
 		VkBufferImageCopy levels[2] = {};
 		VkImageCopy copy = {};
@@ -1071,6 +1142,11 @@ int main(int argc, char **argv)
 		levels[1].bufferOffset = 4 * full_height * 4;
 		levels[1].imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 };
 		levels[1].imageExtent = texture_info.extent;
+		if (block_copy) {
+			levels[0].imageExtent = {2, 2, 1};
+			levels[1].bufferOffset = 64;
+			levels[1].imageExtent = {1, 1, 1};
+		}
 		vk.CmdCopyBufferToImage(cmd, texels, full, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, levels);
 		full_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		full_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -1079,8 +1155,52 @@ int main(int argc, char **argv)
 		vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &full_barrier);
 		copy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1 };
 		copy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-		copy.extent = texture_info.extent;
+		copy.extent = levels[1].imageExtent;
+		if (block_copy) copy.dstSubresource.mipLevel = 1;
 		vk.CmdCopyImage(cmd, full, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+	} else if (bc5_fixture || bc7_fixture) {
+		VkBufferImageCopy levels[2] = {texture_copy, texture_copy};
+		if (partial_fixture && !discard_mip)
+			levels[0].imageExtent.height = 4;
+		levels[1].bufferOffset = 64;
+		levels[1].imageSubresource.mipLevel = 1;
+		levels[1].imageExtent = {4, 4, 1};
+		if (mip_order)
+			std::swap(levels[0], levels[1]);
+		if (khr_instance) {
+			auto copy = (PFN_vkCmdCopyBufferToImage2KHR)get_instance(instance, "vkCmdCopyBufferToImage2KHR");
+			if (!copy) return 1;
+			VkBufferImageCopy2 regions[2]{};
+			for (unsigned i = 0; i < 2; ++i) {
+				regions[i].sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+				regions[i].bufferOffset = levels[i].bufferOffset;
+				regions[i].imageSubresource = levels[i].imageSubresource;
+				regions[i].imageExtent = levels[i].imageExtent;
+			}
+			VkCopyBufferToImageInfo2 info{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
+			info.srcBuffer = texels;
+			info.dstImage = texture;
+			info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			info.regionCount = 2;
+			info.pRegions = regions;
+			copy(cmd, &info);
+		} else {
+			vk.CmdCopyBufferToImage(cmd, texels, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, levels);
+		}
+		if (discard_mip) {
+			auto discard = texture_barrier;
+			discard.subresourceRange.levelCount = 1;
+			discard.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 0, nullptr, 0, nullptr, 1, &discard);
+		}
+		if (tiled_fixture || discard_mip) {
+			auto bottom = levels[0];
+			bottom.bufferOffset = 32;
+			bottom.imageOffset.y = 4;
+			bottom.imageExtent.height = 4;
+			vk.CmdCopyBufferToImage(cmd, texels, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bottom);
+		}
 	} else {
 		vk.CmdCopyBufferToImage(cmd, texels, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &texture_copy);
 	}
@@ -1199,6 +1319,11 @@ int main(int argc, char **argv)
 	VkDescriptorBufferInfo bones_info = { pool_buffer, 16384, 8 << 20 };
 	VkWriteDescriptorSet bones_write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
 	memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
+	float *range_bone = (float*)((char*)pool_mapped + 16384 + 4096);
+	range_bone[0] = 0;
+	range_bone[1] = 0.75f;
+	range_bone[2] = 0;
+	range_bone[3] = 1;
 	bones_write.dstSet = descriptor_set;
 	bones_write.dstBinding = 2;
 	bones_write.descriptorCount = 1;
@@ -1574,7 +1699,7 @@ int main(int argc, char **argv)
 	ULONGLONG start = GetTickCount64();
 	unsigned frames = 0;
 	LARGE_INTEGER frequency, before, after;
-	std::vector<double> recording_ms;
+	std::vector<double> recording_ms, queue_submit_ms;
 	// The CPU time of the thread, which leaves out its waits for the GPU
 	ULONG64 cycles_before, cycles_after;
 	std::vector<ULONG64> cycles;
@@ -1595,6 +1720,7 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frame_start;
 	QueryPerformanceCounter(&frame_start);
 	for (bool last = false; !last;) {
+		LONGLONG submit_ticks = 0;
 		ULONGLONG elapsed = GetTickCount64() - start;
 		last = frame_limit ? frames + 1 >= frame_limit && elapsed >= min_seconds * 1000 : elapsed >= seconds * 1000;
 		int in_window = appear && frames >= 120 ? (int)((frames - 120) % appear) : -1;
@@ -1623,6 +1749,38 @@ int main(int argc, char **argv)
 		pass_begin.clearValueCount = 1;
 		pass_begin.pClearValues = &clear;
 
+		auto refresh_texture = [&](VkCommandBuffer target) {
+			VkImageMemoryBarrier barrier = texture_barrier;
+			barrier.subresourceRange = texture_view_info.subresourceRange;
+			barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			vk.CmdPipelineBarrier(target, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				0, 0, NULL, 0, NULL, 1, &barrier);
+			VkBufferImageCopy copy{};
+			copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1};
+			copy.imageExtent = {4, 4, 1};
+			vk.CmdCopyBufferToImage(target, texels, texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+			std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
+			std::swap(barrier.oldLayout, barrier.newLayout);
+			vk.CmdPipelineBarrier(target, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				0, 0, NULL, 0, NULL, 1, &barrier);
+		};
+		if (refresh_fixture && !inline_refresh && frames == 20) {
+			CHECK(vk.BeginCommandBuffer(cmd, &begin));
+			refresh_texture(cmd);
+			CHECK(vk.EndCommandBuffer(cmd));
+			if (discard_refresh) {
+				CHECK(vk.ResetCommandBuffer(cmd, 0));
+			} else {
+				VkSubmitInfo upload{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+				upload.commandBufferCount = 1;
+				upload.pCommandBuffers = &cmd;
+				CHECK(vk.QueueSubmit(queue, 1, &upload, VK_NULL_HANDLE));
+				CHECK(vk.QueueWaitIdle(queue));
+			}
+		}
 		if (rewrite && (frame_limit ? frames >= frame_limit / 2 : GetTickCount64() - start >= seconds * 500)) {
 			static const uint16_t other[6] = { 0, 2, 1, 0, 3, 2 };
 			memcpy((char*)pool_mapped + pool_ib, other, sizeof(other));
@@ -1637,8 +1795,10 @@ int main(int argc, char **argv)
 			standin_views[0] = VK_NULL_HANDLE;
 			printf("stand-in from frame %u\n", frames);
 		}
-		if (bonetick && pool_path)
+		if (bonetick && pool_path) {
 			((float*)((char*)pool_mapped + 16384))[0] = (float)(frames % 200 + 20) / 255.0f;
+			range_bone[1] = (float)(235 - frames % 200) / 255.0f;
+		}
 		if (cbring) {
 			memset((char*)pool_mapped + 2048 + constants_offset, 0, sizeof(constants));
 			constants_offset = 4096 + (frames % cbring) * 256;
@@ -1660,6 +1820,8 @@ int main(int argc, char **argv)
 			VkCommandBuffer part_cmd = frame_cmds[submission];
 			bool first_part = submission == 0, last_part = submission == submits - 1;
 			CHECK(vk.BeginCommandBuffer(part_cmd, &begin));
+			if (inline_refresh && first_part && frames >= 20)
+				refresh_texture(part_cmd);
 			if (first_part && last && !strcmp(upload, "lastfill")) {
 				VkBufferMemoryBarrier filled = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
 				filled.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1759,7 +1921,39 @@ int main(int argc, char **argv)
 				part_submit.pCommandBuffers = &frame_cmds[part];
 				part_submit.signalSemaphoreCount = part == submits - 1 || !unsignalled_parts ? 1 : 0;
 				part_submit.pSignalSemaphores = part == submits - 1 ? &rendered : &chain[part];
-				CHECK(vk.QueueSubmit(queue, 1, &part_submit, VK_NULL_HANDLE));
+				LARGE_INTEGER submit_start, submit_end;
+				QueryPerformanceCounter(&submit_start);
+				if (submit2_fixture) {
+					VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+					wait.semaphore = *part_submit.pWaitSemaphores;
+					wait.stageMask = wait_stage;
+					VkSemaphoreSubmitInfo signals[2]{};
+					signals[0].sType = signals[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+					signals[0].semaphore = *part_submit.pSignalSemaphores;
+					signals[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+					signals[1].semaphore = early_signal;
+					signals[1].stageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+					VkCommandBufferSubmitInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+					command.commandBuffer = frame_cmds[part];
+					VkSubmitInfo2 info{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+					info.commandBufferInfoCount = 1;
+					info.pCommandBufferInfos = &command;
+					info.waitSemaphoreInfoCount = part_submit.waitSemaphoreCount;
+					info.pWaitSemaphoreInfos = &wait;
+					info.signalSemaphoreInfoCount = staged_signal ? 2 : part_submit.signalSemaphoreCount;
+					info.pSignalSemaphoreInfos = signals;
+					CHECK(queue_submit2(queue, 1, &info, VK_NULL_HANDLE));
+					if (staged_signal) {
+						VkSubmitInfo2 consume{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+						consume.waitSemaphoreInfoCount = 1;
+						consume.pWaitSemaphoreInfos = &signals[1];
+						CHECK(queue_submit2(queue, 1, &consume, VK_NULL_HANDLE));
+					}
+				} else {
+					CHECK(vk.QueueSubmit(queue, 1, &part_submit, VK_NULL_HANDLE));
+				}
+				QueryPerformanceCounter(&submit_end);
+				submit_ticks += submit_end.QuadPart - submit_start.QuadPart;
 			}
 		}
 		// What the presents of frame generation submit
@@ -1775,6 +1969,7 @@ int main(int argc, char **argv)
 		// Not the first frames, which have everything made
 		if (frames >= 30) {
 			recording_ms.push_back((double)(after.QuadPart - before.QuadPart) * 1000 / frequency.QuadPart);
+			queue_submit_ms.push_back((double)submit_ticks * 1000 / frequency.QuadPart);
 			cycles.push_back(cycles_after - cycles_before);
 		}
 
@@ -1874,8 +2069,10 @@ int main(int argc, char **argv)
 		printf("last bone: %u\n", (frames - 1) % 200 + 20);
 	if (!recording_ms.empty()) {
 		std::sort(recording_ms.begin(), recording_ms.end());
+		std::sort(queue_submit_ms.begin(), queue_submit_ms.end());
 		std::sort(cycles.begin(), cycles.end());
 		printf("recording and submitting: %.3f ms a frame (median)\n", recording_ms[recording_ms.size() / 2]);
+		printf("vkQueueSubmit: %.3f ms a frame (median)\n", queue_submit_ms[queue_submit_ms.size() / 2]);
 		printf("recording and submitting: %.3f million cycles of the thread a frame (median)\n", cycles[cycles.size() / 2] / 1e6);
 	}
 
@@ -1910,6 +2107,8 @@ int main(int argc, char **argv)
 	vk.DestroyDescriptorSetLayout(device, set_layout, NULL);
 	vk.DestroySemaphore(device, acquired, NULL);
 	vk.DestroySemaphore(device, rendered, NULL);
+	if (early_signal)
+		vk.DestroySemaphore(device, early_signal, nullptr);
 	for (VkSemaphore semaphore : chain)
 		vk.DestroySemaphore(device, semaphore, NULL);
 	for (uint32_t n = 0; n < image_count; n++) {

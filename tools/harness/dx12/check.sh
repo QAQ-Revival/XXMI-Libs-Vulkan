@@ -22,6 +22,10 @@
 #          leaving the variables and ini params as the frame did, also a
 #          variable written in a custom shader section of [Present]; with two
 #          draws a frame (draw-from) every present is still a frame
+#   present-gbv  the mod of present without and with bb, run with GPU-based
+#          validation (harness.cpp gpu-debug): no debug layer errors, so no
+#          resource of ours is used in a state other than the one D3D12 has it
+#          in; needs the debug layer (Graphics Tools)
 #   present-fg, present-fg-bb, present-fg-var  the pictures of present
 #          without bb, with bb, and of the custom shader section's variable,
 #          with 1 and 5 generated presents made from a thread of their own,
@@ -77,6 +81,9 @@
 #          (bundle-initial): the list that executes it goes by what it set
 #   bundle-draws  the draws in the bundles too: the draw path leaves them
 #          alone, so test.ini changes nothing
+#   video  the mod's mesh drawn with a type = Video texture (../video/case/frames.mp4,
+#          frame_number clock without loop) shows the colour of the video's last
+#          frame by frame 60, as a DDS of that colour does
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here" || exit 1
 [ -x run/harness.exe ] || { echo "no run folder: run setup.sh first"; exit 1; }
@@ -1011,6 +1018,28 @@ run_present() {
 	fi
 }
 
+run_present_gbv() {
+	local m status errors fail=""
+	present_prepare || { present_restore 2>/dev/null; echo "present-gbv: FAILED to prepare the mod"; ok=0; return; }
+	sed -i 's/^log_level = info$/log_level = disabled/' run/d3dx.ini
+	for m in sum bb; do
+		present_mode $m
+		(cd run && timeout 60 ./harness.exe gpu-debug frames=120 >present-gbv-$m.out 2>&1); status=$?
+		errors=$(grep -c 'D3D12 debug error' run/present-gbv-$m.out)
+		if [ "$errors" != 0 ]; then
+			fail="$fail $m: $errors debug layer errors, see run/present-gbv-$m.out;"
+		elif [ $status != 0 ]; then
+			fail="$fail $m: exit $status, see run/present-gbv-$m.out (the debug layer needs Graphics Tools);"
+		fi
+	done
+	present_restore
+	if [ -z "$fail" ]; then
+		echo "present-gbv: OK"
+	else
+		echo "present-gbv: FAILED:$fail"; ok=0
+	fi
+}
+
 run_present_fg() {
 	# run_present_fg <check name> sum|bb|var: the pictures of present_mode
 	# with generated=1 and 5 made the ways frame generation makes them
@@ -1067,12 +1096,58 @@ text = open(source, encoding="utf-8").read()
 old = "hash = b090e28e\nhandling = skip\n"
 assert old in text
 text = text.replace(old, "hash = b090e28e\n" + body, 1)
-text += "\n[ResourceFilterTex]\nfilename = mod/test.dds\n\n[FilterTest]\nmatch_dhash = 1042084108210420\n"
+text += "\n[ResourceFilterTex]\nfilename = mod/test.dds\n\n[FilterTest]\nmatch_dhash = 1042084108210420\n\n[FilterTexture40]\nmatch_format = R8G8B8A8_UNORM\nmatch_confidence = 1\nmatch_dhash = 000100ff003fffff\n"
 open(target, "w", encoding="utf-8").write(text)
 EOF
 	[ $? = 0 ] || return
-	(cd run && ./harness.exe frames=900 test dump=filter-$1.bmp 2>&1) | grep "^picture checksum"
+	(cd run && ./harness.exe frames=${3:-900} test ${4:-} dump=filter-$1.bmp 2>&1) | grep "^picture checksum"
 	rm -f run/Mods/test.ini
+}
+
+video_picture() {
+	# video_picture <name> <resource>: the picture of frame 60 with the mod's
+	# mesh drawn with that texture, to run/video-<name>.bmp
+	local status debug=""
+	[ "${DX12_DEBUG:-0}" = 1 ] && debug=debug
+	sed -i "/^\[TextureOverrideMesh100\]/,/^\[/{ s/^ps-t0 = Resource[A-Za-z]*\$/ps-t0 = $2/; }" run/Mods/mod/mod.ini
+	rm -f run/d3d11_log.txt
+	(cd run && timeout 60 ./harness.exe frames=60 dump=video-$1.bmp $debug >video-$1.out 2>&1); status=$?
+	cp run/d3d11_log.txt run/video-$1.log 2>/dev/null
+	return $status
+}
+
+run_video() {
+	local mod=run/Mods/mod/mod.ini fail="" result
+	cp "$mod" "$mod.video-backup" || { echo "video: FAILED to prepare the mod"; ok=0; return; }
+	cp ../video/case/frames.mp4 run/Mods/mod/ && python -I check_video.py dds run/Mods/mod || fail="the files could not be made"
+	cat >> "$mod" <<'EOF2'
+
+[ResourceVideoFrames]
+type = Video
+filename = frames.mp4
+clock = frame_number
+loop = 0
+sync = 1
+color_space = Linear
+
+[ResourceVideoLast]
+filename = video-last.dds
+
+[ResourceVideoFirst]
+filename = video-first.dds
+EOF2
+	if [ -z "$fail" ]; then
+		video_picture video ResourceVideoFrames && video_picture last ResourceVideoLast \
+			&& video_picture first ResourceVideoFirst || fail="a run failed, see run/video-*.out"
+	fi
+	[ -z "$fail" ] && { result=$(python -I check_video.py compare run/video-video.bmp run/video-last.bmp run/video-first.bmp) || fail="$result"; }
+	mv "$mod.video-backup" "$mod"
+	rm -f run/Mods/mod/frames.mp4 run/Mods/mod/video-last.dds run/Mods/mod/video-first.dds
+	if [ -z "$fail" ]; then
+		echo "video: OK ($result)"
+	else
+		echo "video: FAILED, $fail"; ok=0
+	fi
 }
 
 run_filter() {
@@ -1083,6 +1158,54 @@ run_filter() {
 	if [ -z "$base" ] || [ "$base" = "$leak" ]; then
 		echo "filter: FAILED, no difference to tell: base [$base] leak [$leak]"; ok=0; return
 	fi
+	local direct=$(filter_picture direct "ps-t0 = ResourceFilterTex
+" 240)
+	got=$(filter_picture dhash "if ps-t0->HammingDistance(FilterTexture40) == 0
+    ps-t[FilterTexture40] = ref ResourceFilterTex
+endif
+" 240)
+	if [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$(filter_picture original "" 240)" ]; then
+		echo "filter: OK (matched texture 40)"
+	else
+		echo "filter: FAILED, texture 40: want [$direct], got [$got]"; ok=0
+	fi
+	local ini=run/d3dx.ini
+	cp "$ini" "$ini.dhash" || { ok=0; return; }
+	sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' "$ini"
+	for fixture in bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
+		local digest=3c3c3c3c3c3c3c3c
+		[ "$fixture" = bc7-mip ] && digest=000700010000ffff
+		case "$fixture" in bc5-tiles|bc5-refresh) digest=000000000000ffff ;; esac
+		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterCompressed) == 0
+    ps-t0 = ResourceFilterTex
+endif
+
+[FilterCompressed]
+match_dhash = $digest
+" 240 "$fixture")
+		local replaced=$(filter_picture "$fixture-replaced" "ps-t0 = ResourceFilterTex
+" 240 "$fixture")
+		local original=$(filter_picture "$fixture-original" "" 240 "$fixture")
+		if [ -n "$original" ] && [ "$matched" = "$replaced" ] && [ "$original" != "$replaced" ]; then
+			echo "filter: OK ($fixture)"
+		else
+			echo "filter: FAILED, $fixture original [$original], want [$replaced], got [$matched]"; ok=0
+		fi
+	done
+	for fixture in bc5-region-partial bc5-partial bc5-copy-partial bc5-split bc5-alias bc5-overwrite; do
+		local partial=$(filter_picture partial "if ps-t1->HammingDistance(FilterTest) == -1
+    ps-t0 = ResourceFilterTex
+endif
+" 240 "$fixture")
+		local partial_direct=$(filter_picture partial-direct "ps-t0 = ResourceFilterTex
+" 240 "$fixture")
+		if [ -n "$partial" ] && [ "$partial" = "$partial_direct" ]; then
+			echo "filter: OK ($fixture has unknown distance)"
+		else
+			echo "filter: FAILED, $fixture: want [$partial_direct], got [$partial]"; ok=0
+		fi
+	done
+	mv "$ini.dhash" "$ini"
 	got=$(filter_picture restore "run = SnapshotInitialTextures
 ps-t0 = ResourceFilterTex
 ps-t[FilterTest] = ref ResourceFilterTex
@@ -1105,6 +1228,7 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
 	present) run_present ;;
+	present-gbv) run_present_gbv ;;
 	present-fg) run_present_fg $what sum ;;
 	present-fg-bb) run_present_fg $what bb ;;
 	present-fg-var) run_present_fg $what var ;;
@@ -1139,6 +1263,7 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	direct-heap) run_direct_heap ;;
 	bundle) run_bundle ;;
 	bundle-draws) run_bundle_draws ;;
+	video) run_video ;;
 	*) sed -n '2,/^[^#]/{ /^[^#]/!p; }' "$here/check.sh"; exit 1 ;;
 	esac
 done

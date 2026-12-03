@@ -13,7 +13,6 @@
 #include "lock.h"
 
 #include "HackerDevice.h"
-#include "HookedDevice.h"
 #include "FrameAnalysis.h"
 
 #include <D3Dcompiler.h>
@@ -44,8 +43,7 @@
 // different interfaces to the same object, which means that QueryInterface()
 // can be used to traverse between them. They do not however inherit from each
 // other and using C style casting between them will not work. We need to be
-// able to find our HackerDevice from either interface, including hooked
-// versions, so we need to find a common handle to use as a key between them.
+// able to find our HackerDevice from either interface.
 //
 // We could probably get away with calling QueryInterface(IID_ID3D11Device),
 // however COM does not guarantee that pointers returned to the same interface
@@ -97,11 +95,6 @@ HackerDevice* lookup_hacker_device(IUnknown *unknown)
 	// (which is conceivable we might need to do some day if we find a game
 	// that uses that to get back to the real DX interfaces), since doing
 	// so would break the COM guarantee we rely on below.
-	//
-	// HookedDevices will also follow this path, since they hook
-	// QueryInterface and will return the corresponding HackerDevice here,
-	// but even if they didn't they would still be looked up in the map, so
-	// either way we no longer need to call lookup_hooked_device.
 	if (SUCCEEDED(unknown->QueryInterface(IID_HackerDevice, (void**)&ret))) {
 		LogInfo("lookup_hacker_device(%p): Supports HackerDevice\n", unknown);
 		return ret;
@@ -454,11 +447,26 @@ IUnknown* ImmediateContextBindingProxy(HackerDevice *device)
 	return context ? context->GetBindingProxy() : NULL;
 }
 
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext **out)
+{
+	return device->CreateDeferredContext(flags, out);
+}
+
+HRESULT CreateDeferredContext1ForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext1 **out)
+{
+	return device->CreateDeferredContext1(flags, out);
+}
+
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, REFIID iid, void **out)
+{
+	*out = nullptr;
+	Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context;
+	HRESULT hr = device->CreateDeferredContext1(flags, context.GetAddressOf());
+	return FAILED(hr) ? hr : context->QueryInterface(iid, out);
+}
+
 IUnknown* DeviceBindingProxyOf(HackerContext *context)
 {
-	// With device hooks the device DirectX gives back leads to HackerDevice:
-	if (G->enable_hooks & EnableHooks::DEVICE)
-		return NULL;
 	HackerDevice *device = context->GetHackerDevice();
 	IUnknown *proxy = device ? device->GetBindingProxy() : NULL;
 	if (!proxy)
@@ -477,20 +485,11 @@ HackerSwapChain* HackerDevice::GetHackerSwapChain()
 }
 
 
-// Returns the "real" DirectX object. Note that if hooking is enabled calls
-// through this object will go back into 3DMigoto, which would then subject
-// them to extra logging and any processing 3DMigoto applies, which may be
-// undesirable in some cases. This used to cause a crash if a command list
-// issued a draw call, since that would then trigger the command list and
-// recurse until the stack ran out:
 ID3D11Device1* HackerDevice::GetPossiblyHookedOrigDevice1()
 {
 	return mRealOrigDevice1;
 }
 
-// Use this one when you specifically don't want calls through this object to
-// ever go back into 3DMigoto. If hooking is disabled this is identical to the
-// above, but when hooking this will be the trampoline object instead:
 ID3D11Device1* HackerDevice::GetPassThroughOrigDevice1()
 {
 	return mOrigDevice1;
@@ -514,16 +513,6 @@ IUnknown* HackerDevice::GetIUnknown()
 	return mUnknown;
 }
 
-void HackerDevice::HookDevice()
-{
-	// This will install hooks in the original device (if they have not
-	// already been installed from a prior device) which will call the
-	// equivalent function in this HackerDevice. It returns a trampoline
-	// interface which we use in place of mOrigDevice1 to call the real
-	// original device, thereby side stepping the problem that calling the
-	// old mOrigDevice1 would be hooked and call back into us endlessly:
-	mOrigDevice1 = hook_device(mOrigDevice1, this);
-}
 
 
 
@@ -1679,10 +1668,8 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 		return hr;
 	}
 	if (IsBindingProxyInterface(riid, false)) {
-		// With device hooks the game gets DirectX's device in any case.
 		// The reference the call took is the stand-in's:
-		IUnknown *proxy = G->enable_hooks & EnableHooks::DEVICE ? NULL : GetBindingProxy();
-		if (proxy) {
+		if (IUnknown *proxy = GetBindingProxy()) {
 			*ppvObject = proxy;
 			LogDebug("  return binding stand-in %p of %p\n", proxy, mRealOrigDevice1);
 			return hr;
@@ -1695,10 +1682,7 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 
 	if (riid == __uuidof(ID3D11Device))
 	{
-		if (!(G->enable_hooks & EnableHooks::DEVICE)) {
-			// If we are hooking we don't return the wrapped device
-			*ppvObject = this;
-		}
+		*ppvObject = this;
 		LogDebug("  return HackerDevice(%s@%p) wrapper of %p\n", type_name(this), this, mRealOrigDevice1);
 	}
 	else if (riid == __uuidof(ID3D11Device1))
@@ -1727,10 +1711,7 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 			return E_NOINTERFACE;
 		}
 
-		if (!(G->enable_hooks & EnableHooks::DEVICE)) {
-			// If we are hooking we don't return the wrapped device
-			*ppvObject = this;
-		}
+		*ppvObject = this;
 		LogDebug("  return HackerDevice(%s@%p) wrapper of %p\n", type_name(this), this, mRealOrigDevice1);
 	}
 
@@ -2324,14 +2305,12 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			ResourceHandleInfo *handle_info = &G->mResources[*ppBuffer];
 			ForgetTextureOverrideMiss(*ppBuffer);
 			handle_info->type = D3D11_RESOURCE_DIMENSION_BUFFER;
+			handle_info->untracked_generation = GetUntrackedCommandGeneration();
 			handle_info->hash = hash;
 			handle_info->orig_hash = hash;
 			handle_info->data_hash = data_hash;
 
-			// XXX: This is only used for hash tracking, which we
-			// don't enable for buffers for performance reasons:
-			// if (pDesc)
-			//	memcpy(&handle_info->descBuf, pDesc, sizeof(D3D11_BUFFER_DESC));
+			handle_info->buffer_desc = *pNewDesc;
 
 		LeaveCriticalSection(&G->mResourcesLock);
 		new ResourceReleaseTracker(*ppBuffer);
@@ -2986,16 +2965,12 @@ STDMETHODIMP HackerDevice::CreateDeferredContext(THIS_
 		HackerContext *hackerContext = HackerContextFactory(mRealOrigDevice1, origContext1);
 		hackerContext->SetHackerDevice(this);
 		hackerContext->Bind3DMigotoResources();
-
-		if (G->enable_hooks & EnableHooks::DEFERRED_CONTEXTS)
-			hackerContext->HookContext();
-		else
-			*ppDeferredContext = hackerContext;
+		*ppDeferredContext = hackerContext;
 
 		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext, origContext1);
 	}
 
-	LogInfo("  returns result = %x for %p\n", hr, *ppDeferredContext);
+	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);
 	return hr;
 }
 
@@ -3062,8 +3037,6 @@ STDMETHODIMP_(void) HackerDevice::GetImmediateContext(THIS_
 		mHackerContext->Bind3DMigotoResources();
 		if (!G->constants_run)
 			mHackerContext->InitIniParams();
-		if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
-			mHackerContext->HookContext();
 		LogInfo("  HackerContext %p created to wrap %p\n", mHackerContext, *ppImmediateContext);
 	}
 	else if (mHackerContext->GetPossiblyHookedOrigContext1() != *ppImmediateContext)
@@ -3072,8 +3045,7 @@ STDMETHODIMP_(void) HackerDevice::GetImmediateContext(THIS_
 				mHackerContext, mHackerContext->GetPossiblyHookedOrigContext1(), *ppImmediateContext);
 	}
 
-	if (!(G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT))
-		*ppImmediateContext = mHackerContext;
+	*ppImmediateContext = mHackerContext;
 	LogDebug("  returns handle = %p\n", *ppImmediateContext);
 }
 
@@ -3157,16 +3129,12 @@ STDMETHODIMP HackerDevice::CreateDeferredContext1(
 		HackerContext *hackerContext = HackerContextFactory(mRealOrigDevice1, *ppDeferredContext);
 		hackerContext->SetHackerDevice(this);
 		hackerContext->Bind3DMigotoResources();
-
-		if (G->enable_hooks & EnableHooks::DEFERRED_CONTEXTS)
-			hackerContext->HookContext();
-		else
-			*ppDeferredContext = hackerContext;
+		*ppDeferredContext = hackerContext;
 
 		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext, *ppDeferredContext);
 	}
 
-	LogInfo("  returns result = %x for %p\n", hr, *ppDeferredContext);
+	LogInfo("  returns result = %x for %p\n", hr, ppDeferredContext ? *ppDeferredContext : nullptr);
 	return hr;
 }
 

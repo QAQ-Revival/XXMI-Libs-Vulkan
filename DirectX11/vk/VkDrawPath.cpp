@@ -1,4 +1,5 @@
 #include "VkDrawPath.h"
+#include "VkTextureDHash.h"
 
 #include <immintrin.h>
 
@@ -1333,6 +1334,7 @@ static void register_buffer(ShimBuffer *object, uint32_t hash)
 	EnterCriticalSectionPretty(&G->mResourcesLock);
 	ResourceHandleInfo *handle = &G->mResources[object];
 	handle->type = D3D11_RESOURCE_DIMENSION_BUFFER;
+	handle->untracked_generation = GetUntrackedCommandGeneration();
 	handle->hash = hash;
 	handle->orig_hash = hash;
 	handle->data_hash = 0;
@@ -1390,9 +1392,8 @@ static PublishedBuffer* publish_buffer(VkBuffer buffer, UINT bind_flags)
 // as long as the game keeps drawing with that.
 //
 // Most that are asked about are only asked how large they are, and reading
-// all of them took longer than everything else. So the contents are read when
-// something wants them: by the engine a page at a time (a lazy data cache),
-// and by the shim all of it (ShimReadShadow). Once a frame at most: the game
+// all of them took longer than everything else. The engine and the shim read
+// the pages needed by each request. Once a frame at most: the game
 // is taken to have written what a draw reads before recording the draw, and
 // not to write there again before the frame is done.
 
@@ -1444,8 +1445,11 @@ static std::map<std::pair<UINT, UINT>, std::vector<PooledConstants>> constants_p
 // Where the shadow of one is read from, and the pages of it that have been
 const UINT SHADOW_PAGE = 4096;
 
+struct VkBufferBinding {};
+
 struct ConstantsSource {
 	ConstantsKey key;
+	std::weak_ptr<VkBufferBinding> binding;
 	std::vector<bool> pages;
 	UINT pages_left;
 	// Of one with a resource, the pages the resource does not have as the
@@ -1482,8 +1486,10 @@ static void forget_constants(std::map<ConstantsKey, PublishedConstants>::iterato
 	finish_refresh_of(&object->r);
 	// A mod may keep it
 	object->r.shadow_pending = false;
-	object->r.upload_pending = false;
-	constants_sources.erase(&object->r);
+	auto source = constants_sources.find(&object->r);
+	// An incomplete upload can be retried from the retained, fully populated shadow.
+	object->r.upload_pending = object->r.upload_pending && !source->second.binding.expired();
+	constants_sources.erase(source);
 	if (keep && held_here_alone(object, srv)) {
 		constants_pool[std::make_pair(std::get<2>(key), std::get<3>(key))].push_back({ object, srv, mods_frame });
 	} else {
@@ -1620,26 +1626,25 @@ static bool start_copy_workers()
 	return started;
 }
 
-// Has the job done for all from 0 to count, by as many threads as there are,
-// each for a multiple of unit
-static void run_in_parts(CopyJob job, void *context, size_t count, size_t unit)
+// Splits [first, first + count) at multiples of unit relative to first.
+static void run_in_parts(CopyJob job, void *context, size_t count, size_t unit, size_t first = 0)
 {
 	size_t part = count / COPY_THREADS / unit * unit, i;
 
 	if (!part || !start_copy_workers()) {
-		job(context, 0, count);
+		job(context, first, first + count);
 		return;
 	}
 	for (i = 0; i < COPY_THREADS - 1; i++) {
 		copy_workers[i].job = job;
 		copy_workers[i].context = context;
-		copy_workers[i].from = i * part;
-		copy_workers[i].to = (i + 1) * part;
+		copy_workers[i].from = first + i * part;
+		copy_workers[i].to = first + (i + 1) * part;
 		SetEvent(copy_workers[i].start);
 	}
 	// They wait for nothing, but for memory of the game that is paged in
 	Dx12ShimDoing doing("copying memory of the game's device with the threads kept for that, and waiting for them");
-	job(context, i * part, count);
+	job(context, first + i * part, first + count);
 	for (CopyWorker &worker : copy_workers)
 		WaitForSingleObject(worker.done, INFINITE);
 }
@@ -1924,6 +1929,7 @@ static void finish_refresh()
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_REFRESH_UPLOAD);
 
 	list = Dx12ShimEarlyList();
+	resource->upload_pending = !list;
 	source = &constants_sources[resource];
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 	barrier.Transition.pResource = refreshing.target;
@@ -1946,8 +1952,10 @@ static void finish_refresh()
 		size = min(page * SHADOW_PAGE, refreshing.bytes) - start;
 		// The rest is left for the next time it is asked for
 		upload = Dx12ShimUpload(size, 16, &upload_buffer, &upload_offset, NULL);
-		if (!upload)
+		if (!upload) {
+			resource->upload_pending = true;
 			break;
+		}
 		memcpy(upload, resource->shadow.data() + start, size);
 		if (!copied && barrier.Transition.StateBefore != barrier.Transition.StateAfter)
 			list->ResourceBarrier(1, &barrier);
@@ -1978,42 +1986,45 @@ void VkScopeFinishRefresh(const ShimResource *resource)
 	finish_refresh_of(resource);
 }
 
-bool VkScopeUploadShadow(ShimResource *resource)
+static bool upload_published_shadow(ShimResource *resource, ConstantsSource *source, UINT64 offset, UINT64 size_bytes, bool prefetch)
 {
-	auto found = constants_sources.find(resource);
 	UINT64 start_ticks = G->vk_dump_hashes ? ticks() : 0, read_ticks = 0;
 	UINT bytes, pages, page, first, last, start, size, left;
-	ConstantsSource *source;
 	Refresh refresh;
 	std::vector<bool> whole_pages;
 
-	if (found == constants_sources.end())
-		return false;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_SHADOW_UPLOAD);
 	Dx12PerfScope perf(DX12_PERF_STORAGE);
-	// What it will be given is the same
-	if (resource == refreshing.resource)
-		return true;
-	source = &found->second;
 	bytes = (UINT)min((UINT64)std::get<2>(source->key), min((UINT64)resource->shadow.size(), resource->desc.Width));
 	pages = (bytes + SHADOW_PAGE - 1) / SHADOW_PAGE;
+	if (!size_bytes || offset >= bytes)
+		return true;
+	UINT first_page = (UINT)(offset / SHADOW_PAGE);
+	UINT64 end = offset + min(size_bytes, bytes - offset);
+	UINT end_page = (UINT)((end + SHADOW_PAGE - 1) / SHADOW_PAGE);
+	const bool partial = first_page != 0 || end_page != pages;
+	const UINT blocks_per_page = std::get<3>(source->key) ? 1 : SHADOW_PAGE / 256;
+	const UINT first_block = first_page * blocks_per_page;
+	const UINT end_block = min(end_page * blocks_per_page, (UINT)source->pages.size());
 	const std::vector<bool> *read = &source->pages;
 	left = source->pages_left;
+	if (partial && left)
+		left = (UINT)std::count(read->begin() + first_block, read->begin() + end_block, false);
+	const UINT unread_blocks = left;
 	// What was read of constants is in blocks of 256 bytes: here a page is
 	// read once all of its blocks are, and the rest of it is compared
-	if (!std::get<3>(source->key) && left) {
-		const UINT blocks = SHADOW_PAGE / 256;
+	if (blocks_per_page > 1 && left) {
 		whole_pages.assign(pages, true);
-		for (page = 0; page < source->pages.size() && page / blocks < pages; page++)
-			whole_pages[page / blocks] = whole_pages[page / blocks] && source->pages[page];
-		left = (UINT)std::count(whole_pages.begin(), whole_pages.end(), false);
+		for (UINT block = first_block; block < end_block; block++)
+			whole_pages[block / blocks_per_page] = whole_pages[block / blocks_per_page] && source->pages[block];
+		left = (UINT)std::count(whole_pages.begin() + first_page, whole_pages.begin() + end_page, false);
 		read = &whole_pages;
 	}
 	// All of it the first time. Sized as VkScopeFillShadow marks it.
 	if (source->stale.empty())
 		source->stale.assign((std::get<2>(source->key) + SHADOW_PAGE - 1) / SHADOW_PAGE, 1);
 
-	if (left && refresh_later(resource, source, *read, bytes, pages)) {
+	if (prefetch && left && !partial && refresh_later(resource, source, *read, bytes, pages)) {
 		stats.refreshed_apart++;
 		stats.constants_read++;
 		dx12_perf.storage_bytes += (UINT64)left * SHADOW_PAGE;
@@ -2029,16 +2040,16 @@ bool VkScopeUploadShadow(ShimResource *resource)
 		refresh = { resource->shadow.data(), mapped_bytes(std::get<0>(source->key), std::get<1>(source->key), bytes),
 			bytes, read, source->stale.data() };
 		if (!refresh.data) {
-			for (page = 0; page < pages; page++) {
+			for (page = first_page; page < end_page; page++) {
 				if ((*read)[page])
 					continue;
 				memset(refresh.shadow + page * SHADOW_PAGE, 0, min(SHADOW_PAGE, bytes - page * SHADOW_PAGE));
 				source->stale[page] = 1;
 			}
-		} else if (bytes >= COPY_THREAD_BYTES * 2) {
-			run_in_parts(refresh_job, &refresh, pages, 1);
+		} else if ((end_page - first_page) * (UINT64)SHADOW_PAGE >= COPY_THREAD_BYTES * 2) {
+			run_in_parts(refresh_job, &refresh, end_page - first_page, 1, first_page);
 		} else {
-			refresh_job(&refresh, 0, pages);
+			refresh_job(&refresh, first_page, end_page);
 		}
 		ReleaseSRWLockShared(&memory_lock);
 
@@ -2046,24 +2057,26 @@ bool VkScopeUploadShadow(ShimResource *resource)
 		dx12_perf.storage_bytes += (UINT64)left * SHADOW_PAGE;
 		stats.constants_bytes += (UINT64)left * SHADOW_PAGE;
 		stats.compared_bytes += (UINT64)left * SHADOW_PAGE;
-		source->pages.assign(source->pages.size(), true);
-		source->pages_left = 0;
+		std::fill(source->pages.begin() + first_block, source->pages.begin() + end_block, true);
+		source->pages_left -= unread_blocks;
 		if (start_ticks) {
 			read_ticks = ticks();
 			stats.constants_ticks += read_ticks - start_ticks;
 		}
 	}
-	resource->shadow_pending = false;
+	resource->shadow_pending = source->pages_left != 0;
+	// Pages outside this view can still need uploading even after a CPU read filled them.
+	resource->upload_pending = partial;
 
 	{
 		Profiling::Spike::Scope upload_spike(Profiling::Spike::VK_REFRESH_UPLOAD);
-		for (page = 0; page < pages;) {
+		for (page = first_page; page < end_page;) {
 			if (!source->stale[page]) {
 				page++;
 				continue;
 			}
 			first = last = page;
-			for (; page < pages && page - first < UPLOAD_RUN_PAGES && page - last <= UPLOAD_GAP_PAGES; page++) {
+			for (; page < end_page && page - first < UPLOAD_RUN_PAGES && page - last <= UPLOAD_GAP_PAGES; page++) {
 				if (source->stale[page])
 					last = page;
 			}
@@ -2071,8 +2084,10 @@ bool VkScopeUploadShadow(ShimResource *resource)
 			start = first * SHADOW_PAGE;
 			size = min(page * SHADOW_PAGE, bytes) - start;
 			// The rest is left for the next time it is asked for
-			if (!ShimWriteBuffer(resource, start, resource->shadow.data() + start, size))
-				break;
+			if (!ShimWriteBuffer(resource, start, resource->shadow.data() + start, size)) {
+				resource->upload_pending = true;
+				return false;
+			}
 			upload_spike.add_bytes(size);
 			memset(&source->stale[first], 0, page - first);
 			stats.uploaded_bytes += size;
@@ -2082,6 +2097,40 @@ bool VkScopeUploadShadow(ShimResource *resource)
 	if (start_ticks)
 		stats.upload_ticks += ticks() - (read_ticks ? read_ticks : start_ticks);
 	return true;
+}
+
+bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size)
+{
+	if (resource == refreshing.resource)
+		return true;
+	if (!resource->upload_pending)
+		return true;
+	auto found = constants_sources.find(resource);
+	if (found != constants_sources.end())
+		return upload_published_shadow(resource, &found->second, offset, size, false);
+
+	// The source has expired. Its retained shadow is complete and has no per-page upload map.
+	resource->upload_pending = !ShimWriteBuffer(resource, 0, resource->shadow.data(),
+			min((UINT64)resource->shadow.size(), resource->desc.Width));
+	return !resource->upload_pending;
+}
+
+std::shared_ptr<VkBufferBinding> VkScopeRetainBuffer(ID3D11Resource *resource)
+{
+	ShimResource *buffer = ShimResourceOf(resource);
+	auto found = constants_sources.find(buffer);
+	if (found == constants_sources.end() || !std::get<3>(found->second.key))
+		return {};
+
+	ConstantsSource &source = found->second;
+	auto binding = source.binding.lock();
+	if (!binding) {
+		binding = std::make_shared<VkBufferBinding>();
+		source.binding = binding;
+		if (buffer->upload_pending && buffer != refreshing.resource)
+			upload_published_shadow(buffer, &source, 0, UINT64_MAX, true);
+	}
+	return binding;
 }
 
 static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offset, UINT bytes, UINT stride)
@@ -2186,6 +2235,8 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 		object->r.shadow_pending = true;
 		object->r.upload_pending = !object->r.cpu_only;
 		object->r.version++;
+		if (!source->binding.expired() && object->r.upload_pending)
+			upload_published_shadow(&object->r, source, 0, UINT64_MAX, true);
 	}
 	// A storage or vertex buffer is large, and nothing has asked for values of
 	// one
@@ -5000,7 +5051,7 @@ struct SetBinding {
 	// among those that are bound with an offset
 	UINT first, first_dynamic;
 	// A texture a shader samples, and its first among those of the set
-	bool image;
+	bool image, update_after_bind;
 	UINT first_image;
 };
 
@@ -5019,11 +5070,16 @@ struct SetBuffer {
 	VkDeviceSize offset, range;
 };
 
+struct SetImage {
+	VkImageView view{};
+	VkImageLayout layout{};
+};
+
 struct DescriptorSet {
 	std::shared_ptr<const DescriptorLayout> layout;
 	VkDescriptorSetLayout layout_handle;
 	std::vector<SetBuffer> buffers;
-	std::vector<VkImageView> images;
+	std::vector<SetImage> images;
 	// Counts the times it was allocated or written
 	UINT64 generation;
 };
@@ -5034,7 +5090,7 @@ static VkImageView bound_image(const DescriptorSet *set, UINT binding)
 	if (!set || binding >= set->layout->bindings.size())
 		return VK_NULL_HANDLE;
 	const SetBinding &bound = set->layout->bindings[binding];
-	return bound.image && bound.count ? set->images[bound.first_image] : VK_NULL_HANDLE;
+	return bound.image && bound.count ? set->images[bound.first_image].view : VK_NULL_HANDLE;
 }
 
 static SRWLOCK descriptor_lock = SRWLOCK_INIT;
@@ -5089,6 +5145,7 @@ void VkModsSetLayout(VkDescriptorSetLayout handle, const VkDescriptorSetLayoutCr
 		binding = &layout->bindings[described->binding];
 		binding->buffer = is_buffer_descriptor(described->descriptorType);
 		binding->image = is_image_descriptor(described->descriptorType);
+		binding->update_after_bind = flags && i < flags->bindingCount && (flags->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
 		binding->dynamic = described->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
 			|| described->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 		binding->fixed = described->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER && described->pImmutableSamplers;
@@ -5153,7 +5210,7 @@ void VkModsSetsAllocated(const VkDescriptorSetAllocateInfo *info, const VkDescri
 		(*slot)->layout_handle = info->pSetLayouts[i];
 		(*slot)->generation++;
 		(*slot)->buffers.assign((*slot)->layout ? (*slot)->layout->buffers : 0, SetBuffer{});
-		(*slot)->images.assign((*slot)->layout ? (*slot)->layout->images : 0, VK_NULL_HANDLE);
+		(*slot)->images.assign((*slot)->layout ? (*slot)->layout->images : 0, SetImage{});
 	}
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
@@ -5162,7 +5219,7 @@ void VkModsSetsAllocated(const VkDescriptorSetAllocateInfo *info, const VkDescri
 // after the one it started at. With descriptor_lock held. False past the last
 // of the set; buffer is NULL for one that is no buffer, image for one that is
 // no texture.
-static bool next_descriptor(DescriptorSet *set, uint32_t *binding, uint32_t *element, SetBuffer **buffer, VkImageView **image)
+static bool next_descriptor(DescriptorSet *set, uint32_t *binding, uint32_t *element, SetBuffer **buffer, SetImage **image)
 {
 	const std::vector<SetBinding> &bindings = set->layout->bindings;
 
@@ -5190,7 +5247,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 {
 	uint32_t i, j, binding, element, src_binding, src_element;
 	SetBuffer *buffer, *src_buffer;
-	VkImageView *image, *src_image;
+	SetImage *image, *src_image;
 	DescriptorSet *set, *src;
 	bool any = copy_count != 0;
 
@@ -5216,7 +5273,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 			if (buffer && buffers)
 				*buffer = { write->pBufferInfo[j].buffer, write->pBufferInfo[j].offset, write->pBufferInfo[j].range };
 			if (image && images)
-				*image = write->pImageInfo[j].imageView;
+				*image = {write->pImageInfo[j].imageView, write->pImageInfo[j].imageLayout};
 		}
 	}
 
@@ -5275,7 +5332,7 @@ void VkModsSetUpdatedWithTemplate(VkDescriptorSet handle, VkDescriptorUpdateTemp
 {
 	uint32_t j, binding, element;
 	DescriptorSet *set;
-	VkImageView *image;
+	SetImage *image;
 	SetBuffer *buffer;
 
 	if (!data)
@@ -5301,7 +5358,7 @@ void VkModsSetUpdatedWithTemplate(VkDescriptorSet handle, VkDescriptorUpdateTemp
 
 					*buffer = { info->buffer, info->offset, info->range };
 				} else if (image && !buffers) {
-					*image = ((const VkDescriptorImageInfo*)at)->imageView;
+					*image = {((const VkDescriptorImageInfo*)at)->imageView, ((const VkDescriptorImageInfo*)at)->imageLayout};
 				}
 			}
 		}
@@ -5444,6 +5501,11 @@ void VkModsImageView(VkImageView view, const VkImageViewCreateInfo *info)
 	if (game_images.count(info->image)) {
 		images_changing();
 		game_views[view] = info->image;
+		for (const auto &format : game_formats)
+			if (format.vk == info->format) {
+				VkDHashViewCreated(view, *info, format.dxgi);
+				break;
+			}
 		images_changed();
 	}
 	ReleaseSRWLockExclusive(&image_lock);
@@ -5997,7 +6059,7 @@ bool VkModsFrameSubmitted(VkQueue queue, unsigned draws, bool signals, bool show
 			if (frames_by_submission && rendered_frame.number)
 				G->gFrameTime = (now - rendered_frame.ticks) / 1'000'000.0f;
 			rendered_frame = {rendered_frame.number + 1, now};
-			G->frame_no++;
+			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 			mods_frame++;
 			stats.frames_counted++;
 			owner_last_frame_draws = owner_frame_draws;
@@ -7688,6 +7750,36 @@ static VkImageView game_texture_view(const SpirvBinding *slot)
 	return bound;
 }
 
+bool VkDHashBindingMatches(VkDescriptorSet handle, UINT binding, VkImageView view, VkImageLayout *layout)
+{
+	AcquireSRWLockShared(&descriptor_lock);
+	const auto *set = find_set(handle);
+	bool matches = bound_image(set, binding) == view && !set->layout->bindings[binding].update_after_bind;
+	if (matches)
+		*layout = set->images[set->layout->bindings[binding].first_image].layout;
+	ReleaseSRWLockShared(&descriptor_lock);
+	return matches;
+}
+
+bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t &hash, bool &pending)
+{
+	if (!scope || !view)
+		return false;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+	if (FAILED(view->QueryInterface(IID_PPV_ARGS(&srv))))
+		return false;
+	auto binding = static_cast<ShimShaderResourceView*>(srv.Get())->dhash_view.lock();
+	if (!binding)
+		return false;
+	auto *shader = scope->state.pipeline->layouts[DX12_STAGE_PS];
+	for (UINT slot = 0; shader && slot < shader->views.size() && slot < SCOPE_SRVS; ++slot) {
+		const auto &v = shader->views[slot];
+		if (scope->srvs[DX12_STAGE_PS][slot] == srv.Get() && v.set < MAX_SETS)
+			return VkDHashQuery(binding, scope->cmd, scope->state.sets[v.set], v.binding, preferred, rehash, hash, pending);
+	}
+	return VkDHashQuery(binding, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, preferred, rehash, hash, pending);
+}
+
 static GameImage* original_texture(VkImageView bound)
 {
 	if (!bound)
@@ -7708,6 +7800,10 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 {
 	if (!scope || slot >= SCOPE_SRVS)
 		return DXGI_FORMAT_UNKNOWN;
+	if (G->track_texture_subresources) {
+		auto *srv = static_cast<ShimShaderResourceView*>(VkScopeShaderResource(DX12_STAGE_PS, slot));
+		return srv ? srv->mDesc.Format : DXGI_FORMAT_UNKNOWN;
+	}
 	const UINT bit = 1u << slot;
 	if (scope->original_formats_asked & bit)
 		return scope->original_formats[slot];
@@ -7740,7 +7836,7 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 
 void VkScopePrefetchShaderResources(int stage, UINT slots)
 {
-	if (!scope || stage != DX12_STAGE_PS)
+	if (G->track_texture_subresources || !scope || stage != DX12_STAGE_PS)
 		return;
 	slots &= ~scope->srvs_asked[stage];
 	if (!slots || !(slots & (slots - 1)))
@@ -7816,6 +7912,12 @@ ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot)
 	// before it, a storage buffer, which is where one is what moves a mesh.
 	if (stage == DX12_STAGE_PS) {
 		if (view->kind == SPIRV_TEXTURE || view->kind == SPIRV_TEXTURE_SAMPLER) {
+			if (G->track_texture_subresources) {
+				VkImageView native = game_texture_view(view);
+				auto *original = static_cast<ShimShaderResourceView*>(shown_texture(native));
+				scope->srvs[stage][slot] = VkDHashPublishedView(native, original);
+				return scope->srvs[stage][slot];
+			}
 			scope->srvs[stage][slot] = (scope->original_formats_asked & (1u << slot))
 				? shown_texture(scope->original_images[slot]) : shown_texture(game_texture_view(view));
 			stats.textures_shown += !!scope->srvs[stage][slot];
@@ -8666,7 +8768,7 @@ static void describe_game_view(const SpirvBinding *slot, char *text, size_t size
 	DescriptorSet *set = find_set(game->sets[slot->set]);
 	if (set && slot->binding < set->layout->bindings.size() && set->layout->bindings[slot->binding].image
 	    && set->layout->bindings[slot->binding].count)
-		bound = set->images[set->layout->bindings[slot->binding].first_image];
+		bound = set->images[set->layout->bindings[slot->binding].first_image].view;
 	ReleaseSRWLockShared(&descriptor_lock);
 	if (!bound)
 		return;
@@ -10813,7 +10915,8 @@ static void report()
 		"%u render submissions, %u frames counted by them (%u with nothing presented since the "
 		"last; FRAME_NUMBER %u, %s), %u submissions excluded from frame counting; "
 		"%u other submissions while something was yet to be brought for the draws\n",
-		stats.presents, stats.presents_apart, stats.frame_submits, stats.frames_counted, stats.frames_unpresented, G->frame_no,
+		stats.presents, stats.presents_apart, stats.frame_submits, stats.frames_counted, stats.frames_unpresented,
+		G->frame_no.load(std::memory_order_relaxed),
 		frames_by_submission ? "counted by the submissions" : "counted by the presents of the D3D12 device",
 		stats.overlay_submits, (unsigned)InterlockedExchange(&submits_apart, 0));
 	VkDumpNote("  What mods were given: the GPU was done with it %.1f frames after on average, by the fences after %llu submissions "
@@ -11224,7 +11327,7 @@ void VkModsDeviceLost(VkQueue queue)
 
 	Dx12ShimLock();
 	VkDumpNote("*** Frame %u (FRAME_NUMBER %u): the game's Vulkan device has been lost, which a call on queue %p returned. "
-		"Nothing is drawn for mods from here on.\n", vk_frame, G->frame_no, queue);
+		"Nothing is drawn for mods from here on.\n", vk_frame, G->frame_no.load(std::memory_order_relaxed), queue);
 	if (dx12_shim) {
 		UINT64 signalled;
 		ID3D12Fence *fence = Dx12ShimFence(&signalled);

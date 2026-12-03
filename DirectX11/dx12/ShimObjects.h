@@ -107,6 +107,9 @@ struct ShimResource {
 	// Every submission leaves the resources it used in the common state,
 	// see Bridge.h. touched_epoch tells which those are.
 	UINT touched_epoch;
+	// state was reached in this submission by D3D12's implicit promotion
+	// out of the common state alone, without a barrier of ours
+	bool promoted = false;
 	// For Dx12ShimEvictIdle: the time of the present before the last use,
 	// the fence of the submission that use is in, whether it is evicted,
 	// and where it is among the resources that may be
@@ -305,6 +308,10 @@ class ShimTexture2D final : public ShimResourceObject<ID3D11Texture2D>
 {
 public:
 	D3D11_TEXTURE2D_DESC mDesc;
+	ID3D12Resource *dhash_source = nullptr;
+	UINT64 dhash_serial = 0;
+	bool dhash_placed = false;
+	std::shared_ptr<struct Dx12TextureDHashCache> dhash_cache;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11Resource), &__uuidof(ID3D11Texture2D))
 	void STDMETHODCALLTYPE GetDesc(D3D11_TEXTURE2D_DESC *pDesc) override
@@ -418,6 +425,8 @@ class ShimShaderResourceView final : public ShimViewObject<ID3D11ShaderResourceV
 {
 public:
 	D3D11_SHADER_RESOURCE_VIEW_DESC mDesc;
+	UINT dhash_component_mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	std::weak_ptr<struct VkDHashView> dhash_view;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11View), &__uuidof(ID3D11ShaderResourceView))
 	void STDMETHODCALLTYPE GetDesc(D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc) override

@@ -1065,6 +1065,9 @@ static Published* publish_resource(ID3D12Resource *resource)
 	memo->entry = entry;
 	memo->remembered = false;
 
+	if (entry->resource && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+	    && static_cast<ShimTexture2D*>(entry->resource)->dhash_serial != info.serial)
+		release_published(entry);
 	if (entry->resource && !memcmp(&entry->desc, &info.desc, sizeof(info.desc))) {
 		if (entry->has_data_hash == info.has_data_hash && entry->data_hash == info.data_hash
 		    && entry->hash_pending == info.hash_pending && entry->config == config_generation)
@@ -1072,6 +1075,12 @@ static Published* publish_resource(ID3D12Resource *resource)
 	} else {
 		release_published(entry);
 		entry->resource = new_game_texture(&info, &desc2d);
+		if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+			auto *texture = static_cast<ShimTexture2D*>(entry->resource);
+			texture->dhash_source = resource;
+			texture->dhash_serial = info.serial;
+			texture->dhash_placed = info.placed;
+		}
 		entry->desc = info.desc;
 	}
 
@@ -1845,6 +1854,11 @@ static void log_once(bool *reported, const char *message)
 // What follows also answers for a draw of a Vulkan game (vk/VkDrawPath),
 // which has no scope here: the engine and the shim context do not know the
 // difference.
+Dx12GraphicsCommandList *Dx12DHashCommandList()
+{
+	return scope ? scope->list : nullptr;
+}
+
 bool Dx12InDrawScope()
 {
 	return scope || VkInDrawScope();
@@ -2144,13 +2158,22 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 	if (!entry)
 		return NULL;
 	remember_texture(view.resource, entry);
+	if (!view.dimension && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		view.format = entry->desc.Format;
+		view.dimension = entry->desc.DepthOrArraySize == 1 ? D3D12_SRV_DIMENSION_TEXTURE2D : D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+		view.texture = {0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+		view.size = entry->desc.MipLevels;
+	}
 
 	// The entry outlives the game's resource where its address passes on to
 	// another of the same description, a normal map to a colour texture
 	// for one, which differ in nothing but the format of their views. A
 	// mod that picks its textures by that format has to see this view's.
 	ShimShaderResourceView *srv = static_cast<ShimShaderResourceView*>(entry->srv);
-	if (srv && (srv->mDesc.Format != (DXGI_FORMAT)view.format || srv->mDesc.ViewDimension != (D3D11_SRV_DIMENSION)view.dimension)) {
+	if (srv && (srv->mDesc.Format != (DXGI_FORMAT)view.format || srv->mDesc.ViewDimension != (D3D11_SRV_DIMENSION)view.dimension
+	    || (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D && (srv->mDesc.Texture2D.MostDetailedMip != view.texture.first_mip
+		|| srv->dhash_component_mapping != view.texture.component_mapping
+		|| srv->mDesc.Texture2D.MipLevels != view.size)))) {
 		entry->srv->Release();
 		entry->srv = NULL;
 	}
@@ -2160,6 +2183,11 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 		srv->mDesc.Format = (DXGI_FORMAT)view.format;
 		// D3D12_SRV_DIMENSION has the values of D3D11_SRV_DIMENSION
 		srv->mDesc.ViewDimension = (D3D11_SRV_DIMENSION)view.dimension;
+		if (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+			srv->dhash_component_mapping = view.texture.component_mapping;
+			srv->mDesc.Texture2D.MostDetailedMip = view.texture.first_mip;
+			srv->mDesc.Texture2D.MipLevels = view.size;
+		}
 		srv->v.format = (DXGI_FORMAT)view.format;
 		entry->srv = srv;
 	}
@@ -6176,16 +6204,10 @@ static SlowReason buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64 va
 // cache for each of those is most of what a draw not stopped for costs. So
 // what the entries of all of them went by is kept together, by what was asked.
 struct DrawMemoKey {
-	UINT64 vb_va[DRAW_MEMO_BUFFERS];
-	// As bound, which the vertex buffers are asked with: 0 without one
-	UINT64 ib_va;
-	UINT vb_bytes[DRAW_MEMO_BUFFERS];
-	UINT vb_stride[DRAW_MEMO_BUFFERS];
-	// Bit per slot asked about, in the order of the above
+	D3D12_INDEX_BUFFER_VIEW ib;
 	UINT vb_slots;
-	UINT ib_bytes, ib_format;
-	// Whether the index buffer is asked about as well
 	UINT ib_asked;
+	D3D12_VERTEX_BUFFER_VIEW vbs[DRAW_MEMO_BUFFERS];
 };
 struct alignas(64) DrawMemo {
 	// Odd while being written
@@ -6204,13 +6226,19 @@ static DrawMemo draw_memos[8192];
 // Published under the corresponding memo's sequence. Only lists with writes need it.
 static DrawBufferRanges draw_memo_ranges[ARRAYSIZE(draw_memos)];
 
-static DrawMemo* draw_memo_bucket(const DrawMemoKey *key, UINT64 *tag)
+static DrawMemo* draw_memo_bucket(const DrawMemoKey &key, UINT vb_count, UINT64 *tag)
 {
-	UINT64 mixed = key->ib_va * 0x9e3779b97f4a7c15ull ^ key->vb_slots ^ ((UINT64)key->ib_asked << 40);
-	UINT i;
+	constexpr UINT64 mix = 0xff51afd7ed558ccdull;
+	// An empty trailing view only multiplies the four-slot hash.
+	static constexpr UINT64 empty_view_factors[] = { 1, mix, mix * mix, mix * mix * mix, mix * mix * mix * mix };
+	static_assert(ARRAYSIZE(empty_view_factors) == DRAW_MEMO_BUFFERS + 1);
+	UINT64 mixed = key.ib.BufferLocation * 0x9e3779b97f4a7c15ull ^ key.vb_slots ^ ((UINT64)key.ib_asked << 40);
 
-	for (i = 0; i < DRAW_MEMO_BUFFERS; i++)
-		mixed = (mixed ^ key->vb_va[i] ^ ((UINT64)key->vb_bytes[i] << 32) ^ key->vb_stride[i]) * 0xff51afd7ed558ccdull;
+	for (UINT i = 0; i < vb_count; i++) {
+		const D3D12_VERTEX_BUFFER_VIEW &vb = key.vbs[i];
+		mixed = (mixed ^ vb.BufferLocation ^ ((UINT64)vb.SizeInBytes << 32) ^ vb.StrideInBytes) * mix;
+	}
+	mixed *= empty_view_factors[DRAW_MEMO_BUFFERS - vb_count];
 	mixed ^= mixed >> 32;
 	*tag = mixed | 1;
 	return &draw_memos[(mixed >> 20) & (ARRAYSIZE(draw_memos) - DRAW_MEMO_WAYS)];
@@ -6218,22 +6246,21 @@ static DrawMemo* draw_memo_bucket(const DrawMemoKey *key, UINT64 *tag)
 
 // Without the lock: whether the buffers asked were found boring before with
 // nothing they went by changed since
-static bool draw_memo_holds(const DrawMemoKey *key, const Dx12ListBufferWrites *writes)
+static bool draw_memo_holds(DrawMemo *slot, UINT64 tag, const DrawMemoKey *key, const Dx12ListBufferWrites *writes)
 {
-	DrawMemo memo, *slot;
-	UINT64 tag, total;
+	DrawMemo memo;
+	UINT64 total;
 	UINT way, i;
 	LONG seq;
 
-	slot = draw_memo_bucket(key, &tag);
 	for (way = 0; way < DRAW_MEMO_WAYS; way++, slot++) {
 		if (slot->tag != tag)
 			continue;
 		seq = slot->seq;
-		if (seq & 1)
+		if ((seq & 1) || memcmp(&slot->key, key, sizeof(*key)))
 			continue;
-		memcpy(&memo.config, &slot->config, sizeof(memo) - offsetof(DrawMemo, config));
-		if (slot->seq != seq || memo.tag != tag || memcmp(&memo.key, key, sizeof(*key)))
+		memcpy(&memo.config, &slot->config, offsetof(DrawMemo, key) - offsetof(DrawMemo, config));
+		if (slot->seq != seq || memo.tag != tag)
 			continue;
 		if (memo.config != config_generation || memo.count > DRAW_MEMO_COUNTERS)
 			return false;
@@ -6259,14 +6286,12 @@ static bool draw_memo_holds(const DrawMemoKey *key, const Dx12ListBufferWrites *
 	return false;
 }
 
-static void remember_draw(const DrawMemoKey *key, const DrawStamps *stamps)
+static void remember_draw(DrawMemo *bucket, UINT64 tag, const DrawMemoKey *key, const DrawStamps *stamps)
 {
-	DrawMemo *bucket, *slot = NULL;
-	UINT64 tag;
+	DrawMemo *slot = NULL;
 	UINT way, i;
 	LONG seq;
 
-	bucket = draw_memo_bucket(key, &tag);
 	for (way = 0; way < DRAW_MEMO_WAYS && !slot; way++) {
 		if (bucket[way].tag == tag || !bucket[way].tag || bucket[way].config != config_generation)
 			slot = &bucket[way];
@@ -6379,9 +6404,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		return SLOW_INI_PARAMS;
 
 	// What is not there is not looked up, see the Dx12Scope functions
-	memo_key.ib_va = game->index_buffer.BufferLocation;
-	memo_key.ib_bytes = game->index_buffer.SizeInBytes;
-	memo_key.ib_format = game->index_buffer.Format;
+	memo_key.ib = game->index_buffer;
 	memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
 	for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 		if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
@@ -6390,13 +6413,13 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 			stamps.whole = false;
 			break;
 		}
-		memo_key.vb_va[memo_buffers] = game->vertex_buffers[slot].BufferLocation;
-		memo_key.vb_bytes[memo_buffers] = game->vertex_buffers[slot].SizeInBytes;
-		memo_key.vb_stride[memo_buffers] = game->vertex_buffers[slot].StrideInBytes;
+		memo_key.vbs[memo_buffers] = game->vertex_buffers[slot];
 		memo_key.vb_slots |= 1u << slot;
 		memo_buffers++;
 	}
-	if (!stamps.whole || !draw_memo_holds(&memo_key, &list->mBufferWrites)) {
+	UINT64 tag = 0;
+	DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
+	if (!bucket || !draw_memo_holds(bucket, tag, &memo_key, &list->mBufferWrites)) {
 		for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 			if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 				continue;
@@ -6411,7 +6434,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 				PUBLISHED_INDEX_BUFFER, 0, NULL, &stamps) != SLOW_NOT)
 			return SLOW_IB;
 		if (stamps.whole)
-			remember_draw(&memo_key, &stamps);
+			remember_draw(bucket, tag, &memo_key, &stamps);
 	}
 
 	for (i = 0; i < worked_out.cb_count; i++) {

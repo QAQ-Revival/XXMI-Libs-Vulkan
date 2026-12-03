@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11_1.h>
+#include <atomic>
 #include <ctime>
 #include <vector>
 #include <set>
@@ -9,7 +10,7 @@
 #include <unordered_set>
 #include <memory>
 
-#include "DLLMainHook.h"
+#include "util_min.h"
 #include "DirectXMath.h"
 #include "util.h"
 #include "DecompileHLSL.h"
@@ -455,7 +456,7 @@ struct Globals
 
 	uint64_t ticks_at_launch;
 	uint64_t gSystemTickCount;
-	float gTime;
+	std::atomic<float> gTime;
 	float gFrameTime;
 	float gSettingsSaveTime;
 
@@ -472,7 +473,6 @@ struct Globals
 	std::wstring user_config;
 	bool user_config_dirty;
 
-	EnableHooks enable_hooks;
 	
 	bool enable_check_interface;
 	int enable_create_device;
@@ -592,7 +592,7 @@ struct Globals
 	CommandList constants_command_list;
 	CommandList post_constants_command_list;
 	bool constants_run;
-	unsigned frame_no;
+	std::atomic<unsigned> frame_no;
 	HWND hWnd; // To translate mouse coordinates to the window
 	bool hide_cursor;
 	bool cursor_upscaling_bypass;
@@ -664,7 +664,7 @@ struct Globals
 	unsigned shader_handle_generation;
 	// Bumped under mResourcesLock right before an entry is taken out of
 	// mResources, see GetResourceHandleInfo():
-	unsigned resource_erase_generation;
+	std::atomic_uint resource_erase_generation;
 
 	std::set<UINT64> mVisitedComputeShaders;
 	UINT64 mSelectedComputeShader;
@@ -874,7 +874,6 @@ struct Globals
 		SCISSOR_DISABLE(0),
 
 		load_library_redirect(2),
-		enable_hooks(EnableHooks::INVALID),
 		enable_check_interface(false),
 		enable_create_device(0),
 		enable_platform_update(false),
@@ -967,6 +966,9 @@ struct TLS
 	// structure because it is freed without its destructor running. A set
 	// keeps the last two entries made in it, the newer one first.
 	static const unsigned RESOURCE_HANDLE_CACHE_BITS = 11;
+	ID3D11Buffer *region_buffer = nullptr;
+	ResourceHandleInfo *region_info = nullptr;
+	unsigned region_generation = 0;
 	struct ResourceHandleCacheSet {
 		ID3D11Resource *resource[2];
 		struct ResourceHandleInfo *info[2];

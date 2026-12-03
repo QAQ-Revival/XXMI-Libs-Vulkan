@@ -1,6 +1,6 @@
 #pragma once
 
-#include <windows.h>
+#include <Windows.h>
 
 // A Vulkan game gets its functions from vulkan-1.dll, the loader: either its
 // exports, which vkGetInstanceProcAddr hands out as well, or what
@@ -17,9 +17,9 @@
 // keeps at the start of every device, queue and command buffer.
 
 // Hooks the vulkan-1.dll exports we need if the DLL is in the process and
-// they are not hooked yet, or no longer: it may have been unloaded and loaded
-// again since. Called from DllMain and from the LoadLibraryExW hook, so it
-// has to stay within what is permitted under the loader lock.
+// they are not hooked yet, or no longer: something may have restored their
+// code. Called from DllMain and after module loads, so it has to
+// stay within what is permitted under the loader lock.
 void VkHookExports();
 // The Vulkan loader, or NULL when it is not in the process. A module named
 // vulkan-1.dll can be a proxy of it instead: EFF puts one next to the game
@@ -31,5 +31,3 @@ void VkHookExports();
 HMODULE VkLoaderModule(bool reference = false);
 // Releases deferred Vulkan destroys when a D3D11 present rules out its mod path.
 void VkDisableModsForD3D11();
-// For DLL_PROCESS_DETACH: no more being told of vulkan-1.dll being unloaded
-void VkUnwatchUnloads();

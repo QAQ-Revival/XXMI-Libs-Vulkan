@@ -2153,6 +2153,7 @@ static void ParseResourceInitialData(CustomResource *custom_resource, const wcha
 }
 
 static void ParseResourceSamplerState(CustomResource *custom_resource, const wchar_t *section);
+static void ParseResourceVideo(CustomResource *custom_resource, const wchar_t *section);
 
 static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix)
 {
@@ -2202,6 +2203,16 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 				custom_resource->filename.clear();
 			}
 			ParseResourceSamplerState(custom_resource, section_name);
+			return custom_resource;
+		}
+	}
+
+	if (custom_resource->override_type == CustomResourceType::VIDEO) {
+		if (resource_id_suffix) {
+			IniWarningW(L"type = Video is only supported in [Resource] sections\n - [%ls]\n", section_name);
+			custom_resource->override_type = CustomResourceType::INVALID;
+		} else {
+			ParseResourceVideo(custom_resource, section_name);
 			return custom_resource;
 		}
 	}
@@ -4383,6 +4394,31 @@ static const wchar_t *const TextureAddressModes[] = {
 	L"MIRROR_ONCE",
 };
 
+static void ParseResourceVideo(CustomResource *custom_resource, const wchar_t *section)
+{
+	VideoSettings *settings = &custom_resource->video_settings;
+	int pause;
+
+	if (custom_resource->filename.empty())
+		IniWarningW(L"type = Video needs a filename\n - [%ls]\n", section);
+
+	custom_resource->override_color_space = GetIniEnumClass(section, L"color_space", CustomColorSpace::SRGB, NULL, CustomColorSpaceNames);
+	settings->loop = GetIniBool(section, L"loop", true, NULL);
+	settings->speed = GetIniFloat(section, L"speed", 1.0f, NULL);
+	if (!std::isfinite(settings->speed) || settings->speed <= 0) {
+		settings->speed = 1.0;
+		IniWarningW(L"speed must be greater than 0, using 1\n - [%ls]\n", section);
+	} else if (settings->speed > 100) {
+		settings->speed = 100.0;
+		IniWarningW(L"speed is at most 100, using 100\n - [%ls]\n", section);
+	}
+	settings->clock = GetIniEnumClass(section, L"clock", VideoClock::TIME, NULL, VideoClockNames);
+	settings->alpha = GetIniEnumClass(section, L"alpha", VideoAlpha::NONE, NULL, VideoAlphaNames);
+	pause = GetIniInt(section, L"pause_unused_frames", 30, NULL);
+	settings->pause_unused_frames = pause < 1 ? 1 : pause;
+	settings->sync = GetIniBool(section, L"sync", false, NULL);
+}
+
 static void ParseResourceSamplerState(CustomResource *custom_resource, const wchar_t *section)
 {
 	D3D11_TEXTURE_ADDRESS_MODE address;
@@ -4946,6 +4982,7 @@ static void ParseCustomShaderSections()
 		ParseCommandList(shader_id->c_str(), &custom_shader->command_list, &custom_shader->post_command_list, CustomShaderIniKeys);
 		custom_shader->find_sampler_slots();
 	}
+	CustomShader::prune_compile_cache();
 	custom_shaders_generation++;
 }
 
@@ -5255,14 +5292,6 @@ void LoadConfigFile()
 	GetIniStringAndLog(L"System", L"proxy_d3d11", 0, G->CHAIN_DLL_PATH, MAX_PATH);	
 	G->load_library_redirect = GetIniInt(L"System", L"load_library_redirect", 2, NULL);
 
-	if (GetIniStringAndLog(L"System", L"hook", 0, setting, MAX_PATH))
-	{
-		G->enable_hooks = parse_enum_option_string<const wchar_t *, EnableHooks, wchar_t*>
-			(EnableHooksNames, setting, NULL);
-
-		if (G->enable_hooks & EnableHooks::DEPRECATED)
-			LogOverlay(LOG_NOTICE, "Deprecated hook options: Please remove \"except\" and \"skip\" options\n");
-	}
 	G->enable_check_interface = GetIniBool(L"System", L"allow_check_interface", false, NULL);
 	G->enable_create_device = GetIniInt(L"System", L"allow_create_device", 0, NULL);
 	G->enable_platform_update = GetIniBool(L"System", L"allow_platform_update", false, NULL);
@@ -5728,7 +5757,7 @@ void CleanUpPersistentSettingsSaves()
 bool SavePersistentSettings(bool force, bool incremental)
 {
 	std::lock_guard<std::recursive_mutex> lock(persistent_mutex);
-	G->gSettingsSaveTime = G->gTime;
+	G->gSettingsSaveTime = G->gTime.load(std::memory_order_relaxed);
 	if (!force && (!G->user_config_dirty || !HasPersistentChanges())) return false;
 	if (incremental) return SaveIncrementalSettings();
 
@@ -5912,9 +5941,20 @@ void ReloadConfig(HackerDevice *device)
 		ResetUnknownSettingsCache();
 
 		// Parse d3dx.ini and all includes.
+		const auto previous_cache_flags = G->cache_resource_data;
 		LoadConfigFile();
 		Dx12EventNote("  of the configuration, reading and parsing the ini files took %lld ms",
 			(long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start).count());
+		if (previous_cache_flags != G->cache_resource_data) {
+			CriticalSectionGuard(&G->mResourcesLock);
+			for (auto &entry : G->mResources) {
+				auto &info = entry.second;
+				if (info.type == D3D11_RESOURCE_DIMENSION_BUFFER &&
+						bool(info.buffer_desc.BindFlags & (UINT)previous_cache_flags) !=
+						bool(info.buffer_desc.BindFlags & (UINT)G->cache_resource_data))
+					info.ClearDataCache();
+			}
+		}
 
 		G->current_unknown_settings_hash = HashUnknownSettings();
 

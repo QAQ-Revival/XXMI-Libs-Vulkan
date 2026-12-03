@@ -1,6 +1,6 @@
-// See BindingProxy.h. The C declarations of the interfaces give the tables as
-// structures of function pointers, see HookedContext.cpp for why that rules
-// out the C++ headers of 3DMigoto here.
+// See BindingProxy.h. The C declarations of the interfaces (CINTERFACE) give
+// the tables as structures of function pointers. They cannot be mixed with the
+// C++ interface declarations, which rules out the C++ headers of 3DMigoto here.
 
 #define CINTERFACE
 #define D3D11_NO_HELPERS
@@ -69,6 +69,15 @@ static void STDMETHODCALLTYPE proxy_IASetVertexBuffers(BindingProxy *self, UINT 
 	NoteGameVertexBuffersOf(self->context, first, count, buffers, strides, offsets);
 }
 
+template <auto method, typename R, typename... Args>
+static auto buffer_tracking_method(R (STDMETHODCALLTYPE *)(ID3D11DeviceContext1*, Args...))
+{
+	return +[](BindingProxy *self, Args... args) -> R {
+		auto *context = BufferTrackingContextOf(self->context);
+		return (context->lpVtbl->*method)(context, args...);
+	};
+}
+
 static void STDMETHODCALLTYPE proxy_ClearState(BindingProxy *self)
 {
 	ID3D11DeviceContext *real = (ID3D11DeviceContext*)self->real;
@@ -80,6 +89,7 @@ static void STDMETHODCALLTYPE proxy_ExecuteCommandList(BindingProxy *self, ID3D1
 {
 	ID3D11DeviceContext *real = (ID3D11DeviceContext*)self->real;
 	real->lpVtbl->ExecuteCommandList(real, list, restore);
+	ApplyCommandListWritesOf(self->context, list);
 	ForgetGameBindingsOf(self->context);
 }
 
@@ -149,6 +159,34 @@ static void STDMETHODCALLTYPE proxy_GetImmediateContext3(BindingProxy *self, ID3
 		use_immediate_context_proxy(self, (void**)out);
 }
 
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext(BindingProxy *self, UINT flags, ID3D11DeviceContext **out)
+{
+	return CreateDeferredContextForProxy(self->device, flags, out);
+}
+
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext1(BindingProxy *self, UINT flags, ID3D11DeviceContext1 **out)
+{
+	return CreateDeferredContext1ForProxy(self->device, flags, out);
+}
+
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext2(BindingProxy *self, UINT flags, ID3D11DeviceContext2 **out)
+{
+	if (!out) {
+		ID3D11Device2 *real = (ID3D11Device2*)self->real;
+		return real->lpVtbl->CreateDeferredContext2(real, flags, out);
+	}
+	return CreateDeferredContextForProxy(self->device, flags, IID_ID3D11DeviceContext2, (void**)out);
+}
+
+static HRESULT STDMETHODCALLTYPE proxy_CreateDeferredContext3(BindingProxy *self, UINT flags, ID3D11DeviceContext3 **out)
+{
+	if (!out) {
+		ID3D11Device3 *real = (ID3D11Device3*)self->real;
+		return real->lpVtbl->CreateDeferredContext3(real, flags, out);
+	}
+	return CreateDeferredContextForProxy(self->device, flags, IID_ID3D11DeviceContext3, (void**)out);
+}
+
 static BOOL CALLBACK make_tables(PINIT_ONCE, PVOID, PVOID*)
 {
 	const SIZE_T size = TABLE_SLOTS * 16;
@@ -182,6 +220,23 @@ static BOOL CALLBACK make_tables(PINIT_ONCE, PVOID, PVOID*)
 	C(CSSetShaderResources, proxy_CSSetShaderResources)
 	C(IASetVertexBuffers, proxy_IASetVertexBuffers)
 	C(ClearState, proxy_ClearState)
+#define BUFFER_METHOD(name) C(name, buffer_tracking_method<&ID3D11DeviceContext1Vtbl::name>(static_cast<decltype(ID3D11DeviceContext1Vtbl::name)>(nullptr)))
+	BUFFER_METHOD(Map)
+	BUFFER_METHOD(Unmap)
+	BUFFER_METHOD(FinishCommandList)
+	BUFFER_METHOD(CopyResource)
+	BUFFER_METHOD(CopySubresourceRegion)
+	BUFFER_METHOD(CopySubresourceRegion1)
+	BUFFER_METHOD(UpdateSubresource)
+	BUFFER_METHOD(UpdateSubresource1)
+	BUFFER_METHOD(CopyStructureCount)
+	BUFFER_METHOD(DiscardResource)
+	BUFFER_METHOD(DiscardView)
+	BUFFER_METHOD(DiscardView1)
+	BUFFER_METHOD(ClearUnorderedAccessViewUint)
+	BUFFER_METHOD(ClearUnorderedAccessViewFloat)
+	BUFFER_METHOD(ClearView)
+#undef BUFFER_METHOD
 	C(ExecuteCommandList, proxy_ExecuteCommandList)
 	C(SwapDeviceContextState, proxy_SwapDeviceContextState)
 #undef C
@@ -193,6 +248,10 @@ static BOOL CALLBACK make_tables(PINIT_ONCE, PVOID, PVOID*)
 	D(GetImmediateContext1, proxy_GetImmediateContext1)
 	D(GetImmediateContext2, proxy_GetImmediateContext2)
 	D(GetImmediateContext3, proxy_GetImmediateContext3)
+	D(CreateDeferredContext, proxy_CreateDeferredContext)
+	D(CreateDeferredContext1, proxy_CreateDeferredContext1)
+	D(CreateDeferredContext2, proxy_CreateDeferredContext2)
+	D(CreateDeferredContext3, proxy_CreateDeferredContext3)
 #undef D
 
 	tables_made = true;

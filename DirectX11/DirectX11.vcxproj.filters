@@ -32,10 +32,7 @@
     <ClCompile Include="HackerDXGI.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
-    <ClCompile Include="HookedContext.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
-    <ClCompile Include="HookedDevice.cpp">
+    <ClCompile Include="HookSupport.cpp">
       <Filter>Hooking</Filter>
     </ClCompile>
     <ClCompile Include="HookedDXGI.cpp">
@@ -78,6 +75,9 @@
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="CommandList.cpp">
+      <Filter>INI Runtime</Filter>
+    </ClCompile>
+    <ClCompile Include="VideoTexture.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
     <ClCompile Include="Override.cpp">
@@ -124,6 +124,7 @@
     <ClCompile Include="dx12\PipelineRegistry.cpp" />
     <ClCompile Include="dx12\ResourceTracker.cpp" />
     <ClCompile Include="dx12\TextureHash.cpp" />
+    <ClCompile Include="dx12\UploadHashGpu.cpp" />
     <ClCompile Include="dx12\UploadHashReadback.cpp" />
     <ClCompile Include="dx12\ReadbackRing.cpp" />
     <ClCompile Include="dx12\Dx12DescriptorHeap.cpp" />
@@ -192,10 +193,7 @@
     <ClInclude Include="HackerDXGI.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>
-    <ClInclude Include="HookedContext.h">
-      <Filter>Hooking</Filter>
-    </ClInclude>
-    <ClInclude Include="HookedDevice.h">
+    <ClInclude Include="HookSupport.h">
       <Filter>Hooking</Filter>
     </ClInclude>
     <ClInclude Include="HookedDXGI.h">
@@ -237,6 +235,9 @@
     <ClInclude Include="CommandList.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
+    <ClInclude Include="VideoTexture.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
     <ClInclude Include="Override.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
@@ -249,7 +250,6 @@
     <ClInclude Include="D3D11Wrapper.h">
       <Filter>Hooking</Filter>
     </ClInclude>
-    <ClInclude Include="DLLMainHook.h" />
     <ClInclude Include="ResourceHash.h">
       <Filter>Resource Handling</Filter>
     </ClInclude>
@@ -272,6 +272,7 @@
     <ClInclude Include="dx12\PipelineRegistry.h" />
     <ClInclude Include="dx12\ResourceTracker.h" />
     <ClInclude Include="dx12\TextureHash.h" />
+    <ClInclude Include="dx12\UploadHashGpu.h" />
     <ClInclude Include="dx12\UploadHashReadback.h" />
     <ClInclude Include="dx12\ReadbackRing.h" />
     <ClInclude Include="desktop\Channel.h" />
@@ -367,6 +368,7 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <FxCompile Include="dx12\UploadHash.hlsl" />
     <None Include="d3d11Wrapper.def">
       <Filter>Hooking</Filter>
     </None>

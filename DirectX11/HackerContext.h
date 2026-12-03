@@ -2,6 +2,8 @@
 
 #include <d3d11_1.h>
 #include <atomic>
+#include <unordered_map>
+#include <unordered_set>
 #include <INITGUID.h>
 
 #include "DrawCallInfo.h"
@@ -29,12 +31,9 @@ HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 // the COM identity of DirectX's object; a context reached from it is like the
 // device a resource gives back (see HackerContext::mGameSrvs).
 bool IsBindingProxyInterface(REFIID riid, bool of_context);
-// Set once the game has one of them without a stand-in (none could be made, or
-// device hooks are on): HackerContext::mGameSrvs and mGameVertexBuffers are no
-// longer used then. A hooked context (hook = immediate_context for the
-// immediate one, deferred_contexts for the others) needs no stand-in, as every
-// bind reaches HackerContext through the hooks. See NoteUnwrappedContext() in
-// BindingProxy.h.
+// Set once the game has one of them without a stand-in (none could be made):
+// HackerContext::mGameSrvs and mGameVertexBuffers are no longer used then. See
+// NoteUnwrappedContext() in BindingProxy.h.
 extern std::atomic<bool> game_has_unwrapped_context;
 
 // Forward declaration to allow circular reference between HackerContext and HackerDevice. 
@@ -183,6 +182,29 @@ private:
 
 	InitialTexturesSnapshot mInitialTexturesSnapshot;
 
+	struct NoOverwriteMapping {
+		ID3D11Resource *resource;
+		ResourceHandleInfo *info;
+		void *driver;
+		std::unique_ptr<BufferMapShadow> shadow;
+	};
+	std::vector<NoOverwriteMapping> mNoOverwriteMaps;
+	bool FinishNoOverwrite(ID3D11Resource *resource);
+	bool mImmediateContext;
+	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> mDeferredBufferWrites;
+	std::unordered_set<ID3D11Resource*> mDeferredBufferWriteSet;
+	struct DeferredBufferData {
+		std::unique_ptr<ResourceHandleInfo> info;
+		bool valid = false;
+	};
+	std::unordered_map<ID3D11Resource*, DeferredBufferData> mDeferredBufferData;
+	bool mUntrackedDeferredWrites = false;
+	void InvalidateBufferWrite(ID3D11Resource *resource);
+	ID3D11Resource *mLastNoOverwriteResource = nullptr;
+	ResourceHandleInfo *mLastNoOverwriteInfo = nullptr;
+	unsigned mLastNoOverwriteGeneration = 0;
+	void TrackNoOverwrite(ID3D11Resource *resource, D3D11_MAPPED_SUBRESOURCE *mapped);
+
 	// Used for deny_cpu_read, track_texture_updates and constant buffer matching
 	// What this context has mapped and tracks, one entry a subresource,
 	// which is rarely more than one at a time and comes and goes with every
@@ -325,7 +347,6 @@ private:
 	bool MapDenyCPURead(ID3D11Resource *pResource, UINT Subresource,
 			D3D11_MAP MapType, UINT MapFlags,
 			D3D11_MAPPED_SUBRESOURCE *pMappedResource);
-	bool MapTrackRegionHashes(ID3D11Resource* pResource, D3D11_MAP MapType, D3D11_RESOURCE_DIMENSION* dim);
 	void TrackAndDivertMap(HRESULT map_hr, ID3D11Resource *pResource,
 		UINT Subresource, D3D11_MAP MapType, UINT MapFlags,
 		D3D11_MAPPED_SUBRESOURCE *pMappedResource);
@@ -430,7 +451,6 @@ public:
 	ID3D11DeviceContext1* GetPossiblyHookedOrigContext1();
 	ID3D11DeviceContext1* GetPassThroughOrigContext1();
 	void GetShaderHashes(UINT64 hashes[5]);
-	void HookContext();
 
 	// public to allow CommandList access
 	virtual void FrameAnalysisLog(const char *fmt, ...) {};
@@ -618,6 +638,12 @@ public:
 		memset(mGameSrvsKnown, 0, sizeof(mGameSrvsKnown));
 		mGameVertexBuffersKnown = 0;
 	}
+	void RecordCommandListBufferWrite(ID3D11Resource *resource);
+	ResourceHandleInfo *GetDeferredBufferData(ID3D11Resource *resource) const;
+	bool DeferredBufferWritten(ID3D11Resource *resource) const;
+	void InvalidateViewBuffer(ID3D11View *view);
+	void ApplyCommandListWrites(ID3D11CommandList *list);
+	bool IsImmediateContext() const { return mImmediateContext; }
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);
 	InitialTexturesSnapshot& GetInitialTexturesSnapshot() { return mInitialTexturesSnapshot; }
 

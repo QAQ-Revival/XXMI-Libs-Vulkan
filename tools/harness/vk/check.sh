@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [tests] [fg] [upload] [lowmip] [filter] [d3d11] [bind2] [submits]: the checks of the Vulkan side, in the
+# check.sh [tests] [fg] [upload] [lowmip] [filter] [d3d11] [bind2] [submits] [video]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
@@ -44,6 +44,10 @@
 #          run without the DLL, and the second submission has to be counted as
 #          reading a copy handed to the D3D12 device before it. How often it
 #          had to wait for that copy depends on the GPU and is only printed.
+#   video  filter_leak with its texture a type = Video one (../video/case/frames.mp4,
+#          frame_number clock without loop) has to show what a DDS of the colour
+#          of the video's last frame shows, and that has to differ from the
+#          picture of a DDS of the first frame's colour
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
 source "$here/ini_keys.sh"
@@ -74,20 +78,24 @@ picture() {
 run_tests() {
 	[ -f ../ref/d3d11.dll ] || { echo "tests: FAILED, no ref folder: setup.sh ref <older d3d11.dll>"; ok=0; return; }
 	mv d3d11.dll d3d11.dll.new || { echo "tests: FAILED, cannot set the DLL of run aside"; ok=0; return; }
-	local ini name want got
+	local ini name want got args
 	for ini in ../case/tests/test_*.ini ../case/tests/bench_*.ini; do
 		[ -f "$ini" ] || { echo "tests: FAILED, no test inis in case/tests"; ok=0; break; }
 		name=$(basename "$ini" .ini)
+		args=(--pool)
+		if [[ "$name" = test_srv_ranges || "$name" = test_srv_retained ]]; then
+			args+=(--bonetick --frames 100 --min-seconds 0)
+		fi
 		cp "$ini" Mods/test.ini
 		ini_keys on "$ini"
 		cp ../ref/d3d11.dll d3d11.dll || { echo "tests: FAILED, cannot put the DLL of ref in place"; ok=0; break; }
-		want=$(picture --pool)
+		want=$(picture "${args[@]}")
 		if [ -f "../case/tests/$name.want" ] && ! echo "$want" | grep -Eqf "../case/tests/$name.want"; then
 			echo "FAILED $name: reference does not match $name.want: $want"
 			ok=0
 		fi
 		cp d3d11.dll.new d3d11.dll || { echo "tests: FAILED, cannot put the DLL of run back"; ok=0; break; }
-		got=$(picture --pool)
+		got=$(picture "${args[@]}")
 		if [ "$want" = "$got" ] && echo "$got" | grep -q "^middle.*checksum.*exit 0$" &&! echo "$got" | grep -q FAILED; then
 			echo "same  $name: $got"
 		else
@@ -194,6 +202,45 @@ run_filter() {
 	if [ "$base" = "$leak" ] || ! echo "$base" | grep -q "^middle.*exit 0$"; then
 		echo "filter: FAILED, no difference to tell: base [$base] leak [$leak]"; ok=0
 	else
+		sed -e 's/match_dhash = 1042084108210420/match_dhash = ffffffffffffffff/' \
+		    -e 's/^    ps-t0 = ResourceTex$/    if ps-t0->HammingDistance(FilterTest) == 0\n        ps-t[FilterTest] = ref ResourceTex\n    endif/' \
+		    ../case/tests/filter_leak.ini > Mods/test.ini
+		got=$(picture --pool)
+		if [ "$got" = "$leak" ]; then
+			echo "filter: OK (matched the white game texture)"
+		else
+			echo "filter: FAILED, white texture: want [$leak], got [$got]"; ok=0
+		fi
+		cp d3dx.ini d3dx.ini.dhash || { ok=0; return; }
+		sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' d3dx.ini
+		for fixture in bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-discard bc5-inline bc5-submit2 bc5-khr-instance bc5-block-copy bc5-mip-order; do
+			[ "$fixture" = bc5-mip-order ] && sed -i '/^\[Rendering\]/a dhash_mip_size = 4' d3dx.ini
+			local digest=3c3c3c3c3c3c3c3c
+			[ "$fixture" = bc7-mip ] && digest=000700010000ffff
+			case "$fixture" in bc5-tiles|bc5-refresh|bc5-inline) digest=000000000000ffff ;; esac
+			sed -e "s/match_dhash = 1042084108210420/match_dhash = $digest/" \
+			    -e 's/^    ps-t0 = ResourceTex$/    if ps-t0->HammingDistance(FilterTest) == 0\n        ps-t[FilterTest] = ref ResourceTex\n    endif/' \
+			    ../case/tests/filter_leak.ini > Mods/test.ini
+			got=$(picture --pool "--$fixture")
+			cp ../case/tests/filter_base.ini Mods/test.ini
+			local original=$(picture --pool "--$fixture")
+			if [ "$got" = "$leak" ] && [ "$original" != "$leak" ]; then
+				echo "filter: OK ($fixture)"
+			else
+				echo "filter: FAILED, $fixture original [$original], want [$leak], got [$got]"; ok=0
+			fi
+		done
+		sed 's/^    ps-t0 = ResourceTex$/    if ps-t0->HammingDistance(FilterTest) == -1\n        ps-t0 = ResourceTex\n    endif/' \
+			../case/tests/filter_leak.ini > Mods/test.ini
+		for fixture in bc5-discard-mip bc5-partial bc5-stage; do
+			got=$(picture --pool "--$fixture")
+			if [ "$got" = "$leak" ]; then
+				echo "filter: OK ($fixture has unknown distance)"
+			else
+				echo "filter: FAILED, $fixture: want [$leak], got [$got]"; ok=0
+			fi
+		done
+		mv d3dx.ini.dhash d3dx.ini
 		for name in filter_restore filter_identity; do
 			cp ../case/tests/$name.ini Mods/test.ini
 			got=$(picture --pool)
@@ -228,6 +275,37 @@ run_d3d11() {
 	else
 		echo "LOST  fg_framenumber (--d3d11 30): exit $status, corner ${got:-not reported}, without the DLL $background"
 		ok=0
+	fi
+	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+video_ini() {
+	# video_ini <lines>: filter_leak.ini with those lines in [ResourceTex]
+	python -I - ../case/tests/filter_leak.ini Mods/test.ini "$1" <<'EOF'
+import sys
+source, target, body = sys.argv[1:]
+text = open(source, encoding="utf-8").read()
+old = "[ResourceTex]\nfilename = tex_rgba.dds\n"
+assert old in text
+open(target, "w", encoding="utf-8").write(text.replace(old, "[ResourceTex]\n" + body))
+EOF
+}
+
+run_video() {
+	local video last first
+	if ! cp ../../video/case/frames.mp4 Mods/ || ! python -I ../../dx12/check_video.py dds Mods; then
+		echo "video: FAILED, the files could not be made"; ok=0; return
+	fi
+	video_ini $'type = Video\nfilename = frames.mp4\nclock = frame_number\nloop = 0\nsync = 1\ncolor_space = Linear\n' && video=$(picture --pool)
+	video_ini $'filename = video-last.dds\n' && last=$(picture --pool)
+	video_ini $'filename = video-first.dds\n' && first=$(picture --pool)
+	rm -f Mods/frames.mp4 Mods/video-last.dds Mods/video-first.dds
+	if [ "$last" = "$first" ] || ! echo "$last" | grep -q "^middle.*exit 0$"; then
+		echo "video: FAILED, no difference to tell: last [$last] first [$first]"; ok=0
+	elif [ "$video" = "$last" ]; then
+		echo "same  video: the last frame's colour"
+	else
+		echo "DIFF  video: want [$last], got [$video]"; ok=0
 	fi
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
@@ -282,7 +360,8 @@ for what in ${@:-tests fg upload lowmip filter d3d11 bind2 submits}; do
 	d3d11) run_d3d11 ;;
 	bind2) run_bind2 ;;
 	submits) run_submits ;;
-	*) sed -n '2,46p' "$0"; exit 1 ;;
+	video) run_video ;;
+	*) sed -n '2,50p' "$0"; exit 1 ;;
 	esac
 done
 [ $ok = 1 ] && echo "CHECK OK" || { echo "CHECK FAILED"; exit 1; }

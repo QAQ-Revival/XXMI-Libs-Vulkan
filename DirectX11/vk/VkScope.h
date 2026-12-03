@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 
+#include <memory>
 #include <vector>
 
 #include <d3d11.h>
@@ -33,6 +34,8 @@ ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot);
 // The same for a buffer the shader reads as a whole, which is what it has at
 // a t register. NULL for a texture. Not referenced.
 ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot);
+struct VkBufferBinding;
+std::shared_ptr<VkBufferBinding> VkScopeRetainBuffer(ID3D11Resource *resource);
 DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot);
 void VkScopePrefetchShaderResources(int stage, UINT slots);
 // What the shader of the stage declares, by the same registers. NULL if it
@@ -67,8 +70,8 @@ void VkScopeForgetResource(ShimResource *resource);
 void VkScopeFillShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 // The resource of one that is marked as upload_pending is about to be read by
 // a list of the shim, and is given what the game has there by now. False if
-// the contents are not from here.
-bool VkScopeUploadShadow(ShimResource *resource);
+// the requested range could not be uploaded.
+bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 // Before the shadow of a resource is written: what the above has threads of
 // its own fill in is waited for
 void VkScopeFinishRefresh(const ShimResource *resource);
@@ -89,3 +92,5 @@ bool VkModsHaveDevice();
 // For GetRegionHash. False if the buffer is not one of the above, and the
 // hash is the engine's to work out. 0 for a vertex buffer.
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash);
+
+bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t &hash, bool &pending);

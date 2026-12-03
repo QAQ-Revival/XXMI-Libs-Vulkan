@@ -1,6 +1,7 @@
 #include "Dx12SwapChain.h"
 
 #include <algorithm>
+#include <unordered_map>
 
 #include "Bridge.h"
 #include "Dx12CommandQueue.h"
@@ -18,15 +19,16 @@ static const IID *const swap_chain_iids[] = {
 	&__uuidof(IDXGISwapChain3), &__uuidof(IDXGISwapChain4),
 };
 
+static SRWLOCK queues_lock = SRWLOCK_INIT;
+// Live swap chains presenting on each queue, kept at 0 once they are all gone
+static std::unordered_map<ID3D12CommandQueue*, int> queue_swap_chains;
+static Dx12SwapChain *newest_swap_chain;
+
 static bool hardware_adapter(IDXGISwapChain *swap_chain, LUID luid)
 {
 	Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
-	Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-	DXGI_ADAPTER_DESC1 desc;
-
 	return SUCCEEDED(swap_chain->GetParent(IID_PPV_ARGS(&factory)))
-		&& SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)))
-		&& SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
+		&& Dx12IsHardwareAdapter(factory.Get(), luid);
 }
 
 Dx12SwapChain::Dx12SwapChain(Dx12CommandQueue *queue, IDXGISwapChain *orig) :
@@ -38,6 +40,47 @@ Dx12SwapChain::Dx12SwapChain(Dx12CommandQueue *queue, IDXGISwapChain *orig) :
 	mQueue->AddRef();
 	Dx12EventNote("A D3D12 swap chain was made on a queue of the wrapped device");
 	sVtbl = *(void**)this;
+	CountQueues(1);
+	AcquireSRWLockExclusive(&queues_lock);
+	newest_swap_chain = this;
+	ReleaseSRWLockExclusive(&queues_lock);
+}
+
+void Dx12SwapChain::CountQueues(int change)
+{
+	ID3D12CommandQueue *queues[1 + DXGI_MAX_SWAP_CHAIN_BUFFERS] = { mQueue->mOrig };
+	UINT count = 1;
+
+	for (const auto &queue : mPresentQueues) {
+		if (count < ARRAYSIZE(queues) && std::find(queues, queues + count, queue.Get()) == queues + count)
+			queues[count++] = queue.Get();
+	}
+	AcquireSRWLockExclusive(&queues_lock);
+	for (UINT i = 0; i < count; i++)
+		queue_swap_chains[queues[i]] += change;
+	ReleaseSRWLockExclusive(&queues_lock);
+}
+
+ID3D12CommandQueue *Dx12SwapChainQueueReplacing(ID3D12Device *device, ID3D12CommandQueue *queue)
+{
+	ID3D12CommandQueue *replacement = nullptr;
+
+	AcquireSRWLockShared(&queues_lock);
+	auto found = queue_swap_chains.find(queue);
+	if (found != queue_swap_chains.end() && !found->second && newest_swap_chain
+	    && newest_swap_chain->mQueue->mDevice->mOrig == device) {
+		replacement = newest_swap_chain->mQueue->mOrig;
+		replacement->AddRef();
+	}
+	ReleaseSRWLockShared(&queues_lock);
+	return replacement;
+}
+
+void Dx12SwapChainQueueMade(ID3D12CommandQueue *queue)
+{
+	AcquireSRWLockExclusive(&queues_lock);
+	queue_swap_chains.erase(queue);
+	ReleaseSRWLockExclusive(&queues_lock);
 }
 
 bool Dx12SwapChain::Supports(REFIID riid)
@@ -105,6 +148,11 @@ ULONG STDMETHODCALLTYPE Dx12SwapChain::Release()
 	}
 
 	Dx12LogInfo("Dx12SwapChain %p destroyed\n", this);
+	CountQueues(-1);
+	AcquireSRWLockExclusive(&queues_lock);
+	if (newest_swap_chain == this)
+		newest_swap_chain = nullptr;
+	ReleaseSRWLockExclusive(&queues_lock);
 	Dx12SwapChainBuffersIdle(this);
 	Dx12SwapChainBuffersReleased(this);
 	delete this;
@@ -260,7 +308,9 @@ void Dx12SwapChain::FinishResize(HRESULT hr, std::vector<Microsoft::WRL::ComPtr<
 		if (!mPresentQueuesKnown || std::all_of(queues.begin(), queues.end(),
 				[&](const auto &queue) { return queue.Get() == mQueue->mOrig; }))
 			queues.clear();
+		CountQueues(-1);
 		mPresentQueues.swap(queues);
+		CountQueues(1);
 	}
 	mResizing = false;
 	Dx12ShimUnlock();

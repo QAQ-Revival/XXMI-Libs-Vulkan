@@ -33,12 +33,19 @@ struct ID3D11ShaderResourceView;
 struct ID3D11Buffer;
 void NoteGameSrvsOf(HackerContext *context, int stage, UINT first, UINT count, ID3D11ShaderResourceView *const *views);
 void NoteGameVertexBuffersOf(HackerContext *context, UINT first, UINT count, ID3D11Buffer *const *buffers, const UINT *strides, const UINT *offsets);
+struct ID3D11DeviceContext1;
+struct ID3D11CommandList;
+ID3D11DeviceContext1 *BufferTrackingContextOf(HackerContext *context);
+void ApplyCommandListWritesOf(HackerContext *context, ID3D11CommandList *list);
 void ForgetGameBindingsOf(HackerContext *context);
-// The stand-in of the device of the context, NULL if the game gets DirectX's
-// device from it (device hooks, or none could be made):
+// NULL if no stand-in is available for the context's device.
 IUnknown* DeviceBindingProxyOf(HackerContext *context);
 // The stand-in of the device's immediate context, NULL if there is none:
 IUnknown* ImmediateContextBindingProxy(HackerDevice *device);
+struct ID3D11DeviceContext;
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext **out);
+HRESULT CreateDeferredContext1ForProxy(HackerDevice *device, UINT flags, ID3D11DeviceContext1 **out);
+HRESULT CreateDeferredContextForProxy(HackerDevice *device, UINT flags, REFIID iid, void **out);
 // The game has a context of DirectX's own that it may bind through, see
 // game_has_unwrapped_context:
 void NoteUnwrappedContext(const char *how);

@@ -33,6 +33,15 @@ jobs:
         -property:Platform=${{ matrix.platform }}
         -verbosity:minimal
 
+    - name: Check that rejected processes survive loading the DLL
+      if: matrix.platform == 'x64'
+      shell: pwsh
+      run: ./tools/harness/inject/check_rejected_load.ps1
+
+    - name: Check D3D12 upload hashing on WARP
+      if: matrix.platform == 'x64'
+      run: ./tools/harness/dx12/check_upload_hash.bat
+
     - name: Run CPU regression checks
       if: matrix.platform == 'x64'
       shell: pwsh
@@ -40,7 +49,9 @@ jobs:
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
 
+        & ./tools/harness/inject/check_hook_lifetime.bat
         & ./tools/harness/cpu/dx11/build.bat
+        python tools/harness/cpu/dx11/check_shader_reload.py
         python tools/harness/cpu/dx11/desktop/vectors.py tools/harness/cpu/dx11/bin/vectors.exe testdata/desktop-channel/v1
         & ./tools/harness/cache/build.bat
         & ./tools/harness/cache/bin/cache.exe --bounded

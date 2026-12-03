@@ -908,7 +908,7 @@ void Dx12MergeCheckShown(ShimResource *resource, bool shared)
 
 	if (found == by_copy.end() || found->second->shown_frame || resource->version != found->second->watches[0].version)
 		return;
-	found->second->shown_frame = max(G->frame_no, 1u);
+	found->second->shown_frame = max(G->frame_no.load(std::memory_order_relaxed), 1u);
 	found->second->shared = shared;
 }
 

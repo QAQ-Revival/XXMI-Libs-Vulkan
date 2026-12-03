@@ -10,6 +10,7 @@
 
 #include <locale>
 #include <chrono>
+#include <intrin.h>
 #include <thread>
 
 //#include <Shlobj.h>
@@ -511,7 +512,14 @@ HRESULT WINAPI D3D11On12CreateDevice(
 	_Out_opt_ D3D_FEATURE_LEVEL* pChosenFeatureLevel)
 {
 	InitD311();
-	LogInfo("D3D11On12CreateDevice called.\n");
+	if (LogFile) {
+		wchar_t caller[MAX_PATH] = L"an unknown module";
+		HMODULE module;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				(LPCWSTR)_ReturnAddress(), &module))
+			GetModuleFileNameW(module, caller, MAX_PATH);
+		LogInfo("D3D11On12CreateDevice called from %S on thread %u.\n", caller, GetCurrentThreadId());
+	}
 
 	return Dx12D3D11On12CreateDevice(_D3D11On12CreateDevice, pDevice, Flags, pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask, ppDevice, ppImmediateContext, pChosenFeatureLevel);
 }
@@ -761,11 +769,7 @@ static HackerDevice* wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 	if (origDevice1 != nullptr)
 	{
 		deviceWrap = new HackerDevice(origDevice1, origContext1);
-
-		if (G->enable_hooks & EnableHooks::DEVICE)
-			deviceWrap->HookDevice();
-		else
-			*ppDevice = deviceWrap;
+		*ppDevice = deviceWrap;
 		LogInfo("  HackerDevice %p created to wrap %p\n", deviceWrap, origDevice1);
 
 		// Add the HackerDevice to the DirectX device's private data,
@@ -784,11 +788,7 @@ static HackerDevice* wrap_d3d11_device_and_context(ID3D11Device **ppDevice, ID3D
 	if (origContext1 != nullptr)
 	{
 		contextWrap = HackerContextFactory(origDevice1, origContext1);
-
-		if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
-			contextWrap->HookContext();
-		else
-			*ppImmediateContext = contextWrap;
+		*ppImmediateContext = contextWrap;
 		LogInfo("  HackerContext %p created to wrap %p\n", contextWrap, origContext1);
 	}
 
@@ -966,7 +966,7 @@ HRESULT WINAPI D3D11CreateDevice(
 // D3D11CreateDevice by calling D3D11CreateDeviceAndSwapChain, which created an
 // infinite recursion loop between the two. In the case of Steam this
 // reimplemetation was able to bypass their hook on CreateSwapChain (depending
-// on hooking order) by calling the Deviare trampoline to go through to the
+// on hooking order) by calling our hook's trampoline to go through to the
 // original function rather than calling the hooked CreateSwapChain.
 //
 // At some point we had an incarnation of this routine that depended on DirectX
@@ -1226,10 +1226,13 @@ HMODULE __stdcall Hooked_LoadLibraryExW(_In_ LPCWSTR lpLibFileName, _Reserved_ H
 	// d3d12.dll or vulkan-1.dll may only have come in now, either directly or as a
 	// dependency of what was loaded. The caller still needs the error code
 	// of its own call.
-	DWORD last_error = GetLastError();
-	Dx12HookExports();
-	VkHookExports();
-	SetLastError(last_error);
+	if (module && !(dwFlags & (DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_AS_DATAFILE |
+			LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
+		DWORD last_error = GetLastError();
+		Dx12HookExports();
+		VkHookExports();
+		SetLastError(last_error);
+	}
 
 	return module;
 }

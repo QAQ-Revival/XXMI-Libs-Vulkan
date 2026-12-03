@@ -24,9 +24,7 @@ bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UI
 // Gives a buffer that only had its contents in CPU memory a resource with
 // those contents, for the GPU to write to
 bool ShimBufferToGpu(ShimResource *resource);
-// Before a list of ours reads the resource of a buffer: one marked as
-// upload_pending is written what its shadow holds
-void ShimUploadShadow(ShimResource *resource);
+bool ShimUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *data, UINT row_pitch, UINT slice_pitch,
 		bool allow_defer = true);
 // How subresource 0 lies in an upload, as GetCopyableFootprints says. Any of

@@ -44,10 +44,12 @@ rounds of the `cpu` commands.
 | `vk` | The Vulkan path: the test inis of `vk/case/tests` against an older DLL, `[Present]` on frame generation presents |
 | `skin` | D3D12 GPU skinning with character mods (`make_mod.py` modes), queue and device lifetimes with D3D11On12 |
 | `sampler` | `type = SamplerState` resources and `ps-s0` bindings on D3D11 |
+| `video` | `type = Video` resources on D3D11: frame stepping, looping, sRGB, stacked alpha, the time clock (`dx12 check.sh video` and `vk check.sh video` cover the other paths) |
 | `shader-scope` | Synthetic D3D11/D3D12 WARP checks for shader callback order, replacement draw ranges, and `CustomShader` scope |
 | `cpu` | The CPU work of the DLL on the configuration of an installed importer: call-for-call equality and frame time against a reference DLL |
 | `cpu/dx11/desktop` | The Nahida Desktop channel: the codec against the shared vectors and the pipe server with INI variables and the overlay on D3D11 |
 | `cache` | CPU data-cache snapshots, shared views, bounded lazy reads and allocation reuse, without a GPU |
+| `inject` | Loading `d3d11.dll` into a process that is not the `[Loader]` target, as the injector does with every GUI process |
 | `etw` | Not a check: where the threads of a running game spend their time, by CPU samples with stacks |
 
 ## Requirements
@@ -118,6 +120,15 @@ their existing duration defaults.
 
 - `check.sh tests`: draws every `case/tests/test_*.ini` and `bench_*.ini`
   with `run` and with `ref`. The pixels and the picture checksum have to match.
+  `test_srv_ranges.ini` reads a 4 KiB SRV at offset 4096, then an 8 KiB SRV
+  at offset 0 in the same frame. Each page supplies a different colour channel
+  that changes with `--bonetick`. A CBV reads the first 256 bytes between
+  the SRVs. At frame 100 the shader checks all three values and outputs white
+  on success, black on failure.
+  `test_srv_retained.ini` keeps the game buffer after a 4 KiB read. It checks
+  the other page on the next frame. A second capture is published again with
+  one of its two bindings left, then checked after publication expires.
+  Both captures must pass for the shader to output white.
 - `check.sh fg`: runs every `fg_*.ini` with frame generation
   (`--generated 1`). The mod's triangle has to be on screen at the end.
 - `check.sh lowmip`: draws `case/tests/lowmip_texhash.ini` with `--lowmip`,
@@ -150,6 +161,9 @@ their existing duration defaults.
 Run the other harness options by hand and read their output. These are
 `--overlay`, `--bonetick`, `--unmapped`, `--map2`, `--gpufilled`, `--reload`
 and `--appear`. They are described in `harness.cpp`.
+With `--reload 1` the harness releases its reference to the executable Vulkan
+loader and checks that the hook keeps it loaded. With `--reload 2` an
+inspection-only mapping must unload before normal device creation.
 
 `python tools/harness/vk/check_spike.py <fresh run folder>` checks spike-log
 timings and byte counts with hash dumping and general logging disabled. It
@@ -157,6 +171,11 @@ also switches a namespaced mod variable ON/OFF/ON to check summary boundaries,
 checks that the `spike_log_command_detail` self times add up to the command list
 execution, then disables spike logging to check that no log is created. Prepare an isolated
 folder with `vk/setup.sh` first; the check restores its ini files.
+After both custom bindings are cleared, metadata-only draws compare no shadow pages.
+The spike check also runs the two overlapping SRVs without the intervening CBV,
+checks the picture at frame 100, and expects 8192 compared bytes per frame. The
+`vkQueueSubmit` timing sums the elapsed time inside the scene's submit calls per frame
+and reports the median after the first 30 frames.
 
 `vk/build_shadow.bat` and `vk/bin/shadow.exe --bounded` check the production
 shadow fill, publication reset and CPU buffer uploads with isolated readers and
@@ -238,6 +257,42 @@ and `copy cs-cb1->Region(256, 256)` of a constant buffer.
 To compare with a package DLL from before sampler slots, or with the upstream
 DLL, run `run.sh old` or `run.sh stock` with `XXMI_PACKAGES` set to the
 launcher's packages folder. The checks are expected to fail with those DLLs.
+
+### video
+
+Run `build.bat`, then `bash run.sh`. It makes `run` from `case/` and the DLL
+just built, and checks a texel of the video resources in every frame: the
+`frame_number` clock with `sync` showing the next frame each frame and
+looping, the same frames through an sRGB view, `alpha = stacked`, the `time`
+clock without `loop` holding the last frame, first binding in a timestamp gap
+with and without `sync`, a long final sample at the end of a timed loop,
+sample stepping across a timestamp gap, a file whose audio track is longer than its video,
+a Matroska file whose timestamps start at half a second and
+whose frame rate Media Foundation gives as half of it, a resource left unused
+for 20 frames, and two deferred contexts first binding the same video (the
+harness writes the hash of its probe shader into `run/d3dx.ini`).
+It also fails when a present takes over a second. The shader also checks that a
+video assigned null before its first use has an empty binding and can later be
+assigned a texture. `make_videos.sh` generates the videos in `case/` with ffmpeg.
+
+`bash run.sh "" 60 opening` holds an oplock on the test video file and
+checks the first-use timeout, non-blocking uses while opening, and playback
+after unlocking the file. `bash run.sh "" 60 reload-opening` changes the
+configuration while the file is still blocked and checks that the reload
+returns and the replacement video plays.
+
+`bash run.sh "" 60 bframes` first binds eight resources at staggered times and
+checks playback and loop seeks with `bframes.mp4`, whose edit list skips the
+B-frame composition delay. `bash run.sh "" 60 retry` copies in a missing video
+after its first open fails and checks the retry delay, decoded colour and
+100 ms present limit. `bash run.sh "" 60 speed` checks fractional and integer
+playback rates with the frame-number clock, double speed with the time clock,
+25x playback without `sync` and the warnings for out-of-range values.
+
+`build_state.bat` and `bin/state.exe` check the production clock and frame
+wait against controlled frame numbers and a deadline with part of its budget
+already spent. Pass an earlier `VideoTexture.cpp` path to `build_state.bat`
+to run the same assertions against it.
 
 ### cpu/dx11/desktop
 
@@ -349,3 +404,17 @@ The executable also reports time, storage replacements and bytes read for
 memory and do not predict the cost of reading mapped GPU memory. To compare
 an older implementation, pass its saved `ResourceHash.cpp` to `build.bat` and
 run without `--bounded`; the snapshot checks still apply.
+
+### inject
+
+Run `pwsh inject/check_rejected_load.ps1 [-Dll <path>]` (default
+`x64/Release/d3d11.dll`). It copies the DLL next to a `d3dx.ini` whose
+`[Loader]` target matches nothing and loads it in a child process. The load
+must fail with `ERROR_DLL_INIT_FAILED` and the process must survive the
+unload. A namespace-scope `thread_local` that allocates in its constructor
+breaks this: it is destroyed after the CRT heap is torn down.
+
+Run `inject\check_hook_lifetime.bat` after an x64 Release build to check
+that an inspection-only D3D11 mapping unloads, a forwarded export keeps its
+code owner loaded, and removing the last hook releases MinHook after a
+duplicate installation attempt.

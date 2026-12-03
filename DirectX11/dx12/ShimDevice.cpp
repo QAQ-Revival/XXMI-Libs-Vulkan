@@ -473,6 +473,7 @@ bool ShimRenameResource(ShimResource *resource, bool keep_contents)
 
 	resource->resource = fresh;
 	resource->state = keep_contents ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COMMON;
+	resource->promoted = false;
 	resource->spares.push_back({ old, GetTickCount64() });
 	count_spares(resource, 1);
 	if (resource->spares.size() > SPARES_MAX) {
@@ -509,16 +510,9 @@ bool ShimBufferToGpu(ShimResource *resource)
 	return ShimWriteBuffer(resource, 0, resource->shadow.data(), resource->shadow.size());
 }
 
-void ShimUploadShadow(ShimResource *resource)
+bool ShimUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size)
 {
-	if (!resource->upload_pending)
-		return;
-
-	resource->upload_pending = false;
-	if (VkScopeUploadShadow(resource))
-		return;
-	ShimReadShadow(resource);
-	ShimWriteBuffer(resource, 0, resource->shadow.data(), min((UINT64)resource->shadow.size(), resource->desc.Width));
+	return !resource->upload_pending || VkScopeUploadShadow(resource, offset, size);
 }
 
 bool Dx12ShimBufferDesc(const D3D11_BUFFER_DESC &buffer, D3D12_RESOURCE_DESC *desc)

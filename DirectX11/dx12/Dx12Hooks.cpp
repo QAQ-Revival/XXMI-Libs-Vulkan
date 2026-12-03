@@ -6,12 +6,13 @@
 #include "Dx12Common.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
+#include "Dx12SwapChain.h"
 #include "FrameBoundary.h"
 #include "ResourceTracker.h"
 
 #include "util.h"
 #include "../D3D11Wrapper.h"
-#include "../DLLMainHook.h"
+#include "../HookSupport.h"
 #include "../Globals.h"
 #include "../HookedDXGI.h"
 
@@ -325,6 +326,7 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 	Dx12Device *device;
 	std::vector<Dx12CommandQueue*> proxies;
 	std::vector<IUnknown*> queues;
+	std::vector<ID3D12CommandQueue*> replacements;
 	ID3D12CommandQueue *present_queue = NULL;
 	HRESULT hr = S_OK;
 	UINT i;
@@ -366,19 +368,69 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 				continue;
 			}
 			proxy = Dx12QueryProxy<Dx12CommandQueue>(ppCommandQueues[i]);
-			queues.push_back(proxy ? proxy->mOrig : ppCommandQueues[i]);
+			IUnknown *queue = proxy ? proxy->mOrig : ppCommandQueues[i];
+			// It also keeps the real queue of a swap chain the game has
+			// since made again. In ZZZ with frame generation the device
+			// was removed (DXGI_ERROR_ACCESS_DENIED) right after RTSS
+			// made its device on that queue.
+			ID3D12CommandQueue *replacement = Dx12SwapChainQueueReplacing((ID3D12Device*)pDevice,
+				(ID3D12CommandQueue*)queue);
+			if (replacement) {
+				Dx12LogInfo("*** D3D11On12CreateDevice: no swap chain presents on ID3D12CommandQueue %p any more, using ID3D12CommandQueue %p of the newest one\n",
+					queue, replacement);
+				replacements.push_back(replacement);
+				queue = replacement;
+			}
+			queues.push_back(queue);
 			if (proxy)
 				proxies.push_back(proxy);
 		}
 		ppCommandQueues = queues.data();
 	}
 
+	if (LogFile) {
+		ID3D12Device *shim_device = NULL;
+		ID3D12CommandQueue *shim_queue = NULL;
+		Dx12ShimLock();
+		if (dx12_shim) {
+			shim_device = dx12_shim->device;
+			shim_queue = dx12_shim->queue;
+		}
+		Dx12ShimUnlock();
+		Dx12LogInfo("D3D11On12CreateDevice: ID3D12Device %p (%s, %s the device of the mods), flags 0x%x, %u queues, frame %u, the swap chain presenting on ID3D12CommandQueue %p\n",
+			pDevice, device ? "through its proxy" : "no proxy", pDevice == shim_device ? "is" : "is not",
+			Flags, NumQueues, dx12_frame, shim_queue);
+		for (i = 0; ppCommandQueues && SUCCEEDED(hr) && i < NumQueues; i++) {
+			D3D12_COMMAND_QUEUE_DESC desc = {};
+			ID3D12CommandQueue *queue = NULL;
+			if (SUCCEEDED(ppCommandQueues[i]->QueryInterface(IID_PPV_ARGS(&queue)))) {
+				desc = queue->GetDesc();
+				queue->Release();
+			}
+			Dx12LogInfo("D3D11On12CreateDevice:   queue %u: ID3D12CommandQueue %p, type %d, %s the queue the swap chain presents on\n",
+				i, ppCommandQueues[i], desc.Type, ppCommandQueues[i] == shim_queue ? "is" : "is not");
+		}
+	}
+
 	if (SUCCEEDED(hr))
 		hr = orig(pDevice, Flags, pFeatureLevels, FeatureLevels, ppCommandQueues, NumQueues, NodeMask,
 			ppDevice, ppImmediateContext, pChosenFeatureLevel);
 
+	if (LogFile) {
+		ID3D12Device *d3d12 = NULL;
+		HRESULT removed = E_NOINTERFACE;
+		if (pDevice && SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&d3d12)))) {
+			removed = d3d12->GetDeviceRemovedReason();
+			d3d12->Release();
+		}
+		Dx12LogInfo("D3D11On12CreateDevice: returned 0x%x, ID3D11Device %p, device removed reason afterwards 0x%x\n",
+			hr, ppDevice ? *ppDevice : NULL, removed);
+	}
+
 	for (Dx12CommandQueue *proxy : proxies)
 		proxy->Release();
+	for (ID3D12CommandQueue *replacement : replacements)
+		replacement->Release();
 	if (present_queue)
 		present_queue->Release();
 	if (device)
@@ -387,40 +439,26 @@ HRESULT Dx12D3D11On12CreateDevice(PFN_D3D11ON12_CREATE_DEVICE orig, IUnknown *pD
 	return hr;
 }
 
-static void hook_export(HINSTANCE module, const char *name, void **trampoline, void *hook)
-{
-	SIZE_T hook_id;
-	DWORD err;
-	void *orig;
-
-	orig = NktHookLibHelpers::GetProcedureAddress(module, name);
-	if (!orig) {
-		LogInfo("Failed to get address of %s\n", name);
-		return;
-	}
-
-	err = cHookMgr.Hook(&hook_id, trampoline, orig, hook);
-	if (err)
-		LogInfo("Failed to hook %s: 0x%x\n", name, err);
-}
+static FunctionHook create_device_hook = { "D3D12CreateDevice", (void**)&fnOrigD3D12CreateDevice, (void*)Hooked_D3D12CreateDevice };
+static FunctionHook get_interface_hook = { "D3D12GetInterface", (void**)&fnOrigD3D12GetInterface, (void*)Hooked_D3D12GetInterface };
+static std::atomic<bool> exports_hooked;
 
 void Dx12HookExports()
 {
-	static volatile LONG hooked = 0;
-	HINSTANCE d3d12;
-
-	if (hooked)
+	if (dx12_unloading || exports_hooked)
+		return;
+	HMODULE d3d12 = PinExecutableModule(L"d3d12.dll");
+	if (!d3d12 || !AcquireExportHookLock())
 		return;
 
-	d3d12 = NktHookLibHelpers::GetModuleBaseAddress(L"d3d12.dll");
-	if (!d3d12)
-		return;
-
-	if (InterlockedCompareExchange(&hooked, 1, 0) != 0)
-		return;
-
-	hook_export(d3d12, "D3D12CreateDevice", (void**)&fnOrigD3D12CreateDevice, Hooked_D3D12CreateDevice);
-	// Not exported by the d3d12.dll of older Windows 10 builds, which do
-	// not have the device factory either.
-	hook_export(d3d12, "D3D12GetInterface", (void**)&fnOrigD3D12GetInterface, Hooked_D3D12GetInterface);
+	if (!exports_hooked) {
+		auto create_device = ResolvePinnedExport(d3d12, "D3D12CreateDevice");
+		bool queued = create_device.address && CreateFunctionHook(&create_device_hook, create_device.address);
+		// Older Windows 10 builds have no device factory.
+		auto get_interface = ResolvePinnedExport(d3d12, "D3D12GetInterface");
+		if (get_interface.declared)
+			queued &= get_interface.address && CreateFunctionHook(&get_interface_hook, get_interface.address);
+		exports_hooked = ApplyFunctionHooks() && queued;
+	}
+	ReleaseHookLock();
 }
