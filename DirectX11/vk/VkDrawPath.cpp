@@ -2429,7 +2429,7 @@ void VkModsDestroyDoomed(VkModsDoomed *taken)
 static bool memory_budget(VkPhysicalDeviceMemoryProperties2 *properties, VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget)
 {
 	static PFN_vkGetPhysicalDeviceMemoryProperties2 get_properties = (PFN_vkGetPhysicalDeviceMemoryProperties2)
-		GetProcAddress(VkLoaderModule(), "vkGetPhysicalDeviceMemoryProperties2");
+		GetProcAddress(GetModuleHandleW(L"vulkan-1.dll"), "vkGetPhysicalDeviceMemoryProperties2");
 
 	if (!budget_known || !get_properties || !mods_physical_device)
 		return false;
@@ -4075,7 +4075,7 @@ static bool make_image(ModTexture *texture, const D3D12_RESOURCE_DESC *desc, VkF
 static bool shared_format(VkFormat format, bool readable)
 {
 	static PFN_vkGetPhysicalDeviceImageFormatProperties2 get_properties = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
-		GetProcAddress(VkLoaderModule(), "vkGetPhysicalDeviceImageFormatProperties2");
+		GetProcAddress(GetModuleHandleW(L"vulkan-1.dll"), "vkGetPhysicalDeviceImageFormatProperties2");
 	static std::unordered_map<int, bool> known;
 	VkPhysicalDeviceExternalImageFormatInfo external = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO };
 	VkPhysicalDeviceImageFormatInfo2 info = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &external };

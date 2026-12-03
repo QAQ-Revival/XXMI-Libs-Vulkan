@@ -16822,9 +16822,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 		if (region_view) {
 			D3D11_BUFFER_DESC src_desc;
 			static_cast<ID3D11Buffer*>(src_resource)->GetDesc(&src_desc);
-			// The second argument stays the end boundary, as on the DX11 build, so
-			// switching backends does not resize a view:
-			buf_src_size = min(src_desc.ByteWidth, buf_src_size);
+			buf_src_size = (UINT)min((UINT64)src_desc.ByteWidth, (UINT64)offset + buf_dst_size);
 			if (*pp_cached_view) {
 				(*pp_cached_view)->Release();
 				*pp_cached_view = NULL;

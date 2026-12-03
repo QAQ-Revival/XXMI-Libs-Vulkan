@@ -1385,57 +1385,6 @@ static VkResult VKAPI_CALL Hooked_vkQueuePresentKHR(VkQueue queue, const VkPrese
 
 // -----------------------------------------------------------------------------
 
-static bool is_loader_name(HMODULE module)
-{
-	wchar_t path[MAX_PATH];
-	DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
-	const wchar_t *name;
-
-	if (!length || length >= MAX_PATH)
-		return false;
-	name = wcsrchr(path, L'\\');
-	name = name ? name + 1 : path;
-	return !_wcsicmp(name, L"vulkan-1.dll");
-}
-
-HMODULE VkLoaderModule(bool reference)
-{
-	static HMODULE logged_proxy;
-	HMODULE named, real = NULL;
-	FARPROC get;
-
-	if (!GetModuleHandleExW(0, L"vulkan-1.dll", &named))
-		return NULL;
-
-	// For a forwarder GetProcAddress loads its module if it has to, and
-	// gives the address in it. An export something else redirected into a
-	// module of its own leads elsewhere, which is not the loader.
-	get = GetProcAddress(named, "vkGetInstanceProcAddr");
-	if (get && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)get, &real)) {
-		if (real == named || !is_loader_name(real)) {
-			FreeLibrary(real);
-			real = NULL;
-		}
-	}
-
-	if (!real) {
-		real = named;
-	} else {
-		if (InterlockedExchangePointer((void* volatile*)&logged_proxy, named) != named)
-			VkLogInfo("vulkan-1.dll at %p forwards to the Vulkan loader at %p, hooking that\n", named, real);
-		FreeLibrary(named);
-	}
-
-	// The loader stays in the process for as long as the game has it
-	// loaded: without a reference, the caller uses it as the hook library
-	// helpers did, which did not take one either.
-	if (!reference)
-		FreeLibrary(real);
-	return real;
-}
-
-// -----------------------------------------------------------------------------
-
 // A hook on an export of vulkan-1.dll. The loader is pinned once hooked, so
 // the exports stay where they are, but whatever restores code that was
 // changed can undo the hooks.
