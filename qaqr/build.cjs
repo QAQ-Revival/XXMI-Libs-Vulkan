@@ -4,13 +4,12 @@ const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 const root = path.resolve(__dirname, '..');
 
-function build({ output = path.join(root, 'build/component'), work = path.join(root, 'build/qaqr'), shader, verifyOnly = false } = {}) {
+function build({ output = path.join(root, 'build/component'), work = path.join(root, 'build/qaqr'), verifyOnly = false } = {}) {
   output = path.resolve(output);
   work = path.resolve(work);
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'build.ps1'), '-WorkRoot', work, '-Test', '-Rebuild'];
-  if (shader) args.push('-EfmiShader', path.resolve(shader));
   const result = spawnSync('powershell.exe', args, { cwd: root, stdio: 'inherit', windowsHide: true });
-  if (result.error || result.status) throw result.error || Error('XXMI fork build or WARP validation failed');
+  if (result.error || result.status) throw result.error || Error('XXMI fork build or its checks failed');
   if (verifyOnly) return;
   const git = args => {
     const command = spawnSync('git', ['-c', 'user.name=qaq-revival-publisher[bot]', '-c', 'user.email=338412940+qaq-revival-publisher[bot]@users.noreply.github.com', '-c', 'credential.helper=', ...args], { cwd: root, windowsHide: true, encoding: 'utf8' });
@@ -30,7 +29,7 @@ function build({ output = path.join(root, 'build/component'), work = path.join(r
   // QAQR numbers its build <upstream version>.<n>, n counting QAQR's own commits on top of that upstream release.
   const release = git(['describe', '--tags', '--match', 'v*-nhd.*', '--abbrev=0']);
   const version = `${release.slice(1)}.${git(['rev-list', '--count', '--no-merges', '--author=qaq-revival-publisher', `${release}..HEAD`])}`;
-  fs.writeFileSync(path.join(output, 'component.json'), JSON.stringify({ source: 'https://github.com/QAQ-Revival/XXMI-Libs-Vulkan', sourceCommit: git(['rev-parse', 'HEAD']), version, backend: 'vulkan', activityProtocol: 1, compatibleRuntimeHashes: require("./changes.json").compatibleRuntimeHashes, validation: 'D3D11 WARP', gameRuntimeValidated: false, files }, null, 2));
+  fs.writeFileSync(path.join(output, 'component.json'), JSON.stringify({ source: 'https://github.com/QAQ-Revival/XXMI-Libs-Vulkan', sourceCommit: git(['rev-parse', 'HEAD']), version, backend: 'vulkan', activityProtocol: 1, compatibleRuntimeHashes: require("./changes.json").compatibleRuntimeHashes, validation: 'Build', gameRuntimeValidated: false, files }, null, 2));
   return output;
 }
 // A package that does not number itself takes the version the build gave the DLL. Added after packaging,
