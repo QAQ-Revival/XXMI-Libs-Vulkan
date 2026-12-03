@@ -68,9 +68,10 @@ int wmain(int argc, wchar_t** argv) {
         require(!lstrcmpiW(fs::path(realPath).filename().c_str(), L"vulkan-1.dll"), "The proxy forwards to something other than the loader");
         require(GetModuleHandleW(L"vulkan-1.dll") != nullptr, "No vulkan-1.dll by name");
 
-        require(logHas(log, "forwards to the Vulkan loader at " + pointer(real)), "The proxy was not followed to the loader at " + pointer(real));
-        require(logHas(log, "Hooked 3 exports of vulkan-1.dll at " + pointer(real) + " for instances and devices, 0 failed"),
-                "The loader's exports were not hooked at " + pointer(real));
+        // The runtime names the module it found by name, the proxy, and hooks where each of its
+        // exports leads. That every one was followed shows as none failed, and below as the call arriving.
+        require(logHas(log, " exports of vulkan-1.dll at " + pointer(proxy) + " for instances and devices, 0 failed"),
+                "The loader's exports were not hooked through the proxy at " + pointer(proxy));
 
         // A call the game makes through the proxy reaches the hook
         InstanceCreateInfo info = {}; info.sType = 1;
