@@ -26,9 +26,7 @@ function build({ output = path.join(root, 'build/component'), work = path.join(r
   git(['archive', '--format=zip', '--output=' + path.join(output, 'source.zip'), 'HEAD']);
   const files = {};
   for (const name of fs.readdirSync(output).filter(name => name !== 'component.json')) files[name] = crypto.createHash('sha256').update(fs.readFileSync(path.join(output, name))).digest('hex');
-  // QAQR numbers its build <upstream version>.<n>, n counting QAQR's own commits on top of that upstream release.
-  const release = git(['describe', '--tags', '--match', 'v*-nhd.*', '--abbrev=0']);
-  const version = `${release.slice(1)}.${git(['rev-list', '--count', '--no-merges', '--author=qaq-revival-publisher', `${release}..HEAD`])}`;
+  const version = require('./version.cjs').qaqrVersion(git);
   fs.writeFileSync(path.join(output, 'component.json'), JSON.stringify({ source: 'https://github.com/QAQ-Revival/XXMI-Libs-Vulkan', sourceCommit: git(['rev-parse', 'HEAD']), version, backend: 'vulkan', activityProtocol: 1, compatibleRuntimeHashes: require("./changes.json").compatibleRuntimeHashes, validation: 'Build', gameRuntimeValidated: false, files }, null, 2));
   return output;
 }
