@@ -1035,11 +1035,12 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 		const ULONGLONG reload_started = GetTickCount64();
 
 		config_changed();
-		ReloadConfig(device);
-		Dx12EventNote("The configuration was read again in %llu ms", GetTickCount64() - reload_started);
-		Dx12DrawPathConfigReloaded();
-		VkModsConfigReloaded();
-		Dx12WatchDevice(dx12_shim->device);
+		if (ReloadConfig(device)) {
+			Dx12EventNote("The configuration was read again in %llu ms", GetTickCount64() - reload_started);
+			Dx12DrawPathConfigReloaded();
+			VkModsConfigReloaded();
+			Dx12WatchDevice(dx12_shim->device);
+		}
 	}
 
 	if (G->gConfigInitialized) {
@@ -1049,11 +1050,12 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 		const ULONGLONG load_started = GetTickCount64();
 		G->gConfigInitialized = true;
 		config_changed();
-		ReloadConfig(device);
-		Dx12EventNote("The configuration was read in %llu ms, with nothing presented meanwhile", GetTickCount64() - load_started);
-		Dx12DrawPathConfigReloaded();
-		VkModsConfigReloaded();
-		Dx12WatchDevice(dx12_shim->device);
+		if (ReloadConfig(device)) {
+			Dx12EventNote("The configuration was read in %llu ms, with nothing presented meanwhile", GetTickCount64() - load_started);
+			Dx12DrawPathConfigReloaded();
+			VkModsConfigReloaded();
+			Dx12WatchDevice(dx12_shim->device);
+		}
 	}
 	// Only once ReloadConfig has parsed the mods' ShaderRegex sections
 	if (G->gConfigInitialized)

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 #include <memory>
+#include <optional>
 #include <pcre2.h>
 #include <codecvt>
 
@@ -1731,8 +1732,16 @@ static void ParseIncludedIniFiles()
 	free_globbing_vector(exclude);
 }
 
+// The settings a config reload could not save, parsed in place of the stale file
+static std::optional<std::string> unsaved_user_config;
+
 static void ParsePersistentSettings()
 {
+	if (unsaved_user_config) {
+		ParseIniText(from_utf8(*unsaved_user_config), &G->user_config);
+		return;
+	}
+
 	DWORD attrib = GetFileAttributes(G->user_config.c_str());
 	if (attrib == INVALID_FILE_ATTRIBUTES)
 		return;
@@ -5752,44 +5761,76 @@ void CleanUpPersistentSettingsSaves()
 		DeleteFile(UserConfigTempPath().c_str());
 }
 
+// The whole of d3dx_user.ini: the persistent variables with the values they
+// have now, then the unknown settings kept from the file. values, if given,
+// gets each variable with the value written for it.
+static std::string FormatPersistentSettings(std::vector<std::pair<CommandListVariable*, float>> *values = NULL)
+{
+	std::string text = "; AUTOMATICALLY GENERATED FILE - DO NOT EDIT\n[Constants]\n";
+	const auto line = [&text](const wstring &name, float value) {
+		const int size = WideCharToMultiByte(CP_UTF8, 0, name.data(), (int)name.size(), NULL, 0, NULL, NULL);
+		const size_t start = text.size();
+		char number[64];
+
+		text.resize(start + (size > 0 ? size : 0));
+		if (size > 0)
+			WideCharToMultiByte(CP_UTF8, 0, name.data(), (int)name.size(), &text[start], size, NULL, NULL);
+		sprintf_s(number, " = %.9g\n", value);
+		text += number;
+	};
+
+	for (auto var : persistent_variables) {
+		const float value = var->fval;
+		line(persistent_variable_save_name(var), value);
+		if (values)
+			values->emplace_back(var, value);
+	}
+	for (const auto& entry : unknown_variables)
+		line(entry.first, entry.second);
+	return text;
+}
+
 // Periodic saves only append net changes. Reloads compact the ordered journal
 // using atomic replacement, including unknown settings in the same transaction.
+// True once the file holds the current values, which it already does when
+// nothing changed.
 bool SavePersistentSettings(bool force, bool incremental)
 {
 	std::lock_guard<std::recursive_mutex> lock(persistent_mutex);
 	G->gSettingsSaveTime = G->gTime.load(std::memory_order_relaxed);
-	if (!force && (!G->user_config_dirty || !HasPersistentChanges())) return false;
+	// After a whole save failed the file can lack any of the values since,
+	// which only another whole one makes up for
+	if (persistent_save_failed) {
+		force = true;
+		incremental = false;
+	}
+	if (!force && (!G->user_config_dirty || !HasPersistentChanges())) return true;
 	if (incremental) return SaveIncrementalSettings();
 
-	setlocale(LC_CTYPE, "en_US.UTF-8");
+	std::vector<std::pair<CommandListVariable*, float>> values;
+	values.reserve(persistent_variables.size());
+	const std::string text = FormatPersistentSettings(&values);
 	const std::wstring temporary = UserConfigTempPath();
 	FILE* file = NULL;
 	_wfopen_s(&file, temporary.c_str(), L"w");
-	if (!file) {
-		setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
+	bool saved = false;
+	if (file) {
+		const bool written = fwrite(text.data(), 1, text.size(), file) == text.size() && fflush(file) == 0 && _commit(_fileno(file)) == 0;
+		const bool closed = fclose(file) == 0;
+		saved = written && closed && MoveFileExW(temporary.c_str(), G->user_config.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+		if (!saved) DeleteFileW(temporary.c_str());
+	}
+	if (!saved) {
+		LogWarning("Unable to save settings in %S\n", G->user_config.c_str());
+		persistent_save_failed = true;
 		return false;
 	}
-	fputs("; AUTOMATICALLY GENERATED FILE - DO NOT EDIT\n[Constants]\n", file);
-	std::vector<std::pair<CommandListVariable*, float>> values;
-	values.reserve(persistent_variables.size());
-	for (auto var : persistent_variables) {
-		const float value = var->fval;
-		fprintf_s(file, "%ls = %.9g\n", persistent_variable_save_name(var).c_str(), value);
-		values.emplace_back(var, value);
-	}
-	for (const auto& entry : unknown_variables)
-		fprintf_s(file, "%ls = %.9g\n", entry.first.c_str(), entry.second);
-	const bool written = !ferror(file) && fflush(file) == 0 && _commit(_fileno(file)) == 0;
-	const bool closed = fclose(file) == 0;
-	const bool saved = written && closed && MoveFileExW(temporary.c_str(), G->user_config.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-	if (!saved) DeleteFileW(temporary.c_str());
-	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
-	if (!saved) return false;
 	for (auto var : dirty_persistent_variables) var->persist_queued = false;
 	dirty_persistent_variables.clear();
 	for (const auto& value : values) value.first->persist_saved_value = value.second;
 	G->user_config_dirty = false;
 	persistent_journal_dirty = false;
+	persistent_save_failed = false;
 	return true;
 }
 
@@ -5825,10 +5866,12 @@ static void HandleUnknownPersistentSettings()
 	// consider them stale and remove them.
 	if (G->current_unknown_settings_hash == G->last_unknown_settings_hash)
 	{
-		LogOverlayW(LOG_WARNING, L"> Cleared %d unknown user settings from d3dx_user.ini\n", unknown_variables.size());
+		auto previous_unknown = std::move(unknown_variables);
 		unknown_variables.clear();
-		// Write current persistent variables to d3dx_user.ini (purge all unknowns).
-		SavePersistentSettings(true);
+		if (SavePersistentSettings(true))
+			LogOverlayW(LOG_WARNING, L"> Cleared %zu unknown user settings from d3dx_user.ini\n", previous_unknown.size());
+		else
+			unknown_variables = std::move(previous_unknown);
 	}
 	else
 	{
@@ -5842,21 +5885,28 @@ static void HandleUnknownPersistentSettings()
 
 // Delete the entire persistent user config, including any unknown variables
 // retained from previous config loads.
-static void WipeUserConfig()
+static bool WipeUserConfig()
 {
 	G->gWipeUserConfig = false;
+
+	std::lock_guard<std::recursive_mutex> guard(persistent_mutex);
+	if (!DeleteFileW(G->user_config.c_str())) {
+		const DWORD error = GetLastError();
+		if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+			LogOverlayW(LOG_WARNING, L"> Config reload canceled: could not delete persistent settings\n");
+			return false;
+		}
+	}
 	ResetPersistentTracking();
 	persistent_journal_dirty = false;
+	persistent_save_failed = false;
 
 	unknown_variables.clear();
 	G->current_unknown_settings_hash = 0;
 	G->last_unknown_settings_hash = 0;
 
-	std::lock_guard<std::recursive_mutex> guard(persistent_mutex);
-
-	DeleteFile(G->user_config.c_str());
-
 	LogOverlayW(LOG_INFO, L"> Wiped user config file d3dx_user.ini\n");
+	return true;
 }
 
 static void MarkAllShadersDeferredUnprocessed()
@@ -5881,7 +5931,7 @@ static void MarkAllShadersDeferredUnprocessed()
 	G->deferred_shader_generation++;
 }
 
-void ReloadConfig(HackerDevice *device)
+bool ReloadConfig(HackerDevice *device)
 {
 	auto start = std::chrono::high_resolution_clock::now();
 	Profiling::Spike::Scope spike(Profiling::Spike::CONFIG_RELOAD, L"ReloadConfig");
@@ -5908,6 +5958,17 @@ void ReloadConfig(HackerDevice *device)
 		// of these actually takes effect in the current frame.
 		ClearNotices();
 
+		G->gReloadConfigPending = false;
+		if (G->gWipeUserConfig && !WipeUserConfig())
+			return false;
+		// Save both currently known and unknown persistent variables to d3dx_user.ini,
+		// compacting the journal of periodic saves. Result is loaded back by
+		// LoadConfigFile() as final step of includes parsing.
+		if (!SavePersistentSettings(persistent_journal_dirty)) {
+			LogOverlayW(LOG_WARNING, L"> Could not save persistent settings, reloading with the unsaved values\n");
+			unsaved_user_config = FormatPersistentSettings();
+		}
+
 		// Clear the key bindings. There may be other things that need to be
 		// cleared as well, but for the sake of clarity I'd rather clear as
 		// many as possible inside LoadConfigFile() where they are set.
@@ -5920,10 +5981,6 @@ void ReloadConfig(HackerDevice *device)
 			L"------------------------------------------------------------------------------------------------------\n"
 		);
 
-		if (G->gWipeUserConfig)
-			WipeUserConfig();
-
-		G->gReloadConfigPending = false;
 		G->iniParamsReserved = 0;
 
 		// Clear active command lists set, as the pointers in this set will
@@ -5933,16 +5990,13 @@ void ReloadConfig(HackerDevice *device)
 		// Reset the counters on the global parameter save area:
 		OverrideSave.Reset(device);
 
-		// Save both currently known and unknown persistent variables to d3dx_user.ini.
-		// Result is loaded back by LoadConfigFile() as final step of includes parsing.
-		SavePersistentSettings(persistent_journal_dirty);
-
 		// Reset unknown variables map, so LoadConfigFile() could detect them from scratch.
 		ResetUnknownSettingsCache();
 
 		// Parse d3dx.ini and all includes.
 		const auto previous_cache_flags = G->cache_resource_data;
 		LoadConfigFile();
+		unsaved_user_config.reset();
 		Dx12EventNote("  of the configuration, reading and parsing the ini files took %lld ms",
 			(long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - start).count());
 		if (previous_cache_flags != G->cache_resource_data) {
@@ -6004,6 +6058,7 @@ void ReloadConfig(HackerDevice *device)
 	LogOverlayW(LOG_INFO, L"> Reloaded config in %.3fs\n", duration.count());
 
 	DesktopChannelReloaded();
+	return true;
 }
 
 // With skip_early_includes_load the mods are only loaded by the reload at the

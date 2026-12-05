@@ -57,6 +57,8 @@
     </ClCompile>
     <ClCompile Include="DLLMainHook.cpp" />
     <ClCompile Include="HookSupport.cpp" />
+    <ClCompile Include="WaitTiming.cpp" />
+    <ClCompile Include="D3D11GpuTiming.cpp" />
     <ClCompile Include="desktop\Channel.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
@@ -64,6 +66,7 @@
     <ClCompile Include="dx12\Dx12CommandList.cpp" />
     <ClCompile Include="dx12\Dx12CommandQueue.cpp" />
     <ClCompile Include="dx12\Dx12Common.cpp" />
+    <ClCompile Include="dx12\Dx12GpuTiming.cpp" />
     <ClCompile Include="dx12\BufferHash.cpp" />
     <ClCompile Include="dx12\CmdState.cpp" />
     <ClCompile Include="dx12\DescriptorShadow.cpp" />
@@ -198,6 +201,7 @@
     <ClInclude Include="vk\VkCommon.h" />
     <ClInclude Include="vk\VkDrawPath.h" />
     <ClInclude Include="vk\VkDump.h" />
+    <ClInclude Include="dx12\Dx12GpuTiming.h" />
     <ClInclude Include="vk\VkGpuTiming.h" />
     <ClInclude Include="vk\VkHooks.h" />
     <ClInclude Include="vk\VkObjectLifetime.h" />
@@ -211,6 +215,8 @@
     <ClInclude Include="BindingProxy.h" />
     <ClInclude Include="HookedDXGI.h" />
     <ClInclude Include="HookSupport.h" />
+    <ClInclude Include="WaitTiming.h" />
+    <ClInclude Include="D3D11GpuTiming.h" />
     <ClInclude Include="ReShadeRuntime.hpp" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniHandler.h" />

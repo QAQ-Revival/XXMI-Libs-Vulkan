@@ -4,6 +4,8 @@
 
 static std::vector<CommandListVariable*> dirty_persistent_variables;
 static bool persistent_journal_dirty = false;
+// A whole save of d3dx_user.ini failed, see SavePersistentSettings
+static bool persistent_save_failed = false;
 static std::recursive_mutex persistent_mutex;
 
 static bool SamePersistentValue(float a, float b)

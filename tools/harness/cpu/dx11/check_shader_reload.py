@@ -177,7 +177,8 @@ def check_volume_guid_include(directory):
 def check_disk_cache(directory):
     configure(directory, "disk.hlsl", disk=True)
     (directory / "disk.hlsl").write_text('#include "disk-leaf.hlsl"\nfloat4 main(): SV_Target { return COLOR; }')
-    (directory / "disk-leaf.hlsl").write_text("#define COLOR 1\n")
+    leaf = directory / "disk-leaf.hlsl"
+    leaf.write_text("#define COLOR 1\n")
     with harness(directory) as reload:
         binary, = directory.glob("disk.ps_5_0.*.bin")
         binary.unlink()
@@ -188,8 +189,66 @@ def check_disk_cache(directory):
         reload()
         assert binary.is_file(), "F10 did not retry saving the disk cache"
         reload()
-    compiles = [compiled(section, "disk-leaf.hlsl") for section in reload_logs(directory)]
-    assert compiles == [True, False, False, False], f"compiled after disk cache save and write failure: {compiles}"
+        leaf.write_text("#error disk_include_changed\n")
+        reload()
+        configure(directory, "disk.hlsl", disk=False)
+        reload()
+    _, retry, _, cached, changed, disabled = reload_logs(directory)
+    assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
+    assert "Loaded cached shader:" in cached, "an unchanged shader missed the disk cache"
+    assert "disk_include_changed" in changed, "F10 accepted stale bytecode after a disk-cached include changed"
+    assert "disk_include_changed" in disabled and "Loaded cached shader:" not in disabled, \
+        "F10 read an existing cache with cache_shaders disabled"
+
+
+def check_disk_cache_preprocessor_warning(directory):
+    configure(directory, "warning.hlsl", disk=True)
+    (directory / "warning.hlsl").write_text(
+        "#define COLOR 1\n#define COLOR 2\nfloat4 main(): SV_Target { return COLOR; }")
+    with harness(directory) as reload:
+        reload()
+    reused, = reload_logs(directory)
+    assert "Reused compiled custom shader:" in reused, \
+        "F10 recompiled a shader whose preprocessing warned while cache_shaders was enabled"
+
+
+def check_locked_user_config(directory):
+    ini = directory / "d3dx.ini"
+    settings = directory / "d3dx_user.ini"
+    config = """[Logging]
+log_level = info
+[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $probe = 0
+"""
+    ini.write_text(config + "[Present]\n$probe = 9\n")
+    settings.write_text("[Constants]\n$probe = 1\n")
+
+    # A reader allows the reload to read stale settings but blocks replacing the file.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    with harness(directory) as reload:
+        ini.write_text(config)
+        reader = kernel.CreateFileW(str(settings), 0x80000000, 0x3, None, 3, 0x80, None)
+        if reader == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            reload()
+        finally:
+            kernel.CloseHandle(reader)
+        reload()
+    assert len(reload_logs(directory)) == 2, "F10 was canceled because the persistent settings could not be saved"
+    assert "$probe = 9" in settings.read_text(), "F10 lost the pending value after the failed save"
 
 
 if __name__ == "__main__":
@@ -206,4 +265,6 @@ if __name__ == "__main__":
         check_locked_include(directory)
         check_volume_guid_include(directory)
         check_disk_cache(directory)
-    print("F10 shader reuse, nested includes, working-directory fallback and disk cache checks passed")
+        check_disk_cache_preprocessor_warning(directory)
+        check_locked_user_config(directory)
+    print("F10 custom shaders and persistent settings checks passed")

@@ -8,22 +8,27 @@
 //               [--rewrite] [--bonetick] [--unmapped | --map2 | --gpufilled]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--reload 1|2|3] [--profile] [--d3d11 N]
+//               [--reload 1|2|3] [--profile] [--d3d11 N] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--cbring N] [--bigpool] [--bind2 | --vb2] [--tail]
+//               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
 //               [--modular [--modular-vs file] [--modular-ps file] [--vertex-offset N]]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
 // of vkGetDeviceProcAddr, which are the loader's exports. --pool draws the
 // mesh from one mapped buffer that was filled without a copy. --noext leaves
 // out the external memory extensions. --profile samples the recording thread
-// (STEADY in the environment: the steady frames of --appear). The other
-// options are described where main declares them. Lines of Mods/test.ini that
-// start with "; harness:" give more arguments, so that a case of check.sh, which
-// has none to give, can ask for the shape of the game's draw it needs, as
-// "; harness: --modular" does. Prints the pixels at the
-// middle and a corner and the checksum of the last picture; exits with 1 when
-// a Vulkan call fails or an argument is unknown.
+// (STEADY in the environment: the steady frames of --appear). The times
+// printed are of the frames after the first --warmup (30). --lockstep makes
+// those frames take turns with other harness processes, --block (4) frames
+// at a time (../common/lockstep.h); it needs --frames. --times writes the
+// recording time and the cycles of each of those frames for lockstep.py.
+// The other options are described where main declares them. Lines of
+// Mods/test.ini that start with "; harness:" give more arguments, so that a
+// case of check.sh, which has none to give, can ask for the shape of the
+// game's draw it needs, as "; harness: --modular" does. Prints the pixels at
+// the middle and a corner and the checksum of the last picture; exits with 1
+// when a Vulkan call fails or an argument is unknown.
 
 #define _CRT_SECURE_NO_WARNINGS
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -47,6 +52,8 @@
 #include <dxgi1_3.h>
 #include "../common/window.h"
 #include "../common/isolate.h"
+#include "../common/lockstep.h"
+#include "../common/watchdog.h"
 
 #pragma comment(lib, "dbghelp.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -111,7 +118,7 @@ struct D3D11Chain {
 	X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) \
 	X(CmdSetViewport) X(CmdSetScissor) X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) X(CreateSemaphore) \
 	X(DestroySemaphore) X(ResetCommandBuffer) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
-	X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
+	X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
 	X(CmdBindDescriptorSets) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer) X(CreateImage) X(DestroyImage) \
 	X(GetImageMemoryRequirements) X(BindImageMemory) X(CmdCopyBufferToImage) X(CreateSampler) X(DestroySampler) \
 	X(CmdFillBuffer) X(CmdCopyImage)
@@ -305,9 +312,15 @@ int main(int argc, char **argv)
 	int efmi_passes = 5, efmi_characters = 4;
 	setvbuf(stdout, NULL, _IONBF, 0);
 	double seconds = 8;
+	Lockstep lockstep;
+	const char *times_path = NULL;
+	unsigned warmup = 30;
 	unsigned frame_limit = 0;
 	double min_seconds = 0;
 	int reload = 0;
+	// Each frame the descriptor pool is reset and the sets drawn with are
+	// allocated and written again, with as many more of the first layout
+	int reset_sets = -1;
 	HMODULE loader;
 	PFN_vkGetInstanceProcAddr get_instance;
 	PFN_vkCreateInstance create_instance;
@@ -354,6 +367,8 @@ int main(int argc, char **argv)
 			rewrite = true;
 		else if (!strcmp(argv[i], "--bonetick"))
 			bonetick = true;
+		else if (!strcmp(argv[i], "--reset-sets") && i + 1 < argc)
+			reset_sets = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--cbring") && i + 1 < argc)
 			cbring = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--appear") && i + 1 < argc)
@@ -432,6 +447,20 @@ int main(int argc, char **argv)
 			d3d11_from = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
 			draws = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--lockstep") && i + 1 < argc) {
+			if (!lockstep.parse(argv[++i]))
+				return 1;
+		}
+		else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) {
+			int value = atoi(argv[++i]);
+			warmup = value > 0 ? value : 1;
+		}
+		else if (!strcmp(argv[i], "--block") && i + 1 < argc) {
+			int value = atoi(argv[++i]);
+			lockstep.block = value > 0 ? value : 1;
+		}
+		else if (!strcmp(argv[i], "--times") && i + 1 < argc)
+			times_path = argv[++i];
 		else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
 			const char *value = argv[++i];
 			char *end;
@@ -470,6 +499,11 @@ int main(int argc, char **argv)
 	}
 	if ((frame_limit && appear) || (min_seconds && !frame_limit)) {
 		printf("--frames cannot be combined with --appear; --min-seconds requires --frames\n");
+		return 1;
+	}
+	// The members of a ring take as many turns, so they need as many timed frames
+	if (lockstep.on() && (frame_limit <= warmup || min_seconds)) {
+		printf("--lockstep needs more --frames than --warmup and cannot be combined with --min-seconds\n");
 		return 1;
 	}
 
@@ -837,11 +871,12 @@ int main(int argc, char **argv)
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layouts[1]));
 	set_layouts[0] = set_layout;
 
-	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
-		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+	const uint32_t extra_sets = reset_sets > 0 ? (uint32_t)reset_sets : 0;
+	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 + extra_sets },
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
-	descriptor_pool_info.maxSets = 2;
+	descriptor_pool_info.maxSets = 2 + extra_sets;
 	descriptor_pool_info.poolSizeCount = 4;
 	descriptor_pool_info.pPoolSizes = pool_size;
 	CHECK(vk.CreateDescriptorPool(device, &descriptor_pool_info, NULL, &descriptor_pool));
@@ -1715,7 +1750,13 @@ int main(int argc, char **argv)
 			}
 		}).detach();
 	}
-	isolate_frame_thread();
+	if (lockstep.on()) {
+		lockstep.keep_off_core();
+		// A member that hangs has to end, so that the others see it end
+		start_frame_watchdog(&lockstep.waiting);
+	} else {
+		isolate_frame_thread();
+	}
 	MachineLoad timed_load = machine_load_now();
 	LARGE_INTEGER frame_start;
 	QueryPerformanceCounter(&frame_start);
@@ -1807,12 +1848,45 @@ int main(int argc, char **argv)
 		// Some of the bones are others every frame
 		for (size_t n = 0; efmi && n < 65536; n++)
 			((float*)efmi_mapped)[(1 << 18) + n] = (float)(frames + n);
-		if (frames == 30) {
-			isolate_frame_thread();
+		if (frames == warmup) {
+			if (!lockstep.start())
+				return 1;
 			timed_load = machine_load_now();
+		}
+		if (frames >= warmup) {
+			// Set again for the frame below; the wait for the turn is not part of it
+			profiling = false;
+			if (!lockstep.before(frames - warmup))
+				return 1;
 		}
 		QueryPerformanceCounter(&before);
 		QueryThreadCycleTime(GetCurrentThread(), &cycles_before);
+		if (reset_sets >= 0) {
+			CHECK(vk.ResetDescriptorPool(device, descriptor_pool, 0));
+			CHECK(vk.AllocateDescriptorSets(device, &set_info, descriptor_sets));
+			texture_writes[0].dstSet = texture_writes[1].dstSet = descriptor_sets[1];
+			bones_write.dstSet = constants_write.dstSet = descriptor_sets[0];
+			vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+			vk.UpdateDescriptorSets(device, 1, &bones_write, 0, NULL);
+			vk.UpdateDescriptorSets(device, 1, &constants_write, 0, NULL);
+			if (extra_sets) {
+				std::vector<VkDescriptorSetLayout> extra_layouts(extra_sets, set_layout);
+				std::vector<VkDescriptorSet> extra(extra_sets);
+				VkDescriptorSetAllocateInfo extra_info = set_info;
+				extra_info.descriptorSetCount = extra_sets;
+				extra_info.pSetLayouts = extra_layouts.data();
+				CHECK(vk.AllocateDescriptorSets(device, &extra_info, extra.data()));
+				std::vector<VkWriteDescriptorSet> extra_writes;
+				extra_writes.reserve(extra_sets * 2);
+				for (VkDescriptorSet set : extra) {
+					extra_writes.push_back(bones_write);
+					extra_writes.back().dstSet = set;
+					extra_writes.push_back(constants_write);
+					extra_writes.back().dstSet = set;
+				}
+				vk.UpdateDescriptorSets(device, (uint32_t)extra_writes.size(), extra_writes.data(), 0, NULL);
+			}
+		}
 		profiling = profile && frames >= 120;
 		if (appear)
 			profiling = profile && (getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1);
@@ -1967,7 +2041,7 @@ int main(int argc, char **argv)
 		QueryPerformanceCounter(&after);
 		QueryThreadCycleTime(GetCurrentThread(), &cycles_after);
 		// Not the first frames, which have everything made
-		if (frames >= 30) {
+		if (frames >= warmup) {
 			recording_ms.push_back((double)(after.QuadPart - before.QuadPart) * 1000 / frequency.QuadPart);
 			queue_submit_ms.push_back((double)submit_ticks * 1000 / frequency.QuadPart);
 			cycles.push_back(cycles_after - cycles_before);
@@ -2028,7 +2102,14 @@ int main(int argc, char **argv)
 			appearances.back().record[slot] += (double)(after.QuadPart - before.QuadPart) * 1000 / frequency.QuadPart;
 		}
 		frame_start = frame_end;
+		// The queue is idle: every frame waits for it
+		if (frames >= warmup && lockstep.ends_block(frames - warmup, last)) {
+			profiling = false;
+			if (!lockstep.pass_turn(last))
+				return 1;
+		}
 		frames++;
+		InterlockedIncrement(&frames_done);
 	}
 	if (appear && !appearances.empty()) {
 		std::vector<double> steady, first;
@@ -2063,8 +2144,17 @@ int main(int argc, char **argv)
 		report_profile();
 	}
 	printf("frames: %u\n", frames);
-	if (frames > 30)
+	if (frames > warmup && lockstep.on())
+		lockstep.print_other_processes_busy();
+	else if (frames > warmup)
 		print_other_processes_busy(timed_load);
+	if (times_path) {
+		std::vector<double> million_cycles;
+		for (ULONG64 n : cycles)
+			million_cycles.push_back(n / 1e6);
+		if (!lockstep.write_times(times_path, recording_ms, &million_cycles))
+			return 1;
+	}
 	if (bonetick)
 		printf("last bone: %u\n", (frames - 1) % 200 + 20);
 	if (!recording_ms.empty()) {

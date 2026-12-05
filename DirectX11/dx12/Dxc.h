@@ -23,7 +23,9 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 // compile flags as D3DCompile would, as far as the compiler has them. What
 // the compiler said goes to errors whether it succeeded or not.
 bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, ID3DBlob **bytecode, std::string *errors);
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors);
+bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors);
 
 // What D3DReflect gives for DXBC
 bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection);
@@ -40,6 +42,6 @@ struct Dx12ShaderInfo;
 // inputs cut down to what upstream (the stage before it) writes, the missing
 // components read as 0. Returns 0 where the shader fits as it is, 1 with
 // *fitted set to one that does (kept for good, with the hash, size and
-// bytecode of the new one and the rest of ps), -1 with *why set if it cannot
-// be done.
-int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstream, const Dx12ShaderInfo **fitted, const char **why);
+// bytecode of the new one and the rest of ps), -1 if it cannot be done, with
+// *why set unless why is NULL.
+int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstream, const Dx12ShaderInfo **fitted, std::string *why);

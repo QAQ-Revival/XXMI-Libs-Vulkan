@@ -76,8 +76,12 @@
 	X(CreateDescriptorSetLayout) \
 	X(DestroyDescriptorSetLayout) \
 	X(AllocateDescriptorSets) \
+	X(FreeDescriptorSets) \
+	X(ResetDescriptorPool) \
+	X(DestroyDescriptorPool) \
 	X(UpdateDescriptorSets) \
 	X(CreateDescriptorUpdateTemplate) \
+	X(DestroyDescriptorUpdateTemplate) \
 	X(UpdateDescriptorSetWithTemplate) \
 	X(CmdBindDescriptorSets) \
 	X(CmdBindDescriptorSets2KHR) \
@@ -179,9 +183,13 @@ static void VKAPI_CALL Hooked_vkDestroyDevice(VkDevice device, const VkAllocatio
 		VkDHashForgetDevice(device);
 		VkModsForgetDevice(device);
 		VkGpuTimingForgetDevice(device);
+		AcquireSRWLockExclusive(&vk_variant_build_lock);
+		Dx12ShimLock();
 		AcquireSRWLockExclusive(&retained_lock);
 		release_retained(device);
 		ReleaseSRWLockExclusive(&retained_lock);
+		Dx12ShimUnlock();
+		ReleaseSRWLockExclusive(&vk_variant_build_lock);
 		VkLogInfo("vkDestroyDevice(%p)\n", device);
 	}
 
@@ -266,9 +274,9 @@ static VkResult VKAPI_CALL Hooked_vkCreateGraphicsPipelines(VkDevice device, VkP
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
 	uint32_t i;
 
-	// Also where only some were created
+	// Vulkan returns any successful handles even when the batch fails.
 	for (i = 0; pipelines && i < count; i++) {
-		if (result < 0 || !pipelines[i])
+		if (!pipelines[i])
 			continue;
 		if (vk_dump_active)
 			VkDumpGraphicsPipeline(pipelines[i], &infos[i]);
@@ -285,7 +293,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateComputePipelines(VkDevice device, VkPi
 	uint32_t i;
 
 	for (i = 0; pipelines && i < count; i++) {
-		if (result >= 0 && pipelines[i] && vk_dump_active)
+		if (pipelines[i] && vk_dump_active)
 			VkDumpComputePipeline(pipelines[i], &infos[i]);
 	}
 	return result;
@@ -979,9 +987,32 @@ static VkResult VKAPI_CALL Hooked_vkAllocateDescriptorSets(VkDevice device, cons
 
 	if (result == VK_SUCCESS && vk_mods_active) {
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
-		VkModsSetsAllocated(info, sets);
+		VkModsSetsAllocated(device, info, sets);
 	}
 	return result;
+}
+
+static VkResult VKAPI_CALL Hooked_vkFreeDescriptorSets(VkDevice device, VkDescriptorPool pool,
+		uint32_t count, const VkDescriptorSet *sets)
+{
+	VkResult result = next_FreeDescriptorSets(device)(device, pool, count, sets);
+	if (result == VK_SUCCESS)
+		VkModsFreeDescriptorSets(device, pool, count, sets);
+	return result;
+}
+
+static VkResult VKAPI_CALL Hooked_vkResetDescriptorPool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)
+{
+	VkResult result = next_ResetDescriptorPool(device)(device, pool, flags);
+	if (result == VK_SUCCESS)
+		VkModsDescriptorPoolReset(device, pool);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroyDescriptorPool(VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks *allocator)
+{
+	VkModsForgetDescriptorPool(device, pool);
+	next_DestroyDescriptorPool(device)(device, pool, allocator);
 }
 
 static void VKAPI_CALL Hooked_vkUpdateDescriptorSets(VkDevice device, uint32_t write_count, const VkWriteDescriptorSet *writes,
@@ -1003,9 +1034,16 @@ static VkResult VKAPI_CALL Hooked_vkCreateDescriptorUpdateTemplate(VkDevice devi
 
 	if (result == VK_SUCCESS && update_template && *update_template && vk_mods_active) {
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_OBJECT);
-		VkModsUpdateTemplate(*update_template, info);
+		VkModsUpdateTemplate(device, *update_template, info);
 	}
 	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroyDescriptorUpdateTemplate(VkDevice device,
+		VkDescriptorUpdateTemplate update_template, const VkAllocationCallbacks *allocator)
+{
+	VkModsForgetDescriptorTemplate(device, update_template);
+	next_DestroyDescriptorUpdateTemplate(device)(device, update_template, allocator);
 }
 
 static void VKAPI_CALL Hooked_vkUpdateDescriptorSetWithTemplate(VkDevice device, VkDescriptorSet set,
@@ -1287,7 +1325,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	}
 	if (vk_mods_active && G->track_texture_subresources)
 		driver_submits = VkDHashSubmit(queue, count, driver_submits);
-	driver_submits = VkGpuTimingSubmit(queue, count, driver_submits);
+	driver_submits = VkGpuTimingSubmit(queue, count, driver_submits, semaphore != VK_NULL_HANDLE,
+		semaphore && !Dx12ShimFenceReached(value), false);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
 		result = next_QueueSubmit(queue)(queue, count, driver_submits, fence);
@@ -1532,7 +1571,8 @@ static PFN_vkVoidFunction by_core_name(PFN_vkGetDeviceProcAddr get, VkDevice dev
 	return found;
 }
 
-static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore)
+static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore,
+		const char *calibrated)
 {
 	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkGetDeviceProcAddr get = fnOrigGetDeviceProcAddr;
@@ -1583,6 +1623,14 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		next.CmdCopyImage2 = (PFN_vkCmdCopyImage2)get(device, "vkCmdCopyImage2KHR");
 	if (!next.CmdBindVertexBuffers2)
 		next.CmdBindVertexBuffers2 = (PFN_vkCmdBindVertexBuffers2)get(device, "vkCmdBindVertexBuffers2EXT");
+	if (!next.BindBufferMemory2)
+		next.BindBufferMemory2 = (PFN_vkBindBufferMemory2)get(device, "vkBindBufferMemory2KHR");
+	if (!next.CreateDescriptorUpdateTemplate)
+		next.CreateDescriptorUpdateTemplate = (PFN_vkCreateDescriptorUpdateTemplate)get(device, "vkCreateDescriptorUpdateTemplateKHR");
+	if (!next.DestroyDescriptorUpdateTemplate)
+		next.DestroyDescriptorUpdateTemplate = (PFN_vkDestroyDescriptorUpdateTemplate)get(device, "vkDestroyDescriptorUpdateTemplateKHR");
+	if (!next.UpdateDescriptorSetWithTemplate)
+		next.UpdateDescriptorSetWithTemplate = (PFN_vkUpdateDescriptorSetWithTemplate)get(device, "vkUpdateDescriptorSetWithTemplateKHR");
 	// And these by their Vulkan 1.4 names
 	if (!next.CmdBindIndexBuffer2KHR)
 		next.CmdBindIndexBuffer2KHR = (PFN_vkCmdBindIndexBuffer2KHR)by_core_name(get, device, vulkan,
@@ -1652,7 +1700,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CmdBindVertexBuffers = next.CmdBindVertexBuffers;
 		api.CmdBindIndexBuffer = next.CmdBindIndexBuffer;
 		api.CreateDescriptorPool = (PFN_vkCreateDescriptorPool)get(device, "vkCreateDescriptorPool");
-		api.DestroyDescriptorPool = (PFN_vkDestroyDescriptorPool)get(device, "vkDestroyDescriptorPool");
+		api.DestroyDescriptorPool = next.DestroyDescriptorPool;
 		api.AllocateDescriptorSets = next.AllocateDescriptorSets;
 		api.UpdateDescriptorSets = next.UpdateDescriptorSets;
 		api.CmdBindDescriptorSets = next.CmdBindDescriptorSets;
@@ -1714,6 +1762,11 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		timing.EndCommandBuffer = api.EndCommandBuffer;
 		timing.CmdResetQueryPool = (PFN_vkCmdResetQueryPool)get(device, "vkCmdResetQueryPool");
 		timing.CmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)get(device, "vkCmdWriteTimestamp");
+		if (calibrated) {
+			timing.GetCalibratedTimestamps = (PFN_vkGetCalibratedTimestampsKHR)get(device,
+				!strcmp(calibrated, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)
+				? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT");
+		}
 		VkGpuTimingDevice(device, physical_device, &timing);
 	}
 }
@@ -2033,16 +2086,70 @@ static VkResult create_device(VkPhysicalDevice physical_device, const VkDeviceCr
 	return create_with_null_descriptor(physical_device, info, allocator, device, diagnose, null_descriptor, fault, checkpoints, bindings);
 }
 
+// For the spike log to tell how long a Vulkan queue waited for the CPU: the
+// calibrated timestamps extension the game turned on, or one the driver has
+// that is to be added, NULL if neither
+static const char* calibrated_extension(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *info, bool *add)
+{
+	PFN_vkEnumerateDeviceExtensionProperties enumerate = (PFN_vkEnumerateDeviceExtensionProperties)
+		vulkan_export(GetModuleHandleW(L"vulkan-1.dll"), "vkEnumerateDeviceExtensionProperties");
+	std::vector<VkExtensionProperties> available;
+	const char *found = NULL;
+	uint32_t count = 0, i;
+
+	*add = false;
+	for (i = 0; i < info->enabledExtensionCount; i++) {
+		if (!strcmp(info->ppEnabledExtensionNames[i], VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			return VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+		if (!strcmp(info->ppEnabledExtensionNames[i], VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			return VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+	}
+	if (!enumerate || enumerate(physical_device, NULL, &count, NULL) != VK_SUCCESS)
+		return NULL;
+	available.resize(count);
+	if (enumerate(physical_device, NULL, &count, available.data()) < VK_SUCCESS)
+		return NULL;
+	available.resize(count);
+	for (const VkExtensionProperties &extension : available) {
+		if (!strcmp(extension.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			found = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+		else if (!found && !strcmp(extension.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
+			found = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+	}
+	*add = !!found;
+	return found;
+}
+
 static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkDevice *device)
 {
 	bool external_memory = false, external_semaphore = false, budget = false, robust, null_descriptor, fault, checkpoints, bindings;
+	bool add_calibrated = false;
+	const char *calibrated = NULL;
+	std::vector<const char*> names;
+	VkDeviceCreateInfo calibrated_info;
 	VkResult result;
 	uint32_t i;
 
 	InitCommon();
 	bool mods = mods_enabled();
-	result = create_device(physical_device, info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::threshold)
+		calibrated = calibrated_extension(physical_device, info, &add_calibrated);
+	if (add_calibrated) {
+		names.assign(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);
+		names.push_back(calibrated);
+		calibrated_info = *info;
+		calibrated_info.enabledExtensionCount = (uint32_t)names.size();
+		calibrated_info.ppEnabledExtensionNames = names.data();
+		result = create_device(physical_device, &calibrated_info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+		if (result != VK_SUCCESS) {
+			VkLogInfo("vkCreateDevice failed with %d with %s for the spike log, made without\n", result, calibrated);
+			calibrated = NULL;
+			result = create_device(physical_device, info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+		}
+	} else {
+		result = create_device(physical_device, info, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+	}
 	if (result != VK_SUCCESS || !device || !*device)
 		return result;
 
@@ -2065,7 +2172,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 		external_semaphore |= !strcmp(info->ppEnabledExtensionNames[i], VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
 		budget |= !strcmp(info->ppEnabledExtensionNames[i], VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	}
-	register_device(*device, physical_device, external_memory, external_semaphore);
+	register_device(*device, physical_device, external_memory, external_semaphore, calibrated);
 	Dx12EventNote("A Vulkan device was made: mods %s, memory shared with D3D12 %s, its fences %s",
 		vk_mods_active ? "on" : "off", external_memory ? "yes" : "NO", external_semaphore ? "yes" : "NO");
 	if (budget && vk_mods_active)
@@ -2132,94 +2239,74 @@ static PFN_vkVoidFunction instance_alias(PFN_vkVoidFunction real, Ret (VKAPI_PTR
 	return reinterpret_cast<PFN_vkVoidFunction>(route);
 }
 
+#define VK_DEVICE_ALIASES(X) \
+	X(BindBufferMemory2KHR, BindBufferMemory2) \
+	X(CmdCopyBuffer2KHR, CmdCopyBuffer2) \
+	X(CmdBlitImage2KHR, CmdBlitImage2) \
+	X(CmdResolveImage2KHR, CmdResolveImage2) \
+	X(CmdCopyImage2KHR, CmdCopyImage2) \
+	X(CmdBindVertexBuffers2EXT, CmdBindVertexBuffers2) \
+	X(CreateDescriptorUpdateTemplateKHR, CreateDescriptorUpdateTemplate) \
+	X(DestroyDescriptorUpdateTemplateKHR, DestroyDescriptorUpdateTemplate) \
+	X(UpdateDescriptorSetWithTemplateKHR, UpdateDescriptorSetWithTemplate) \
+	X(QueueSubmit2KHR, QueueSubmit2) \
+	X(CmdDrawIndirectCountKHR, CmdDrawIndirectCount) \
+	X(CmdDrawIndirectCountAMD, CmdDrawIndirectCount) \
+	X(CmdDrawIndexedIndirectCountKHR, CmdDrawIndexedIndirectCount) \
+	X(CmdDrawIndexedIndirectCountAMD, CmdDrawIndexedIndirectCount) \
+	X(MapMemory2, MapMemory2KHR) \
+	X(UnmapMemory2, UnmapMemory2KHR) \
+	X(CmdPipelineBarrier2KHR, CmdPipelineBarrier2) \
+	X(CmdWaitEvents2KHR, CmdWaitEvents2) \
+	X(CmdCopyBufferToImage2KHR, CmdCopyBufferToImage2) \
+	X(CmdBindIndexBuffer2, CmdBindIndexBuffer2KHR) \
+	X(CmdBindDescriptorSets2, CmdBindDescriptorSets2KHR) \
+	X(CmdPushDescriptorSet, CmdPushDescriptorSetKHR) \
+	X(CmdPushDescriptorSetWithTemplate, CmdPushDescriptorSetWithTemplateKHR) \
+	X(CmdPushDescriptorSet2, CmdPushDescriptorSet2KHR) \
+	X(CmdPushDescriptorSetWithTemplate2, CmdPushDescriptorSetWithTemplate2KHR)
+
 static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetInstanceProcAddr(VkInstance instance, const char *name)
 {
 	auto real = fnOrigGetInstanceProcAddr(instance, name);
-	if (!real || !instance || !name) return real;
-#define KHR_ALIAS(func) \
-	if (!strcmp(name, "vk" #func "KHR")) \
+	if (!real || !instance || !name)
+		return real;
+
+#define X(name) INSTANCE_ENTRY(name, name)
+#define INSTANCE_ENTRY(entry, func) \
+	if (!strcmp(name, "vk" #entry)) \
 		return instance_alias<Hooked_vk##func, &VkFuncs::func>(real, Hooked_vk##func);
-	KHR_ALIAS(CmdCopyBufferToImage2)
-	KHR_ALIAS(CmdCopyImage2)
-	KHR_ALIAS(CmdBlitImage2)
-	KHR_ALIAS(CmdResolveImage2)
-	KHR_ALIAS(CmdPipelineBarrier2)
-	KHR_ALIAS(CmdWaitEvents2)
-	KHR_ALIAS(QueueSubmit2)
-#undef KHR_ALIAS
+	VK_DEVICE_FUNCS(X)
+	VK_DEVICE_ALIASES(INSTANCE_ENTRY)
+#undef INSTANCE_ENTRY
+#undef X
 	return real;
 }
 
 static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device, const char *name)
 {
 	PFN_vkVoidFunction real = fnOrigGetDeviceProcAddr(device, name);
-	const VkDispatch *dispatch;
-
 	if (!real || !name || !device)
 		return real;
 
-	dispatch = find_dispatch(device);
+	const VkDispatch *dispatch = find_dispatch(device);
 	if (!dispatch)
 		return real;
 
-#define X(func) \
-	if (!strcmp(name, "vk" #func)) \
+#define X(name) DEVICE_ENTRY(name, name)
+#define DEVICE_ENTRY(entry, func) \
+	if (!strcmp(name, "vk" #entry)) \
 		return dispatch->next.func ? (PFN_vkVoidFunction)Hooked_vk##func : real;
 	VK_DEVICE_FUNCS(X)
+	VK_DEVICE_ALIASES(DEVICE_ENTRY)
+#undef DEVICE_ENTRY
 #undef X
-
-	// The name it had as an extension, for the same function
-	if (!strcmp(name, "vkBindBufferMemory2KHR") && dispatch->next.BindBufferMemory2)
-		return (PFN_vkVoidFunction)Hooked_vkBindBufferMemory2;
-	if (!strcmp(name, "vkCmdCopyBuffer2KHR") && dispatch->next.CmdCopyBuffer2)
-		return (PFN_vkVoidFunction)Hooked_vkCmdCopyBuffer2;
-	if (!strcmp(name, "vkCmdBlitImage2KHR") && dispatch->next.CmdBlitImage2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBlitImage2;
-	if (!strcmp(name, "vkCmdResolveImage2KHR") && dispatch->next.CmdResolveImage2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdResolveImage2;
-	if (!strcmp(name, "vkCmdCopyImage2KHR") && dispatch->next.CmdCopyImage2)
-		return (PFN_vkVoidFunction)Hooked_vkCmdCopyImage2;
-	if (!strcmp(name, "vkCmdBindVertexBuffers2EXT") && dispatch->next.CmdBindVertexBuffers2)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBindVertexBuffers2;
-	if (!strcmp(name, "vkCreateDescriptorUpdateTemplateKHR") && dispatch->next.CreateDescriptorUpdateTemplate)
-		return (PFN_vkVoidFunction)Hooked_vkCreateDescriptorUpdateTemplate;
-	if (!strcmp(name, "vkUpdateDescriptorSetWithTemplateKHR") && dispatch->next.UpdateDescriptorSetWithTemplate)
-		return (PFN_vkVoidFunction)Hooked_vkUpdateDescriptorSetWithTemplate;
-	if (!strcmp(name, "vkQueueSubmit2KHR") && dispatch->next.QueueSubmit2)
-		return (PFN_vkVoidFunction)Hooked_vkQueueSubmit2;
-	if ((!strcmp(name, "vkCmdDrawIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndirectCountAMD")) && dispatch->next.CmdDrawIndirectCount)
-		return (PFN_vkVoidFunction)Hooked_vkCmdDrawIndirectCount;
-	if ((!strcmp(name, "vkCmdDrawIndexedIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndexedIndirectCountAMD"))
-	    && dispatch->next.CmdDrawIndexedIndirectCount)
-		return (PFN_vkVoidFunction)Hooked_vkCmdDrawIndexedIndirectCount;
 	if (!strcmp(name, "vkSetLatencyMarkerNV") && dispatch->next_set_latency_marker)
 		return (PFN_vkVoidFunction)Hooked_vkSetLatencyMarkerNV;
-	// And the name it has in Vulkan 1.4
-	if (!strcmp(name, "vkMapMemory2") && dispatch->next.MapMemory2KHR && real)
-		return (PFN_vkVoidFunction)Hooked_vkMapMemory2KHR;
-	if (!strcmp(name, "vkUnmapMemory2") && dispatch->next.UnmapMemory2KHR && real)
-		return (PFN_vkVoidFunction)Hooked_vkUnmapMemory2KHR;
-	if (!strcmp(name, "vkCmdPipelineBarrier2KHR") && dispatch->next.CmdPipelineBarrier2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPipelineBarrier2;
-	if (!strcmp(name, "vkCmdWaitEvents2KHR") && dispatch->next.CmdWaitEvents2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdWaitEvents2;
-	if (!strcmp(name, "vkCmdCopyBufferToImage2KHR") && dispatch->next.CmdCopyBufferToImage2 && real)
-		return (PFN_vkVoidFunction)Hooked_vkCmdCopyBufferToImage2;
-	if (!strcmp(name, "vkCmdBindIndexBuffer2") && dispatch->next.CmdBindIndexBuffer2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBindIndexBuffer2KHR;
-	if (!strcmp(name, "vkCmdBindDescriptorSets2") && dispatch->next.CmdBindDescriptorSets2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdBindDescriptorSets2KHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSet") && dispatch->next.CmdPushDescriptorSetKHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetKHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSetWithTemplate") && dispatch->next.CmdPushDescriptorSetWithTemplateKHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetWithTemplateKHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSet2") && dispatch->next.CmdPushDescriptorSet2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSet2KHR;
-	if (!strcmp(name, "vkCmdPushDescriptorSetWithTemplate2") && dispatch->next.CmdPushDescriptorSetWithTemplate2KHR)
-		return (PFN_vkVoidFunction)Hooked_vkCmdPushDescriptorSetWithTemplate2KHR;
-
 	return real;
 }
+
+#undef VK_DEVICE_ALIASES
 
 static ExportHook loader_export_hooks[] = {
 	{ { "vkCreateInstance", (void**)&fnOrigCreateInstance, (void*)Hooked_vkCreateInstance } },

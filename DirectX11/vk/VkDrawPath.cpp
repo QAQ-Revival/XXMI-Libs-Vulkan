@@ -7,6 +7,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -20,6 +21,7 @@
 #include "SpirvPatchCache.h"
 #include "SpirvTools.h"
 #include "VkDump.h"
+#include "VkGpuTiming.h"
 #include "VkHooks.h"
 #include "VkScope.h"
 
@@ -841,17 +843,13 @@ void VkModsForgetPipeline(VkPipeline pipeline)
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
-// Held shared by the thread that makes the pipelines of patched shaders while
-// it makes one of a recipe, for the game not to destroy what that has
-static SRWLOCK variant_build_lock = SRWLOCK_INIT;
-
 void VkModsRetirePipelineObject(VkObjectType type, uint64_t handle)
 {
 	if (!handle)
 		return;
 	// A draw may already have copied a recipe or bound-layout state. Wait
 	// for it before retiring the handle, and keep later draws on the game path.
-	AcquireSRWLockExclusive(&variant_build_lock);
+	AcquireSRWLockExclusive(&vk_variant_build_lock);
 	Dx12ShimLock();
 	AcquireSRWLockExclusive(&registry_lock);
 	if (type == VK_OBJECT_TYPE_PIPELINE_LAYOUT) {
@@ -871,7 +869,7 @@ void VkModsRetirePipelineObject(VkObjectType type, uint64_t handle)
 	}
 	ReleaseSRWLockExclusive(&registry_lock);
 	Dx12ShimUnlock();
-	ReleaseSRWLockExclusive(&variant_build_lock);
+	ReleaseSRWLockExclusive(&vk_variant_build_lock);
 }
 
 // What the game's pipeline layouts are made of, and the one of ours made of
@@ -1827,8 +1825,19 @@ static struct Refreshing {
 	// The pages that had been read this frame before, which are not read again
 	std::vector<bool> read;
 	BYTE *stale;
+	// The workers whose done event was taken, from the first
+	size_t finished;
 } refreshing;
 static CopyWorker refresh_workers[COPY_THREADS];
+
+// Waits at most timeout for each
+static bool refresh_workers_done(DWORD timeout)
+{
+	while (refreshing.finished < ARRAYSIZE(refresh_workers)
+	    && WaitForSingleObject(refresh_workers[refreshing.finished].done, timeout) == WAIT_OBJECT_0)
+		refreshing.finished++;
+	return refreshing.finished == ARRAYSIZE(refresh_workers);
+}
 
 // The pages read with memory_lock held at a time: the game's threads that
 // create buffers or map memory wait for it
@@ -1888,6 +1897,7 @@ static bool refresh_later(ShimResource *resource, ConstantsSource *source, const
 	refreshing.pages = pages;
 	refreshing.read = read;
 	refreshing.stale = source->stale.data();
+	refreshing.finished = 0;
 
 	part = pages / ARRAYSIZE(refresh_workers);
 	for (i = 0; i < ARRAYSIZE(refresh_workers); i++) {
@@ -1919,8 +1929,7 @@ static void finish_refresh()
 	start_ticks = G->vk_dump_hashes ? ticks() : 0;
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::VK_REFRESH_WAIT);
-		for (CopyWorker &worker : refresh_workers)
-			WaitForSingleObject(worker.done, INFINITE);
+		refresh_workers_done(INFINITE);
 	}
 	refreshing.resource = NULL;
 	resource->shadow_pending = false;
@@ -4655,7 +4664,8 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 		submit.pWaitSemaphores = &semaphore;
 		submit.pWaitDstStageMask = &wait_stage;
 	}
-	api.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+	api.QueueSubmit(queue, 1, VkGpuTimingSubmit(queue, 1, &submit, semaphore != VK_NULL_HANDLE,
+		semaphore && !Dx12ShimFenceReached(value), true), VK_NULL_HANDLE);
 }
 
 // -----------------------------------------------------------------------------
@@ -4963,11 +4973,12 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 }
 
 static void reset_frame_submission();
+static void forget_device_descriptors(VkDevice device);
 
 void VkModsForgetDevice(VkDevice device)
 {
 	// Before the lock of dx12/Bridge.h, as VkModsRetirePipelineObject
-	AcquireSRWLockExclusive(&variant_build_lock);
+	AcquireSRWLockExclusive(&vk_variant_build_lock);
 	Dx12ShimLock();
 	if (device == mods_device) {
 		forget_patching();
@@ -5028,7 +5039,8 @@ void VkModsForgetDevice(VkDevice device)
 	// As whatever other thread is at what it took before has to have
 	AcquireSRWLockExclusive(&doomed_gate);
 	ReleaseSRWLockExclusive(&doomed_gate);
-	ReleaseSRWLockExclusive(&variant_build_lock);
+	ReleaseSRWLockExclusive(&vk_variant_build_lock);
+	forget_device_descriptors(device);
 }
 
 // -----------------------------------------------------------------------------
@@ -5075,12 +5087,20 @@ struct SetImage {
 	VkImageLayout layout{};
 };
 
+struct DescriptorPool {
+	// Sets allocated before the last reset or destruction of the pool are gone
+	UINT64 resets = 0;
+};
+
 struct DescriptorSet {
 	std::shared_ptr<const DescriptorLayout> layout;
+	VkDevice device;
+	const DescriptorPool *pool;
+	UINT64 pool_resets;
 	VkDescriptorSetLayout layout_handle;
 	std::vector<SetBuffer> buffers;
 	std::vector<SetImage> images;
-	// Counts the times it was allocated or written
+	// Unique to each allocation and write of any set
 	UINT64 generation;
 };
 
@@ -5095,9 +5115,13 @@ static VkImageView bound_image(const DescriptorSet *set, UINT binding)
 
 static SRWLOCK descriptor_lock = SRWLOCK_INIT;
 static std::unordered_map<VkDescriptorSetLayout, std::shared_ptr<const DescriptorLayout>> set_layouts;
-// One for every handle there has been: a pool is reset without a word about
-// its sets, whose handles are then given out again
-static std::unordered_map<VkDescriptorSet, DescriptorSet*> descriptor_sets;
+static std::unordered_map<VkDescriptorSet, DescriptorSet> descriptor_sets;
+// Never freed, as sets of a pool destroyed point to it: one destroyed is given
+// to the next pool made, its count of resets going on
+static std::deque<DescriptorPool> descriptor_pool_storage;
+static std::vector<DescriptorPool*> free_descriptor_pools;
+static std::map<std::pair<VkDevice, VkDescriptorPool>, DescriptorPool*> descriptor_pools;
+static UINT64 descriptor_set_generation;
 
 // For the report, with descriptor_lock held: sets allocated, and updates of
 // buffers by vkUpdateDescriptorSets and by a template
@@ -5194,23 +5218,67 @@ void VkModsForgetSetLayout(VkDescriptorSetLayout layout)
 	Dx12ShimUnlock();
 }
 
-void VkModsSetsAllocated(const VkDescriptorSetAllocateInfo *info, const VkDescriptorSet *sets)
+void VkModsSetsAllocated(VkDevice device, const VkDescriptorSetAllocateInfo *info, const VkDescriptorSet *sets)
 {
-	uint32_t i;
-
 	AcquireSRWLockExclusive(&descriptor_lock);
 	sets_allocated += info->descriptorSetCount;
-	for (i = 0; i < info->descriptorSetCount; i++) {
-		DescriptorSet **slot = &descriptor_sets[sets[i]];
+	DescriptorPool *&pool = descriptor_pools[{ device, info->descriptorPool }];
+	if (!pool && free_descriptor_pools.empty()) {
+		pool = &descriptor_pool_storage.emplace_back();
+	} else if (!pool) {
+		pool = free_descriptor_pools.back();
+		free_descriptor_pools.pop_back();
+	}
+	for (uint32_t i = 0; i < info->descriptorSetCount; i++) {
+		auto &set = descriptor_sets[sets[i]];
+		set.device = device;
+		set.pool = pool;
+		set.pool_resets = pool->resets;
 		auto layout = set_layouts.find(info->pSetLayouts[i]);
+		set.layout = layout != set_layouts.end() ? layout->second : nullptr;
+		set.layout_handle = info->pSetLayouts[i];
+		set.generation = ++descriptor_set_generation;
+		set.buffers.assign(set.layout ? set.layout->buffers : 0, SetBuffer{});
+		set.images.assign(set.layout ? set.layout->images : 0, SetImage{});
+	}
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
 
-		if (!*slot)
-			*slot = new DescriptorSet();
-		(*slot)->layout = layout != set_layouts.end() ? layout->second : NULL;
-		(*slot)->layout_handle = info->pSetLayouts[i];
-		(*slot)->generation++;
-		(*slot)->buffers.assign((*slot)->layout ? (*slot)->layout->buffers : 0, SetBuffer{});
-		(*slot)->images.assign((*slot)->layout ? (*slot)->layout->images : 0, SetImage{});
+void VkModsFreeDescriptorSets(VkDevice device, VkDescriptorPool pool, uint32_t count, const VkDescriptorSet *sets)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto owner = descriptor_pools.find({ device, pool });
+	for (uint32_t i = 0; owner != descriptor_pools.end() && i < count; i++) {
+		auto found = descriptor_sets.find(sets[i]);
+		if (found != descriptor_sets.end() && found->second.pool == owner->second)
+			found->second.layout.reset();
+	}
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+void VkModsDescriptorPoolReset(VkDevice device, VkDescriptorPool pool)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto found = descriptor_pools.find({ device, pool });
+	if (found != descriptor_pools.end())
+		found->second->resets++;
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+// With descriptor_lock held
+static void free_descriptor_pool(DescriptorPool *pool)
+{
+	pool->resets++;
+	free_descriptor_pools.push_back(pool);
+}
+
+void VkModsForgetDescriptorPool(VkDevice device, VkDescriptorPool pool)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto found = descriptor_pools.find({ device, pool });
+	if (found != descriptor_pools.end()) {
+		free_descriptor_pool(found->second);
+		descriptor_pools.erase(found);
 	}
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
@@ -5240,7 +5308,9 @@ static DescriptorSet* find_set(VkDescriptorSet handle)
 {
 	auto found = descriptor_sets.find(handle);
 
-	return found != descriptor_sets.end() && found->second->layout ? found->second : NULL;
+	if (found == descriptor_sets.end() || !found->second.layout || found->second.pool_resets != found->second.pool->resets)
+		return nullptr;
+	return &found->second;
 }
 
 void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes, uint32_t copy_count, const VkCopyDescriptorSet *copies)
@@ -5264,7 +5334,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 
 		if (!(set = find_set(write->dstSet)))
 			continue;
-		set->generation++;
+		set->generation = ++descriptor_set_generation;
 		if (!buffers && !images)
 			continue;
 		binding = write->dstBinding;
@@ -5282,7 +5352,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 
 		if (!(set = find_set(copy->dstSet)))
 			continue;
-		set->generation++;
+		set->generation = ++descriptor_set_generation;
 		if (!(src = find_set(copy->srcSet)))
 			continue;
 		binding = copy->dstBinding;
@@ -5303,28 +5373,55 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 
 // Of a template for updating a set, the entries that are for buffers or for
 // textures
-static std::unordered_map<VkDescriptorUpdateTemplate, std::shared_ptr<const std::vector<VkDescriptorUpdateTemplateEntry>>> update_templates;
-// Of a template for push descriptors, the bind point it pushes them for
-static std::unordered_map<VkDescriptorUpdateTemplate, VkPipelineBindPoint> push_template_bind_points;
+struct DescriptorTemplate {
+	VkDevice device;
+	std::vector<VkDescriptorUpdateTemplateEntry> entries;
+	std::optional<VkPipelineBindPoint> push_bind_point;
+};
+static std::unordered_map<VkDescriptorUpdateTemplate, DescriptorTemplate> descriptor_templates;
 
-void VkModsUpdateTemplate(VkDescriptorUpdateTemplate handle, const VkDescriptorUpdateTemplateCreateInfo *info)
+void VkModsUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate handle, const VkDescriptorUpdateTemplateCreateInfo *info)
 {
-	auto entries = std::make_shared<std::vector<VkDescriptorUpdateTemplateEntry>>();
+	DescriptorTemplate descriptor_template{ device, {}, std::nullopt };
 	uint32_t i;
 
 	// One for push descriptors is of no set
 	for (i = 0; info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET && i < info->descriptorUpdateEntryCount; i++) {
 		if (is_buffer_descriptor(info->pDescriptorUpdateEntries[i].descriptorType)
 		    || is_image_descriptor(info->pDescriptorUpdateEntries[i].descriptorType))
-			entries->push_back(info->pDescriptorUpdateEntries[i]);
+			descriptor_template.entries.push_back(info->pDescriptorUpdateEntries[i]);
 	}
 
-	AcquireSRWLockExclusive(&descriptor_lock);
-	update_templates[handle] = entries;
 	if (info->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR)
-		push_template_bind_points[handle] = info->pipelineBindPoint;
-	else
-		push_template_bind_points.erase(handle);
+		descriptor_template.push_bind_point = info->pipelineBindPoint;
+
+	AcquireSRWLockExclusive(&descriptor_lock);
+	descriptor_templates.insert_or_assign(handle, std::move(descriptor_template));
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+void VkModsForgetDescriptorTemplate(VkDevice device, VkDescriptorUpdateTemplate handle)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	auto found = descriptor_templates.find(handle);
+	if (found != descriptor_templates.end() && found->second.device == device)
+		descriptor_templates.erase(found);
+	ReleaseSRWLockExclusive(&descriptor_lock);
+}
+
+static void forget_device_descriptors(VkDevice device)
+{
+	AcquireSRWLockExclusive(&descriptor_lock);
+	std::erase_if(descriptor_sets, [device](const auto &entry) { return entry.second.device == device; });
+	for (auto pool = descriptor_pools.begin(); pool != descriptor_pools.end();) {
+		if (pool->first.first == device) {
+			free_descriptor_pool(pool->second);
+			pool = descriptor_pools.erase(pool);
+		} else {
+			++pool;
+		}
+	}
+	std::erase_if(descriptor_templates, [device](const auto &entry) { return entry.second.device == device; });
 	ReleaseSRWLockExclusive(&descriptor_lock);
 }
 
@@ -5339,13 +5436,13 @@ void VkModsSetUpdatedWithTemplate(VkDescriptorSet handle, VkDescriptorUpdateTemp
 		return;
 
 	AcquireSRWLockExclusive(&descriptor_lock);
-	auto found = update_templates.find(update_template);
+	auto found = descriptor_templates.find(update_template);
 	set = find_set(handle);
 	if (set)
-		set->generation++;
-	if (found != update_templates.end() && !found->second->empty() && set) {
+		set->generation = ++descriptor_set_generation;
+	if (found != descriptor_templates.end() && !found->second.entries.empty() && set) {
 		sets_written_by_template++;
-		for (const VkDescriptorUpdateTemplateEntry &entry : *found->second) {
+		for (const VkDescriptorUpdateTemplateEntry &entry : found->second.entries) {
 			bool buffers = is_buffer_descriptor(entry.descriptorType);
 
 			binding = entry.dstBinding;
@@ -6338,9 +6435,9 @@ void VkModsBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint bind_poin
 				AcquireSRWLockShared(&descriptor_lock);
 			locked = true;
 
-			auto found = descriptor_sets.find(sets[i]);
-			if (found != descriptor_sets.end() && found->second->layout)
-				dynamic = min(found->second->layout->dynamic, dynamic_count);
+			const DescriptorSet *set = find_set(sets[i]);
+			if (set)
+				dynamic = min(set->layout->dynamic, dynamic_count);
 			else
 				lost = true;
 		}
@@ -6388,9 +6485,10 @@ void VkModsPushDescriptorsWithTemplate(VkCommandBuffer cmd, VkDescriptorUpdateTe
 		uint32_t set)
 {
 	AcquireSRWLockShared(&descriptor_lock);
-	auto found = push_template_bind_points.find(update_template);
+	auto found = descriptor_templates.find(update_template);
 	// One not seen made could be for any bind point
-	const bool graphics = found == push_template_bind_points.end() || found->second == VK_PIPELINE_BIND_POINT_GRAPHICS;
+	const bool graphics = found == descriptor_templates.end()
+		|| found->second.push_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
 	ReleaseSRWLockShared(&descriptor_lock);
 
 	if (graphics)
@@ -9563,9 +9661,9 @@ static void patch_pipeline_job(PatchJob &job)
 	UINT64 start = ticks();
 	size_t i;
 
-	AcquireSRWLockShared(&variant_build_lock);
+	AcquireSRWLockShared(&vk_variant_build_lock);
 	AcquireSRWLockShared(&registry_lock);
-	alive = job.pipeline->recipe == job.recipe && job.generation == patch_generation;
+	alive = vk_mods_active && job.pipeline->recipe == job.recipe && job.generation == patch_generation;
 	ReleaseSRWLockShared(&registry_lock);
 	for (i = 0; alive && ready && i < ARRAYSIZE(shaders); i++) {
 		VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
@@ -9589,7 +9687,7 @@ static void patch_pipeline_job(PatchJob &job)
 			api.DestroyShaderModule(mods_device, module, NULL);
 	}
 	if (!alive) {
-		ReleaseSRWLockShared(&variant_build_lock);
+		ReleaseSRWLockShared(&vk_variant_build_lock);
 		return;
 	}
 	InterlockedAdd64(&patch_ticks, ticks() - start);
@@ -9641,7 +9739,7 @@ static void patch_pipeline_job(PatchJob &job)
 	ReleaseSRWLockExclusive(&registry_lock);
 	// Until here, for the device not to go before what was made of it is
 	// where forgetting the device finds it
-	ReleaseSRWLockShared(&variant_build_lock);
+	ReleaseSRWLockShared(&vk_variant_build_lock);
 }
 
 static DWORD WINAPI patch_thread(void *param)
@@ -10088,7 +10186,7 @@ static void destroy_retired_objects(bool all)
 	// A pipeline being made may still use a retired layout: a finished frame
 	// says nothing of that, so wait for a frame with no pipeline being made.
 	// With all, the caller holds the lock already.
-	if (!all && !TryAcquireSRWLockExclusive(&variant_build_lock))
+	if (!all && !TryAcquireSRWLockExclusive(&vk_variant_build_lock))
 		return;
 	AcquireSRWLockExclusive(&registry_lock);
 	for (size_t i = 0; i < retired_objects.size();) {
@@ -10104,10 +10202,10 @@ static void destroy_retired_objects(bool all)
 	}
 	ReleaseSRWLockExclusive(&registry_lock);
 	if (!all)
-		ReleaseSRWLockExclusive(&variant_build_lock);
+		ReleaseSRWLockExclusive(&vk_variant_build_lock);
 }
 
-// The device goes, with the lock of dx12/Bridge.h and variant_build_lock held
+// The device goes, with the lock of dx12/Bridge.h and vk_variant_build_lock held
 static void forget_patching()
 {
 	retire_patching();
@@ -10559,6 +10657,39 @@ bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *h
 	return true;
 }
 
+// What mods record for the game's draws is run by the D3D12 device once it is
+// submitted, and the game's submission reading it has the GPU wait for that.
+// Submitted only with the game's submission, all of it runs between the game
+// handing its work over and the GPU starting on it; submitted while the game
+// still records, most of it is done by then.
+const UINT64 EARLY_SUBMIT_MS = 2;
+
+// With the lock of dx12/Bridge.h held, between draws
+static void submit_early()
+{
+	static const UINT64 interval = [] {
+		LARGE_INTEGER frequency;
+		QueryPerformanceFrequency(&frequency);
+		return frequency.QuadPart * EARLY_SUBMIT_MS / 1000;
+	}();
+	static UINT epoch;
+	static UINT64 since;
+	UINT64 now = ticks();
+
+	if (epoch != dx12_shim_epoch) {
+		epoch = dx12_shim_epoch;
+		since = now;
+		return;
+	}
+	// The submission would wait for the threads reading shadow pages, see
+	// refresh_later
+	if (now - since < interval || (refreshing.resource && !refresh_workers_done(0)))
+		return;
+	Dx12ShimSubmit();
+	epoch = dx12_shim_epoch;
+	since = now;
+}
+
 bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
 		int32_t vertex_offset, uint32_t first_instance, PFN_vkCmdDraw draw, PFN_vkCmdDrawIndexed draw_indexed)
 {
@@ -10593,7 +10724,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	if (timed)
 		times[0] = ticks();
 	Dx12ShimLock();
-	if (!dx12_shim || dx12_mods_disabled || Dx12InDrawScope() || !state->pipeline->can_modify) {
+	if (!vk_mods_active || !dx12_shim || dx12_mods_disabled || Dx12InDrawScope() || !state->pipeline->can_modify) {
 		Dx12ShimUnlock();
 		return false;
 	}
@@ -10732,6 +10863,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	dx12_perf.count[DX12_PERF_DRAWS]++;
 	dx12_perf.draw_lists += dx12_perf.lists - lists_before;
 	dx12_perf.draw_list_ticks += dx12_perf.list_ticks[0] + dx12_perf.list_ticks[1] - list_ticks_before;
+	submit_early();
 	Dx12ShimUnlock();
 	return true;
 }

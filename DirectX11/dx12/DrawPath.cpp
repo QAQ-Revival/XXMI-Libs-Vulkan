@@ -2400,6 +2400,8 @@ static void game_wrote_buffers(Dx12GraphicsCommandList *list, UINT64 written_sco
 
 void Dx12GameDispatched(Dx12GraphicsCommandList *list)
 {
+	Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_GAME_DISPATCHED);
+	Profiling::Spike::reason(15, L"dispatches of the game while mods write buffers of the game's");
 	Dx12ShimLock();
 	// No scope of this dispatch has a number: 0 is none
 	if (dx12_standins_live)
@@ -5258,7 +5260,7 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 	if (stages & 1u << DX12_STAGE_PS) {
 		static const Dx12ShaderStage upstream_stages[] = { DX12_STAGE_GS, DX12_STAGE_DS, DX12_STAGE_VS };
 		const Dx12ShaderInfo *upstream = NULL, *fitted = NULL;
-		const char *unfit = NULL;
+		std::string unfit;
 
 		for (Dx12ShaderStage stage : upstream_stages) {
 			if (wanted.removed_stages & 1u << stage)
@@ -5267,13 +5269,14 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 			if (upstream)
 				break;
 		}
-		if (upstream && Dx12DxcFitPixelShader(wanted.shaders[DX12_STAGE_PS], upstream, &fitted, &unfit) < 0) {
+		if (upstream && Dx12DxcFitPixelShader(wanted.shaders[DX12_STAGE_PS], upstream, &fitted,
+				G->dx12_dump_hashes ? &unfit : NULL) < 0) {
 			wanted.shaders[DX12_STAGE_PS] = NULL;
 			stages &= ~(1u << DX12_STAGE_PS);
 			stats.custom_failed++;
 			scope->custom_failed = true;
 			if (G->dx12_dump_hashes)
-				note_custom_shader_failure(1u << DX12_STAGE_PS, unfit);
+				note_custom_shader_failure(1u << DX12_STAGE_PS, unfit.c_str());
 		} else if (fitted) {
 			wanted.shaders[DX12_STAGE_PS] = fitted;
 		}
@@ -6403,40 +6406,50 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	if (signature && ini_params_reach_shaders(signature))
 		return SLOW_INI_PARAMS;
 
-	// What is not there is not looked up, see the Dx12Scope functions
-	memo_key.ib = game->index_buffer;
-	memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
-	for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
-		if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
-			continue;
-		if (memo_buffers == DRAW_MEMO_BUFFERS) {
-			stamps.whole = false;
-			break;
-		}
-		memo_key.vbs[memo_buffers] = game->vertex_buffers[slot];
-		memo_key.vb_slots |= 1u << slot;
-		memo_buffers++;
-	}
-	UINT64 tag = 0;
-	DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
-	if (!bucket || !draw_memo_holds(bucket, tag, &memo_key, &list->mBufferWrites)) {
+	{
+		Profiling::Spike::SampledScope spike_buffers(Profiling::Spike::DX12_FILTER_BUFFERS);
+
+		// What is not there is not looked up, see the Dx12Scope functions
+		memo_key.ib = game->index_buffer;
+		memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
 		for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 			if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 				continue;
-			reason = buffer_is_boring(&list->mBufferWrites, game->vertex_buffers[slot].BufferLocation,
-					game->vertex_buffers[slot].SizeInBytes, PUBLISHED_VERTEX_BUFFER, game->vertex_buffers[slot].StrideInBytes,
-					&game->index_buffer, &stamps);
-			if (reason != SLOW_NOT)
-				return reason;
+			if (memo_buffers == DRAW_MEMO_BUFFERS) {
+				stamps.whole = false;
+				break;
+			}
+			memo_key.vbs[memo_buffers] = game->vertex_buffers[slot];
+			memo_key.vb_slots |= 1u << slot;
+			memo_buffers++;
 		}
-		if (worked_out.ib && game->index_buffer.BufferLocation
-		    && buffer_is_boring(&list->mBufferWrites, game->index_buffer.BufferLocation, game->index_buffer.SizeInBytes,
-				PUBLISHED_INDEX_BUFFER, 0, NULL, &stamps) != SLOW_NOT)
-			return SLOW_IB;
-		if (stamps.whole)
-			remember_draw(bucket, tag, &memo_key, &stamps);
+		UINT64 tag = 0;
+		DrawMemo *bucket = stamps.whole ? draw_memo_bucket(memo_key, memo_buffers, &tag) : NULL;
+		if (!list->mBufferWrites.recorded.empty())
+			Profiling::Spike::reason(14, L"draws on a list that copied to buffers before them");
+		if (bucket && draw_memo_holds(bucket, tag, &memo_key, &list->mBufferWrites)) {
+			Profiling::Spike::reason(12, L"draws whose buffers the draw memo answered for");
+		} else {
+			Profiling::Spike::reason(13, L"draws whose buffers the draw memo did not answer for");
+			for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
+				if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
+					continue;
+				reason = buffer_is_boring(&list->mBufferWrites, game->vertex_buffers[slot].BufferLocation,
+						game->vertex_buffers[slot].SizeInBytes, PUBLISHED_VERTEX_BUFFER, game->vertex_buffers[slot].StrideInBytes,
+						&game->index_buffer, &stamps);
+				if (reason != SLOW_NOT)
+					return reason;
+			}
+			if (worked_out.ib && game->index_buffer.BufferLocation
+			    && buffer_is_boring(&list->mBufferWrites, game->index_buffer.BufferLocation, game->index_buffer.SizeInBytes,
+					PUBLISHED_INDEX_BUFFER, 0, NULL, &stamps) != SLOW_NOT)
+				return SLOW_IB;
+			if (stamps.whole)
+				remember_draw(bucket, tag, &memo_key, &stamps);
+		}
 	}
 
+	Profiling::Spike::SampledScope spike_views(Profiling::Spike::DX12_FILTER_VIEWS);
 	for (i = 0; i < worked_out.cb_count; i++) {
 		Dx12ShaderStage stage = (Dx12ShaderStage)worked_out.cbs[i].stage;
 		const Dx12ShaderInfo *shader = stage == DX12_STAGE_CS ? NULL : pipeline->shaders[stage];

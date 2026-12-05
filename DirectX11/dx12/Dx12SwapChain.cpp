@@ -6,9 +6,11 @@
 #include "Bridge.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
+#include "Dx12GpuTiming.h"
 #include "DrawPath.h"
 #include "PresentPass.h"
 #include "../profiling.h"
+#include "../WaitTiming.h"
 
 // {6216F1D1-6BC6-4B1C-8CB5-7D5F8A18C381}
 const GUID Dx12SwapChain::ProxyIID = { 0x6216f1d1, 0x6bc6, 0x4b1c, { 0x8c, 0xb5, 0x7d, 0x5f, 0x8a, 0x18, 0xc3, 0x81 } };
@@ -185,6 +187,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		return mOrig->Present(SyncInterval, Flags);
 
 	Profiling::Spike::frame(dx12_mods_disabled);
+	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 		serial = Dx12PresentBegin(this);
@@ -194,6 +197,8 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);
 		hr = mOrig->Present(SyncInterval, Flags);
 	}
+	if (SUCCEEDED(hr))
+		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 	if (serial)
 		Dx12PresentEnd(this, serial, hr);
@@ -209,6 +214,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 		return mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
 
 	Profiling::Spike::frame(dx12_mods_disabled);
+	Dx12GpuTimingPresent();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 		serial = Dx12PresentBegin(this);
@@ -218,10 +224,19 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);
 		hr = mOrig->Present1(SyncInterval, PresentFlags, pPresentParameters);
 	}
+	if (SUCCEEDED(hr))
+		Dx12GpuTimingEvent(mQueue->mOrig, DX12_QUEUE_PRESENT);
 	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_POST);
 	if (serial)
 		Dx12PresentEnd(this, serial, hr);
 	return hr;
+}
+
+HANDLE STDMETHODCALLTYPE Dx12SwapChain::GetFrameLatencyWaitableObject()
+{
+	HANDLE object = mOrig->GetFrameLatencyWaitableObject();
+	WaitTimingAddFrameLatencyObject(object);
+	return object;
 }
 
 HRESULT STDMETHODCALLTYPE Dx12SwapChain::ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)

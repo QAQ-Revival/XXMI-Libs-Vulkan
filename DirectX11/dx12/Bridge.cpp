@@ -16,6 +16,7 @@
 #include "Dx12CommandList.h"
 #include "Dx12CommandQueue.h"
 #include "Dx12Device.h"
+#include "Dx12GpuTiming.h"
 #include "DrawPath.h"
 #include "ShimContext.h"
 #include "ShimDevice.h"
@@ -117,6 +118,16 @@ static ID3D12GraphicsCommandList *shim_list;
 static bool list_open;
 // Read without the lock by Dx12ShimFlush
 static volatile bool list_used;
+// Of transitions, recorded to the list in one call before whatever is recorded
+// next (Dx12ShimList), or before it is closed
+static std::vector<D3D12_RESOURCE_BARRIER> pending_barriers;
+
+static void add_barrier(const D3D12_RESOURCE_BARRIER &barrier);
+
+static ID3D12Resource* barrier_resource(const D3D12_RESOURCE_BARRIER &barrier)
+{
+	return barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? barrier.UAV.pResource : barrier.Transition.pResource;
+}
 
 // See Dx12ShimEarlyList
 static ID3D12GraphicsCommandList *early_list;
@@ -990,8 +1001,7 @@ static void uav_barrier(ShimResource *resource)
 	D3D12_RESOURCE_BARRIER barrier = {};
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
 	barrier.UAV.pResource = resource->resource;
-	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_BARRIER);
-	Dx12ShimList()->ResourceBarrier(1, &barrier);
+	add_barrier(barrier);
 }
 
 static bool transition_state(ShimResource *resource, UINT index, D3D12_RESOURCE_STATES &before,
@@ -1015,8 +1025,7 @@ static bool transition_state(ShimResource *resource, UINT index, D3D12_RESOURCE_
 	barrier.Transition.Subresource = index;
 	barrier.Transition.StateBefore = before;
 	barrier.Transition.StateAfter = state;
-	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_BARRIER);
-	Dx12ShimList()->ResourceBarrier(1, &barrier);
+	add_barrier(barrier);
 	before = state;
 	return false;
 }
@@ -1620,7 +1629,8 @@ void Dx12ShimResidencyWait(ID3D12CommandQueue *queue)
 	if (value && residency_fence->GetCompletedValue() < value) {
 		Dx12ShimDoing doing("having a queue wait for resources to be in the memory of the GPU");
 
-		queue->Wait(residency_fence, value);
+		if (SUCCEEDED(queue->Wait(residency_fence, value)))
+			Dx12GpuTimingWaited(queue, residency_fence, value, true);
 	}
 }
 
@@ -1918,6 +1928,7 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 			} else if (uses_mods) {
 				HRESULT hr = Dx12QueueWait(queue, fence, needed);
 				if (SUCCEEDED(hr)) {
+					Dx12GpuTimingWaited(queue, fence, needed, true);
 					foreign->waited = needed;
 					InterlockedIncrement64(&dx12_stats.queue_waits);
 				} else {
@@ -3169,11 +3180,11 @@ static size_t free_allocator(std::vector<Allocator> *pool)
 	return i;
 }
 
-ID3D12GraphicsCommandList* Dx12ShimList()
+static void open_list()
 {
 	list_used = true;
 	if (list_open)
-		return shim_list;
+		return;
 
 	current_allocator = free_allocator(&allocators);
 	// Every caller records to the list it is given
@@ -3183,6 +3194,36 @@ ID3D12GraphicsCommandList* Dx12ShimList()
 	list_open = true;
 	bound_view_heap = NULL;
 	bound_sampler_heap = NULL;
+}
+
+static void flush_barriers()
+{
+	if (pending_barriers.empty())
+		return;
+	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_BARRIER);
+	shim_list->ResourceBarrier((UINT)pending_barriers.size(), pending_barriers.data());
+	pending_barriers.clear();
+}
+
+static void add_barrier(const D3D12_RESOURCE_BARRIER &barrier)
+{
+	open_list();
+	// Two of one resource go to separate calls, not to rely on one call
+	// applying its barriers in order
+	for (const D3D12_RESOURCE_BARRIER &pending : pending_barriers) {
+		if (barrier_resource(pending) == barrier_resource(barrier)) {
+			flush_barriers();
+			break;
+		}
+	}
+	pending_barriers.push_back(barrier);
+}
+
+ID3D12GraphicsCommandList* Dx12ShimList()
+{
+	open_list();
+	Dx12GpuTimingShimLine(shim_list);
+	flush_barriers();
 	return shim_list;
 }
 
@@ -3248,8 +3289,8 @@ void Dx12ShimWaitFence(ID3D12Fence *fence, UINT64 value)
 static void release_fence_waits(bool wait)
 {
 	for (auto &entry : fence_waits) {
-		if (wait)
-			shim.queue->Wait(entry.first, entry.second);
+		if (wait && SUCCEEDED(shim.queue->Wait(entry.first, entry.second)))
+			Dx12GpuTimingWaited(shim.queue, entry.first, entry.second, true);
 		entry.first->Release();
 	}
 	fence_waits.clear();
@@ -3257,7 +3298,8 @@ static void release_fence_waits(bool wait)
 
 void Dx12ShimSubmit(bool read_elsewhere)
 {
-	ID3D12CommandList *lists[2];
+	// With room on both sides for Dx12TimedExecution
+	ID3D12CommandList *room[4], **lists = room + 1;
 	UINT count = 0;
 	HRESULT hr = S_OK, shim_hr;
 
@@ -3309,12 +3351,14 @@ void Dx12ShimSubmit(bool read_elsewhere)
 		resource->promoted = false;
 	}
 	touched.clear();
+	flush_barriers();
 
 	if (early_open) {
 		hr = early_list->Close();
 		Dx12LogCloseFailure(early_list, hr);
 		lists[count++] = early_list;
 	}
+	Dx12GpuTimingShimClose(shim_list, shim.queue, fence, fence_signalled + 1);
 	shim_hr = shim_list->Close();
 	Dx12LogCloseFailure(shim_list, shim_hr);
 	lists[count++] = shim_list;
@@ -3324,6 +3368,7 @@ void Dx12ShimSubmit(bool read_elsewhere)
 		// the fence is still signalled for what waits on it.
 		Dx12ModsFaulted(FAILED(hr) ? hr : shim_hr);
 		discarded.push_back(fence_signalled + 1);
+		Dx12GpuTimingShimDiscarded(fence_signalled + 1);
 		if (FAILED(hr))
 			replace_list(&early_list, early_allocators[current_early_allocator].allocator, L"3DMigoto mods, early");
 		if (FAILED(shim_hr))
@@ -3332,7 +3377,8 @@ void Dx12ShimSubmit(bool read_elsewhere)
 	} else {
 		Dx12ShimResidencyWait(shim.queue);
 		release_fence_waits(true);
-		shim.queue->ExecuteCommandLists(count, lists);
+		Dx12TimedExecution timed(shim.queue, true, lists, count);
+		shim.queue->ExecuteCommandLists(timed.count, timed.lists);
 	}
 	signal_shim_queue(++fence_signalled);
 	allocators[current_allocator].fence = fence_signalled;
@@ -3414,6 +3460,7 @@ bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)
 			return false;
 		if (FAILED(Dx12QueueWait(queue, fence, fence_signalled)))
 			return false;
+		Dx12GpuTimingWaited(queue, fence, fence_signalled, true);
 	}
 
 	set_queue_unordered(foreign, false);

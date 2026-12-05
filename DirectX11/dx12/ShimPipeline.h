@@ -59,7 +59,10 @@ struct ShimState {
 
 	// Whether any of these slots was set since the state was last reset,
 	// which tells ShimContext::ClearState what it need not go through
-	bool samplers_set, cs_uavs_set, om_uavs_set, vbs_set;
+	bool samplers_set, vbs_set;
+	// A bit per slot of cs_uavs and om_uavs that has a view. Not kept by
+	// ShimContext::Dispatch for the views it lends the shader while it runs.
+	UINT64 cs_uav_mask, om_uav_mask;
 };
 
 bool Dx12ShimPipelineInit();
@@ -79,7 +82,6 @@ void Dx12ShimMakeComputePipelinesAhead();
 // away
 void Dx12ShimForgetPipelines(UINT64 id);
 
-D3D12_CPU_DESCRIPTOR_HANDLE Dx12ShimDefaultSampler();
 
 // A view of nothing, of the dimension a shader declares (ShimShader::srv_dimension)
 bool Dx12ShimNullSrv(BYTE dimension, UINT16 buffer, D3D12_CPU_DESCRIPTOR_HANDLE handle);

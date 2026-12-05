@@ -167,6 +167,11 @@ namespace Profiling {
 			DX12_FILTER,
 			DX12_DESCRIPTORS,
 			DX12_MIRROR,
+			DX12_FILTER_BUFFERS,
+			DX12_FILTER_VIEWS,
+			DX12_GAME_DISPATCHED,
+			DX12_EXECUTE_STATES,
+			DX12_EXECUTE_WRITES,
 			RESOURCE_FILE_READ,
 			RESOURCE_FILE_SHARE,
 			DX12_UPLOAD_COPY,
@@ -192,6 +197,11 @@ namespace Profiling {
 			VK_MOD_BINDINGS,
 			VK_RECORD_DRAWS,
 			VK_FORGET_CONSTANTS,
+			// Blocking waits, see WaitTiming.h:
+			WAIT_D3D12_FENCE,
+			WAIT_FRAME_LATENCY,
+			WAIT_RENDER_INSIDE,
+			WAIT_RENDER_OUTSIDE,
 			// With spike_log_command_detail, see SelfTime:
 			CL_OTHER,
 			CL_CHECK_BATCH,
@@ -238,12 +248,39 @@ namespace Profiling {
 				size_t spares_before, size_t busy_spares_checked,
 				const Dx12ResourceCreationTiming &creation);
 		void frame(bool mods_disabled = false);
-		// GPU time of a frame, known a few frames after its Present, on
-		// the queue that was busy longest: busy_ms is the time it spent
-		// on its submissions, span_ms the time from the start of the
-		// first to the end of the last
-		void gpu_frame(unsigned frame_no, double busy_ms, double span_ms, unsigned submissions,
-				unsigned queues, bool complete);
+		// What a queue did in a frame, known a few frames after its
+		// Present, see Dx12GpuTiming and VkGpuTiming
+		enum GpuApi { GPU_D3D12, GPU_VULKAN, NUM_GPU_APIS };
+		struct GpuQueueFrame {
+			// The queue's address
+			UINT64 queue;
+			const wchar_t *kind;
+			unsigned submissions;
+			double busy_ms;
+			// Of busy_ms, the submissions of the mods' own work
+			double ours_ms;
+			// Idle before a submission: until the CPU handed it to
+			// the queue, then after what the queue was handed
+			// before it (a wait the mods added, a wait of the game,
+			// a Present, nothing)
+			double cpu_ms, mod_wait_ms, game_wait_ms, present_ms, other_ms;
+		};
+		void gpu_queues(GpuApi api, unsigned frame_no, const GpuQueueFrame *queues, size_t count, bool complete);
+		// D3D12: GPU time of what the mods' own list did for an ini
+		// line, in the submissions whose results came in since the last
+		struct GpuLine {
+			std::wstring line;
+			double ms;
+			unsigned count;
+		};
+		void gpu_lines(const GpuLine *lines, size_t count);
+		// D3D11: GPU time of the frame actions before Present of a
+		// frame, known a few frames later
+		void d3d11_frame_actions_gpu(double ms);
+		// A wait on the render thread outside 3DMigoto, by the module
+		// whose code called it
+		void wait_caller(HMODULE module, INT64 ticks);
+		bool on_render_thread();
 		void configure_mod_state(const wchar_t *variable);
 		void sample_mod_state();
 
@@ -261,6 +298,10 @@ namespace Profiling {
 		}
 
 		extern thread_local const wchar_t *command_line;
+		// Scopes of the categories before FIRST_NESTED the thread is
+		// in, which is time the summaries do not count as outside
+		// 3DMigoto
+		extern thread_local unsigned top_level_scopes;
 
 		class CommandScope {
 			const wchar_t *previous = nullptr;
@@ -294,14 +335,20 @@ namespace Profiling {
 				category(category), name(name), id(id), bytes(0)
 			{
 				start.QuadPart = 0;
-				if (threshold)
+				if (threshold) {
 					QueryPerformanceCounter(&start);
+					if (category < FIRST_NESTED)
+						top_level_scopes++;
+				}
 			}
 
 			~Scope()
 			{
-				if (start.QuadPart)
+				if (start.QuadPart) {
+					if (category < FIRST_NESTED)
+						top_level_scopes--;
 					add(category, start.QuadPart, name, id, bytes);
+				}
 			}
 
 			void add_bytes(UINT64 count) { bytes += count; }
@@ -315,8 +362,11 @@ namespace Profiling {
 				Paused(Scope &scope) : scope(scope)
 				{
 					at.QuadPart = 0;
-					if (scope.start.QuadPart)
+					if (scope.start.QuadPart) {
 						QueryPerformanceCounter(&at);
+						if (scope.category < FIRST_NESTED)
+							top_level_scopes--;
+					}
 				}
 
 				~Paused()
@@ -325,6 +375,8 @@ namespace Profiling {
 
 					if (!at.QuadPart)
 						return;
+					if (scope.category < FIRST_NESTED)
+						top_level_scopes++;
 					QueryPerformanceCounter(&now);
 					scope.start.QuadPart += now.QuadPart - at.QuadPart;
 				}
@@ -399,6 +451,32 @@ namespace Profiling {
 			}
 
 			~SelfTime()
+			{
+				if (start.QuadPart)
+					end();
+			}
+		};
+
+		// With spike_log_command_detail: the time of a command list
+		// less that of the command lists it runs, listed by its ini
+		// section. Without a section the time is its parent's.
+		class SectionTime {
+			LARGE_INTEGER start;
+			const wchar_t *section;
+			bool post;
+			INT64 children;
+			SectionTime *parent;
+			void begin();
+			void end();
+		public:
+			SectionTime(const wchar_t *section, bool post) : section(section), post(post)
+			{
+				start.QuadPart = 0;
+				if (command_detail && section)
+					begin();
+			}
+
+			~SectionTime()
 			{
 				if (start.QuadPart)
 					end();

@@ -69,6 +69,7 @@
 #include "IniHandler.h"
 #include "CommandList.h"
 #include "profiling.h"
+#include "D3D11GpuTiming.h"
 #include "GpuWatch.h"
 #include "ResourceLoading.h"
 #include "dx12/Bridge.h"
@@ -666,7 +667,12 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
+		{
+			D3D11FrameActionsGpuTiming gpu_timing(
+				mHackerDevice ? mHackerDevice->GetPassThroughOrigDevice1() : NULL,
+				mHackerContext ? mHackerContext->GetPassThroughOrigContext1() : NULL);
+			RunFrameActions();
+		}
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);
@@ -986,7 +992,12 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 
 		// Every presented frame, we want to take some CPU time to run our actions,
 		// which enables hunting, and snapshots, and aiming overrides and other inputs
-		RunFrameActions();
+		{
+			D3D11FrameActionsGpuTiming gpu_timing(
+				mHackerDevice ? mHackerDevice->GetPassThroughOrigDevice1() : NULL,
+				mHackerContext ? mHackerContext->GetPassThroughOrigContext1() : NULL);
+			RunFrameActions();
+		}
 
 		if (profiling)
 			Profiling::end(&profiling_state, &Profiling::present_overhead);
