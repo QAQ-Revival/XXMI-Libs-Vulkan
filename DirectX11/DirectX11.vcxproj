@@ -129,6 +129,8 @@
     <ClCompile Include="profiling.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
     <ClCompile Include="ResourceLoading.cpp" />
+    <ClCompile Include="SlotCache.cpp" />
+    <ClCompile Include="BindHazards.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -218,6 +220,8 @@
     <ClInclude Include="profiling.h" />
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ResourceLoading.h" />
+    <ClInclude Include="SlotCache.h" />
+    <ClInclude Include="BindHazards.h" />
     <ClInclude Include="IniText.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="..\vkeys.h" />
@@ -371,7 +375,7 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
@@ -426,7 +430,7 @@ if exist "$(SolutionDir)CopyToGames.bat" call "$(SolutionDir)CopyToGames.bat" "$
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <!-- d3d11.map next to the DLL: the functions by address, for the stack vk_events.txt has of a game that stops presenting -->
       <GenerateMapFile>true</GenerateMapFile>
-      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>

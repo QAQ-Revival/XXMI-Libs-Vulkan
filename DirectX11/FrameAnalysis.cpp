@@ -903,7 +903,7 @@ void FrameAnalysisContext::dedupe_buf_filename_vb_txt(const wchar_t *bin_filenam
 	StringCchPrintfExW(pos, rem, &pos, &rem, NULL, L"-vb%i", idx);
 
 	if (layout) {
-		uint32_t layout_hash = layout->GetLayoutHash();
+		uint32_t layout_hash = (uint32_t)layout->GetLayoutHash();
 		StringCchPrintfExW(pos, rem, &pos, &rem, NULL, L"-layout=%08x", layout_hash);
 	}
 
@@ -2562,13 +2562,16 @@ void FrameAnalysisContext::DumpVBs(DrawCallInfo *call_info, ID3D11Buffer *staged
 	GetPassThroughOrigContext1()->IAGetPrimitiveTopology(&topology);
 
 	for (i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
+		uint32_t region_hash;
+
 		if (!buffers[i])
 			continue;
 
-		uint32_t region_hash = 0;
 		// Skip this vertex buffer if it is not used in the IA layout:
 		if (!vb_slot_in_layout(i, layout))
 			goto continue_release;
+
+		region_hash = 0;
 		if (G->track_region_hashes && strides[i]) {
 			UINT region_offset = GetVertexBufferRegionOffset(strides[i], call_info, offsets[i]);
 			UINT region_size = GetVertexBufferRegionSize(strides[i], call_info);

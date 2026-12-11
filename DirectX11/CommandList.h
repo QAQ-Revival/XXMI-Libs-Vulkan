@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <forward_list>
@@ -38,6 +39,8 @@ struct FileIdentity;
 class ResourceFilterTarget;
 struct VkBufferBinding;
 struct CheckTextureOverrideBatchBindings;
+struct ResolvedResource;
+class SlotCache;
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -107,6 +110,8 @@ public:
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	// The context's t and cb slots, as the run sees them:
+	SlotCache *slot_cache;
 
 	// Used to avoid querying the render target dimensions twice in the
 	// common case we are going to store both width & height in separate
@@ -149,6 +154,13 @@ public:
 	ID3D11ShaderResourceView *cursor_mask_view;
 	ID3D11ShaderResourceView *cursor_color_view;
 	RECT window_rect;
+
+	// Resources resolved by a property read or a filter index comparison during a run,
+	// in storage ResolvedResourceScope owns for the length of that run.
+	// Emptied by anything that binds, which is what stops a resolve outliving what it read.
+	ResolvedResource *resolved_resources;
+	unsigned resolved_count;
+	unsigned resolved_capacity;
 
 	int recursion;
 	int extra_indent;
@@ -1223,6 +1235,7 @@ public:
 	void Initialize(size_t pool_size);
 	bool PropagateFlags(D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags);
 
+	size_t RingIndex(float id) const;
 	size_t GetElementIndex(float id, bool use_ring_index, bool is_assignment);
 	CustomResource* GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
 	CommandListVariable* GetVariable(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
@@ -1628,6 +1641,136 @@ private:
 };
 
 
+// A resource and how to read it: the view it came from,
+// plus the buffer layout that neither of them always knows on its own.
+// A structured buffer's stride comes from the resource,
+// a typed buffer's from the view's format,
+// a constant buffer's region from the call that bound it.
+// The copy pipeline passes all of this around as one value:
+// every stage either forwards it untouched, or fills in what was still unknown.
+struct ResourceCopyInfo {
+	ID3D11Resource *resource = nullptr;
+	ID3D11View *view = nullptr;
+	UINT stride = 0;
+	UINT offset = 0; // In bytes
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	UINT size = 0;   // In bytes
+
+	ResourceCopyInfo() {}
+	ResourceCopyInfo(ID3D11Resource *resource, ID3D11View *view, UINT stride = 0, UINT offset = 0,
+			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN, UINT size = 0) :
+		resource(resource), view(view), stride(stride), offset(offset), format(format), size(size)
+	{}
+
+	// Adopts the layout of the other side of the copy;
+	// keeps the resource, view and size of this one:
+	void TakeLayoutFrom(const ResourceCopyInfo &other)
+	{
+		stride = other.stride;
+		offset = other.offset;
+		format = other.format;
+	}
+};
+
+// D3D11 keeps a resource's description behind a GetDesc() of its own per dimension,
+// with no field in common between the four.
+// This reads whichever one applies into the shape the <target>->Property accessors below ask about,
+// so that each of them is left with only the property it is for.
+struct ResourceDescInfo {
+	D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+	UINT width = 0;       // ByteWidth for a buffer
+	UINT height = 0;      // 1 for a 1D texture, 0 for a buffer
+	UINT array_size = 0;  // 1D and 2D textures only
+	UINT mip_levels = 0;  // Textures only
+	UINT stride = 0;      // StructureByteStride, buffers only
+	UINT bind_flags = 0;
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // Buffers have none
+
+	bool is_buffer() const { return dimension == D3D11_RESOURCE_DIMENSION_BUFFER; }
+	// A 3D texture has depth where the other two have an array size,
+	// so it is not one of these:
+	bool has_array() const
+	{
+		return dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D
+			|| dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+	}
+	bool is_texture() const
+	{
+		return has_array() || dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D;
+	}
+};
+
+// What two property reads have to agree on to be reading the same resource.
+// Not the ResourceCopyTarget itself:
+// every operand of an expression holds its own copy of the target it reads,
+// so `ps-t0->Width` and `ps-t0->Height` arrive as two targets naming one slot.
+// Every field is a plain member of the target, so building a key resolves nothing and costs nothing.
+struct ResolvedResourceKey {
+	ResourceCopyTargetType type = ResourceCopyTargetType::INVALID;
+	wchar_t shader_type = L'\0';
+	unsigned slot = 0;
+	// A custom resource named directly, or indexed statically (PoolFoo[0]):
+	const CustomResource *custom_resource = nullptr;
+	// A bare pool, which answers for its template, and tells two of them apart:
+	const CustomResourcePool *pool = nullptr;
+
+	bool operator==(const ResolvedResourceKey &other) const
+	{
+		return type == other.type && shader_type == other.shader_type
+			&& slot == other.slot && custom_resource == other.custom_resource
+			&& pool == other.pool;
+	}
+};
+
+// A target resolved to what it holds, with the description read off it at most once however many properties ask,
+// and the texture filter index worked out at most once however many conditions compare it.
+// Owns the references it resolved.
+struct ResolvedResource {
+	ResolvedResource() = default;
+	ResolvedResource(const ResolvedResource &) = delete;
+	ResolvedResource &operator=(const ResolvedResource &) = delete;
+
+	ResolvedResourceKey key;
+	ResourceCopyInfo info;
+
+	// Only once info.resource is known to be there:
+	// a target with nothing bound resolves to no resource, and has no description to read:
+	const ResourceDescInfo &Description();
+
+	// What `o0 == 1234` compares:
+	// the filter_index of the highest priority [TextureOverride] matching this resource,
+	// which costs a handle info lookup, the global lock and a walk of its candidates to work out.
+	// Filled by the first condition that asks, read by the rest.
+	bool FilterIndex(float *filter_index) const;
+	void SetFilterIndex(float filter_index);
+
+	void Release();
+
+private:
+	ResourceDescInfo desc;
+	bool described = false;
+	float filter = 0.0f;
+	bool filtered = false;
+};
+
+// A resolve made for one read, which the read is finished with at the end of its scope:
+// released here unless it is one the run keeps.
+class ResolvedResourceRead {
+public:
+	ResolvedResourceRead(ResourceCopyTarget &target, CommandListState *state, CustomResource *custom_resource = nullptr);
+	~ResolvedResourceRead();
+	ResolvedResourceRead(const ResolvedResourceRead &) = delete;
+	ResolvedResourceRead &operator=(const ResolvedResourceRead &) = delete;
+
+	ResolvedResource *operator->() { return resolved; }
+	ResolvedResource &operator*() { return *resolved; }
+
+private:
+	// Where a resolve goes when the run has no cache to keep it in:
+	ResolvedResource local;
+	ResolvedResource *resolved;
+};
+
 class ResourceCopyTarget : public SyntaxTarget
 {
 public:
@@ -1698,15 +1841,16 @@ public:
 			DXGI_FORMAT *format,
 			UINT *buf_size,
 			ResourceCopyTarget *dst=NULL);
-	void SetResource(CommandListState *state,
-			ID3D11Resource *res,
-			ID3D11View *view,
-			UINT stride,
-			UINT offset,
-			DXGI_FORMAT format,
-			UINT buf_size,
-			const UINT *source_stride = nullptr,
-			const ResourceCopyOperation *binding = nullptr);
+	// What the target holds right now, with the layout it is bound with filled into info.
+	// The caller owns a reference on the resource returned and on info->view,
+	// and info->resource is left alone.
+	// dst is only used to substantiate a custom resource with the bind flags its destination needs.
+	// resolved_custom is the custom resource the caller has already resolved,
+	// so that a dynamic pool index (PoolFoo[$i]) is evaluated once, not twice.
+	ID3D11Resource *GetResource(CommandListState *state, ResourceCopyInfo *info, ResourceCopyTarget *dst=NULL,
+			CustomResource *resolved_custom=NULL);
+	void SetResource(CommandListState *state, const ResourceCopyInfo &binding,
+			const UINT *source_stride = nullptr, const ResourceCopyOperation *operation = nullptr);
 
 	void FindTextureOverrides(
 			CommandListState *state,
@@ -1721,6 +1865,10 @@ public:
 			UINT offset,
 			DXGI_FORMAT format,
 			TextureOverrideMatches *matches);
+	// The same matching, for a resource already resolved,
+	// which is how a filter index comparison gets at it without resolving again:
+	void MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches);
+	float TextureFilterIndex(CommandListState *state);
 
 	float GetResourceId(CommandListState* state);
 	float GetPoolId();
@@ -1741,6 +1889,20 @@ public:
 	D3D11_BIND_FLAG BindFlags(CommandListState *state, D3D11_RESOURCE_MISC_FLAG *misc_flags=NULL);
 
 private:
+	friend class ResolvedResourceRead;
+
+	// What every <target>->Property accessor shares.
+	// ResourceProperty() resolves the target, hands read() the resource, and releases what it resolved;
+	// TryResolvePropertyMetadata() checks whether the property lookup can proceed;
+	// BufferRegionOffset() is where in a buffer slot the contents start.
+	template <typename ReadProperty>
+	float ResourceProperty(CommandListState *state, ReadProperty read, CustomResource *custom_resource = nullptr);
+	ResolvedResource *ResolveForProperty(CommandListState *state, ResolvedResource *local, CustomResource *custom_resource = nullptr);
+	bool TryResolvePropertyMetadata(CommandListState *state, CustomResource **custom_resource);
+	UINT BufferRegionOffset(CommandListState *state, const ResourceCopyInfo &info);
+
+	void StoreInCustomResource(CommandListState *state, const ResourceCopyInfo &binding, const UINT *source_stride);
+
 	bool AcceptParsedTarget(IniParserResult ret, bool allow_range) const;
 	bool ParseRangeBounds(const wstring& text, size_t colon, const wstring* ini_namespace, CommandListScope* scope);
 	IniParserResult ParseTargetPrefix(const wchar_t*& target, size_t& length);
@@ -1924,11 +2086,15 @@ public:
 		ResourceCopyOptions options;
 	} failed_view = {};
 
+	// Set by PoolRangeCopyOperation, whose element operation has no ini_line of its own:
+	// logs name the outer command's line instead of a per-draw copy.
+	wstring *log_line = nullptr;
+
 	ResourceCopyOperation();
 	~ResourceCopyOperation();
 
-	void CopyResourceToResource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred = nullptr);
-	void CopyResourceToPool(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_src_size, DeferredBinding *deferred = nullptr);
+	void CopyResourceToResource(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
+	void CopyResourceToPool(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
 
 	void run(CommandListState*) override;
 	virtual void RunWithBinding(CommandListState *state, DeferredBinding *deferred);
@@ -1941,10 +2107,10 @@ public:
 	virtual bool IsBatchable() const { return true; }
 
 private:
-	void SetOrDeferResource(CommandListState* state, ID3D11Resource* res, ID3D11View* view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size, DeferredBinding *deferred);
-	ResourceCopyTargetType ViewTargetType(CommandListState *state) const;
-	bool RepeatsFailedView(CommandListState *state, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
-	void NoteFailedView(CommandListState *state, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
+	void CopyResourceToTarget(CommandListState *state, ResourceCopyTarget &target, ResourceCopyInfo info, DeferredBinding *deferred);
+	void SetOrDeferResource(CommandListState *state, ResourceCopyTarget &target, const ResourceCopyInfo &info, DeferredBinding *deferred);
+	bool RepeatsFailedView(ResourceCopyTargetType type, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
+	void NoteFailedView(ResourceCopyTargetType type, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
 };
 
 // Adjacent resource copies between a contiguous range of shader resource
@@ -2054,6 +2220,26 @@ private:
 	ID3D11View* ViewForSlot(CommandListState *state, unsigned index, ID3D11Resource *resource, ID3D11View *src_view);
 };
 
+// "PoolFoo[$a:$b] = ref PoolBar[$c:$d]":
+// the equivalent single element line for each element, with unless_null judged per element.
+class PoolRangeCopyOperation : public CommandListCommand {
+public:
+	ResourceCopyTarget src;
+	ResourceCopyTarget dst;
+	ResourceCopyOptions options = ResourceCopyOptions::INVALID;
+
+	bool optimise(HackerDevice *device) override;
+	void run(CommandListState*) override;
+
+private:
+	// FORWARD and BACKWARD run the copy, NONE has nothing to copy,
+	// INVALID is an error that was already logged:
+	enum class Order { FORWARD, BACKWARD, NONE, INVALID };
+
+	Order CopyOrder(int src_first, int dst_first, unsigned count);
+	void CopyElement(CommandListState *state, ResourceCopyOperation &element_op, int src_first, int dst_first, unsigned index);
+};
+
 class PoolCopyOperation : public CommandListCommand {
 public:
 	ResourceCopyTarget src;
@@ -2089,7 +2275,7 @@ class SlotFilterOperation : public ResourceCopyOperation
 public:
 	static constexpr UINT SLOT_COUNT = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
 
-	void ReplaceBestMatchingTextures(CommandListState* state, ID3D11Resource* source_resource, ID3D11View* source_view, UINT stride, UINT offset, DXGI_FORMAT format, UINT buf_size, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance);
+	void ReplaceBestMatchingTextures(CommandListState* state, const ResourceCopyInfo& source_info, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance);
 
 	void OverrideMatchingTextures(CommandListState* state);
 
@@ -2409,7 +2595,7 @@ public:
 		as_operand = this;
 	}
 
-	bool parse_float(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length);
+	bool parse_float(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length);
 	bool parse_ini_param(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_variable(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_slot(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
@@ -2445,6 +2631,23 @@ struct ExpressionStep {
 		CommandListEvaluatable *evaluatable;
 		CommandListOperator *op;
 	};
+};
+
+// Holds the resolves made during one command list run,
+// so that every property read and every texture filter comparison of one resource shares a single resolve of it.
+// Anything that binds clears them all: see SetResource().
+class ResolvedResourceScope {
+public:
+	explicit ResolvedResourceScope(CommandListState *state);
+	~ResolvedResourceScope();
+	ResolvedResourceScope(const ResolvedResourceScope &) = delete;
+	ResolvedResourceScope &operator=(const ResolvedResourceScope &) = delete;
+
+private:
+	// A run reads a handful of distinct things: vb0, vb2, so0, a couple of slots, a custom resource or two.
+	// Past that, a resolve happens as it did before rather than evicting anything.
+	ResolvedResource resolved[8];
+	CommandListState *owner;
 };
 
 class CommandListExpression {
@@ -2743,9 +2946,7 @@ public:
 
 	ClearViewCommand();
 
-	ID3D11View* create_best_view(ID3D11Resource *resource,
-		CommandListState *state, UINT stride,
-		UINT offset, DXGI_FORMAT format, UINT buf_src_size);
+	ID3D11View* create_best_view(ID3D11Resource *resource, CommandListState *state, ResourceCopyInfo info);
 	void clear_unknown_view(ID3D11View*, CommandListState *state);
 
 	void run(CommandListState*) override;
@@ -2817,6 +3018,15 @@ private:
 	CommandList* failed_root = nullptr;
 };
 
+// Sends the slot cache's pending binds, and empties it once the scope is over.
+void FlushSlotCache(HackerContext *mHackerContext);
+void EndSlotCacheScope(HackerContext *mHackerContext);
+// Leaves the cache to the caller, which owns the scope: the draw and dispatch paths.
+void RunCommandListInScope(HackerDevice *mHackerDevice,
+		HackerContext *mHackerContext,
+		CommandList *command_list, DrawCallInfo *call_info,
+		bool post, const CommandListFrame *frame = nullptr,
+		CommandListPass pass = CommandListPass::NORMAL);
 void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,
