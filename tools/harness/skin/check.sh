@@ -7,7 +7,7 @@ cd "$(dirname "$0")" || exit 1
 ok=1
 
 # mode|skin.exe arguments|the spots that have to be drawn, all others empty|the
-# colour the mod's spots have to be, if any:
+# colour the mod's spots have to be, if any|number of frames, if not 60:
 # square (the game's mesh), bar (the mod's, as in its file), low (the lower
 # rows of the mod's bar), moved (the mod's, moved by its compute shader), second
 # (the second game mesh)
@@ -35,7 +35,50 @@ cases="0||bar low
 18||square
 19|rigid|bar low
 20|rigid|rigid
-21|unusedblend||"
+21|unusedblend||
+22||bar low
+23||bar low
+24|skinmotion|moved-second-bone||2
+24|skinmotion|moved-second-bone
+24|skinmotion|moved||59
+24|skinmotion twopass|moved-second-bone||2
+25|skinmotion|moved-second-bone
+26|skinmotion|moved-second-bone
+27||bar low
+28|second|bar low second
+29|second|bar low second
+30|second|bar low second
+31|second|bar low second
+32|second|bar low second
+33|second|bar low second
+34|second|bar low second
+35|second|bar low second
+36|second uv|bar low second
+37|second uv|square second
+38|second sameib|bar low second
+39|second|bar low second
+40|second|bar low second
+41|second|bar low second
+42|second|bar low second
+43|second|bar low second
+44|second|bar low second
+45|second|bar low second
+46|second|bar low second
+47|second uv|bar low second
+48|second|moved second
+49|second|bar low second
+50|second|bar low second
+51|second|bar low second
+52|second uv|bar low second
+53|second|bar low second
+54|second|bar low second
+55|second|moved second||22
+55|second|moved second
+56|second|bar low second||110
+57|second|bar low second
+58|second|bar low second
+59|skinmotion second|moved||59
+59|skinmotion second|moved-second-bone"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:
@@ -54,7 +97,8 @@ cases="0||bar low
 spots() {
 	# skin.exe output -> the names of the spots drawn
 	sed -n 's/^ *\(.*[^ ]\) *DRAWN .*/\1/p' | sed 's/^game square$/square/; s/^mod bar where it is in its file$/bar/; s/^mod bar, its lower rows$/low/;
-		s/^mod bar where its compute shader moves it$/moved/; s/^second game square$/second/; s/^mod bar moved by rigid bone$/rigid/; s/^\.\.\. with the game.s vertices: \(.*\) wrong$/\1-wrong/' |
+		s/^mod bar where its compute shader moves it$/moved/; s/^second game square$/second/; s/^mod bar moved by rigid bone$/rigid/; s/^\.\.\. with the game.s vertices: \(.*\) wrong$/\1-wrong/;
+		s/^mod bar moved by its compute shader at the second bone position$/moved-second-bone/' |
 		tr '\n' ' ' | sed 's/ $//'
 }
 
@@ -66,23 +110,35 @@ colours() {
 }
 
 run_case() {
-	local mode=$1 args=$2 want=$3 colour=$4 out status got
-	out=$(bash try.sh $mode 60 "$args" 2>&1); status=$?
+	local mode=$1 args=$2 want=$3 colour=$4 frames=${5:-60} out status got
+	out=$(bash try.sh "$mode" "$frames" "$args" 2>&1); status=$?
 	got=$(echo "$out" | spots)
 	[ -n "$colour" ] && want="$want $colour" && got="$got $(echo "$out" | colours)"
 	# A list of ours that failed to close removes the device when executed
 	if [ $status = 0 ] && [ "$got" = "$want" ] && ! echo "$out" | grep -q "failed to close\|debug layer error\|debug layer corruption"; then
-		echo "mode $mode${args:+ ($args)}: OK ($got)"
+		echo "mode $mode${args:+ ($args)} [$frames frames]: OK ($got)"
 	else
-		echo "mode $mode${args:+ ($args)}: FAILED (exit $status), expected [$want], got [$got]"
+		echo "mode $mode${args:+ ($args)} [$frames frames]: FAILED (exit $status), expected [$want], got [$got]"
 		echo "$out" | grep "FAILED\|\*\*\*" | head -3 | sed 's/^/  /'
 		ok=0
 	fi
 }
 
-while IFS='|' read -r mode args want colour; do
-	run_case "$mode" "$args" "$want" "$colour"
+while IFS='|' read -r mode args want colour frames; do
+	run_case "$mode" "$args" "$want" "$colour" "$frames"
 done <<< "$cases"
+
+run_case 60 'second' 'bar low second' '' 20
+run_case 60 'second second_shader_at=5' 'bar low' '' 20
+report=run/dx12_report.txt
+if [ "$(grep -ac '^Skinning: .* inferred candidates,' "$report")" = 1 ] &&
+	grep -axq 'Skinning: 129 inferred candidates, 514 output links, 66306 candidate-output combinations' "$report" &&
+	! grep -aq '^Skinning: inferred position ' "$report"; then
+	echo 'skinning candidate collection: OK'
+else
+	echo 'skinning candidate collection: FAILED (expected one summary and no per-candidate lines)'
+	ok=0
+fi
 
 rm -rf run/Mods/skin
 for life in queuelife queuegone "queuegone rtss" devicelife; do

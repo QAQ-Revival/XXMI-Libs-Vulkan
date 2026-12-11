@@ -11,12 +11,15 @@
 //
 //   get <name> ...      GetVars, for example get $\Mods\a\mod.ini\swap
 //   set <name> <value>  SetVars
+//   get-locks           GetToggleLocks
+//   set-lock <0|1> "<directory>"  SetToggleLock
 //   ping
 //   quit
 
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <iomanip>
 #include <string>
 #include <vector>
 #include <sstream>
@@ -45,6 +48,7 @@ static void print(const char *fmt, ...)
 	GetLocalTime(&t);
 	EnterCriticalSection(&print_lock);
 	fputs(buf.c_str(), stdout);
+	fflush(stdout);
 	if (log_file) {
 		fprintf(log_file, "%02d:%02d:%02d.%03d %s", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, buf.c_str());
 		fflush(log_file);
@@ -132,6 +136,14 @@ static DWORD WINAPI reader(LPVOID)
 		case MessageType::Error: ok = show<Error>("Error", h, payload); break;
 		case MessageType::VarsReply: ok = show<VarsReply>("VarsReply", h, payload); break;
 		case MessageType::VarsApplied: ok = show<VarsApplied>("VarsApplied", h, payload); break;
+		case MessageType::ToggleLocks: ok = show<ToggleLocks>("ToggleLocks", h, payload); break;
+		case MessageType::ToggleLockApplied: ok = show<ToggleLockApplied>("ToggleLockApplied", h, payload); break;
+		case MessageType::ActiveModsReply: ok = show<ActiveModsReply>("ActiveModsReply", h, payload); break;
+		case MessageType::KeyBindingsReply: ok = show<KeyBindingsReply>("KeyBindingsReply", h, payload); break;
+		case MessageType::WatchVarsReply: ok = show<WatchVarsReply>("WatchVarsReply", h, payload); break;
+		case MessageType::VarChanged: ok = show<VarChanged>("VarChanged", h, payload); break;
+		case MessageType::ReloadQueued: ok = show<ReloadQueued>("ReloadQueued", h, payload); break;
+		case MessageType::DiagnosticsReply: ok = show<DiagnosticsReply>("DiagnosticsReply", h, payload); break;
 		case MessageType::Event: ok = show<Event>("Event", h, payload); break;
 		default:
 			print("type 0x%04x, %u bytes\n", h.type, h.payload_size);
@@ -271,10 +283,51 @@ static DWORD WINAPI commands(LPVOID)
 			Ping ping;
 			ping.nonce = GetTickCount64();
 			ok = send(MessageType::Ping, ping);
+		} else if (cmd == "get-locks") {
+			ok = send(MessageType::GetToggleLocks, GetToggleLocks{});
+		} else if (cmd == "set-lock") {
+			SetToggleLock set{};
+			// The input line is NUL-terminated, so this escape character leaves path separators literal.
+			if (in >> set.locked >> std::quoted(set.directory, '"', '\0'))
+				ok = send(MessageType::SetToggleLock, set);
+			else
+				print("usage: set-lock <0|1> \"<directory>\"\n");
+		} else if (cmd == "active-mods") {
+			GetActiveMods req{};
+			in >> req.window_frames;
+			ok = send(MessageType::GetActiveMods, req);
+		} else if (cmd == "keys") {
+			GetKeyBindings req{};
+			int active_only = 0;
+			if (in >> active_only) {
+				req.active_only = active_only != 0;
+				in >> req.window_frames;
+			}
+			ok = send(MessageType::GetKeyBindings, req);
+		} else if (cmd == "watch") {
+			WatchVars req{};
+			int mode = 0;
+			if (in >> mode) {
+				req.mode = (uint8_t)mode;
+				std::string n;
+				while (in >> n)
+					req.names.push_back(n);
+				ok = send(MessageType::WatchVars, req);
+			} else {
+				print("usage: watch <0|1|2> [names...]\n");
+			}
+		} else if (cmd == "reload") {
+			ReloadConfig req{};
+			int flags = 0;
+			if (in >> flags)
+				req.flags = (uint8_t)flags;
+			ok = send(MessageType::ReloadConfig, req);
+		} else if (cmd == "diagnostics") {
+			ok = send(MessageType::GetDiagnostics, GetDiagnostics{});
 		} else if (cmd == "quit") {
 			ExitProcess(0);
 		} else {
-			print("commands: get <name> ..., set <name> <value>, ping, quit\n");
+			print("commands: get, set, get-locks, set-lock, active-mods, keys, watch, reload, diagnostics, ping, quit\n");
 		}
 		if (!ok)
 			print("send failed (%lu)\n", GetLastError());

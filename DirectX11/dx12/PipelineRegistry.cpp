@@ -1,5 +1,6 @@
 #include "PipelineRegistry.h"
 
+#include <algorithm>
 #include <unordered_map>
 #include <type_traits>
 
@@ -10,6 +11,7 @@
 #include "DxilMetadata.h"
 #include "HashDump.h"
 #include "ResourceTracker.h"
+#include "../ByteCodeReader.h"
 #include "../profiling.h"
 
 const char *const dx12_stage_names[DX12_STAGE_COUNT] = { "vs", "ps", "gs", "hs", "ds", "cs" };
@@ -27,6 +29,7 @@ static volatile bool graphics_dxil;
 
 static SRWLOCK signature_lock = SRWLOCK_INIT;
 static std::unordered_map<ID3D12RootSignature*, Dx12RootSignatureInfo*> signatures;
+static std::vector<Dx12RootSignatureInfo*> retired_signatures;
 
 // -----------------------------------------------------------------------------
 // Shader and root signature blobs share the DXBC container format: a 32 byte
@@ -162,6 +165,12 @@ static void mark_registers(UINT64 *mask, unsigned words, UINT32 first, UINT32 co
 		mask[reg / 64] |= 1ull << (reg % 64);
 }
 
+static void record_srv_types(Dx12ShaderInfo *info, UINT first, UINT count, ShaderResourceType type)
+{
+	for (UINT slot = first; count && slot < ARRAYSIZE(info->srv_types); ++slot, --count)
+		info->srv_types[slot] = type;
+}
+
 // PSV0, the pipeline state validation part of a DXIL container
 // (DxilPipelineStateValidation.h in DirectXShaderCompiler):
 //
@@ -203,6 +212,10 @@ static bool reflect_psv0(Blob psv, Dx12ShaderInfo *info)
 			info->unmasked |= upper >= 64;
 			mark_registers(&info->cbv, 1, lower, upper - lower + 1);
 		} else if (type <= 5) {
+			constexpr ShaderResourceType srv_types[] = {
+				ShaderResourceType::TYPED, ShaderResourceType::RAW, ShaderResourceType::STRUCTURED
+			};
+			record_srv_types(info, lower, upper == UINT_MAX ? UINT_MAX : upper - lower + 1, srv_types[type - 3]);
 			if (upper == UINT_MAX) {
 				info->unbounded_srv = true;
 			} else {
@@ -316,7 +329,13 @@ static bool reflect_rdef(Blob rdef, Dx12ShaderInfo *info)
 			case D3D_SIT_TBUFFER:
 			case D3D_SIT_TEXTURE:
 			case D3D_SIT_STRUCTURED:
-			case D3D_SIT_BYTEADDRESS:
+			case D3D_SIT_BYTEADDRESS: {
+				ShaderResourceType srv_type = ShaderResourceType::TYPED;
+				if (type == D3D_SIT_STRUCTURED)
+					srv_type = ShaderResourceType::STRUCTURED;
+				else if (type == D3D_SIT_BYTEADDRESS)
+					srv_type = ShaderResourceType::RAW;
+				record_srv_types(info, reg, reg_count ? reg_count : UINT_MAX, srv_type);
 				// A bind count of 0 is an unbounded array
 				if (!reg_count) {
 					info->unbounded_srv = true;
@@ -332,6 +351,7 @@ static bool reflect_rdef(Blob rdef, Dx12ShaderInfo *info)
 					}
 				}
 				break;
+			}
 			case D3D_SIT_UAV_RWTYPED:
 			case D3D_SIT_UAV_RWSTRUCTURED:
 			case D3D_SIT_UAV_RWBYTEADDRESS:
@@ -439,7 +459,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		else if (find_part(container, "OSGN", &part))
 			info->targets = count_targets(part, false);
 	}
-	Dx12ReflectShaderResources(bytecode->pShaderBytecode, bytecode->BytecodeLength, info);
+	info->has_srv_types = Dx12ReflectShaderResources(container.data, container.size, info)
+		|| (!info->dxil && get_shader_srv_types_from_bytecode(container.data, container.size, info->srv_types));
 
 	// DXIL ShaderRegex groups patch shaders the game made before the mods
 	// were loaded, at the first present. A group added by a later reload only
@@ -554,19 +575,50 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 	return true;
 }
 
+static void CALLBACK release_retired_signatures(PTP_CALLBACK_INSTANCE instance, void *module)
+{
+	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+	Dx12ReleaseRetiredRootSignatures();
+}
+
 static void signature_destroyed(void *object)
 {
 	Dx12RootSignatureInfo *info = NULL;
+	bool schedule_release = false;
 
 	AcquireSRWLockExclusive(&signature_lock);
 	auto i = signatures.find((ID3D12RootSignature*)object);
 	if (i != signatures.end()) {
 		info = i->second;
 		signatures.erase(i);
+		if (std::any_of(info->extended.begin(), info->extended.end(),
+				[](const Dx12ExtendedSignature &entry) { return entry.signature != NULL; })) {
+			// WARP can hold its root-signature lock while releasing private data.
+			schedule_release = retired_signatures.empty();
+			retired_signatures.push_back(info);
+			info = NULL;
+		}
 	}
 	ReleaseSRWLockExclusive(&signature_lock);
 
 	delete info;
+	if (schedule_release) {
+		HMODULE module;
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+				reinterpret_cast<LPCWSTR>(&release_retired_signatures), &module)
+		    && !TrySubmitThreadpoolCallback(release_retired_signatures, module, NULL))
+			FreeLibrary(module);
+	}
+}
+
+void Dx12ReleaseRetiredRootSignatures()
+{
+	std::vector<Dx12RootSignatureInfo*> retired;
+	AcquireSRWLockExclusive(&signature_lock);
+	retired.swap(retired_signatures);
+	ReleaseSRWLockExclusive(&signature_lock);
+	for (auto *info : retired)
+		delete info;
 }
 
 void Dx12RegisterRootSignature(void **ppvRootSignature, const void *blob, SIZE_T size)

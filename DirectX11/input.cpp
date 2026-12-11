@@ -9,6 +9,7 @@
 #include "util.h"
 #include "vkeys.h"
 #include "IniHandler.h"
+#include "desktop/Channel.h"
 
 // Set a function pointer to the xinput get state call. By default, set it to
 // XInputGetState() in whichever xinput we are linked to (xinput9_1_0.dll). If
@@ -61,6 +62,11 @@ void InputListener::UpEvent(HackerDevice *device)
 {
 }
 
+bool InputListener::CanHandleDownEvent(HackerDevice *device)
+{
+	return true;
+}
+
 // -----------------------------------------------------------------------------
 
 InputCallbacks::InputCallbacks(InputCallback down_cb, InputCallback up_cb,
@@ -96,6 +102,19 @@ InputAction::~InputAction()
 	delete button;
 }
 
+static bool toggle_lock_blocked_in_pass;
+
+bool InputAction::ToggleLocked() const
+{
+	return toggle_lock_directories && DesktopToggleLocked(*toggle_lock_directories);
+}
+
+void InputAction::NoteToggleLockBlocked(HackerDevice *device) const
+{
+	if (listener && listener->CanHandleDownEvent(device))
+		toggle_lock_blocked_in_pass = true;
+}
+
 bool InputAction::Dispatch(HackerDevice *device)
 {
 	bool state = button->CheckState();
@@ -103,12 +122,19 @@ bool InputAction::Dispatch(HackerDevice *device)
 	if (state == last_state)
 		return false;
 
-	if (state)
-		listener->DownEvent(device);
-	else
-		listener->UpEvent(device);
-
 	last_state = state;
+	if (state) {
+		press_blocked = ToggleLocked();
+		if (press_blocked) {
+			NoteToggleLockBlocked(device);
+			return false;
+		}
+		listener->DownEvent(device);
+	} else {
+		if (press_blocked)
+			return false;
+		listener->UpEvent(device);
+	}
 
 	return true;
 }
@@ -213,6 +239,8 @@ DelayedInputAction::DelayedInputAction(InputButton *button, shared_ptr<InputList
 	delay_up(delay_up),
 	effective_state(false),
 	state_change_time(0),
+	blocked_notified(false),
+	blocked_press_time(0),
 	InputAction(button, listener)
 {}
 
@@ -221,22 +249,44 @@ bool DelayedInputAction::Dispatch(HackerDevice *device)
 	ULONGLONG now = GetTickCount64();
 	bool state = button->CheckState();
 
-	if (state != last_state)
-		state_change_time = now;
-	last_state = state;
-
-	if (state != effective_state) {
-		if (state && ((now - state_change_time) >= delay_down)) {
-			effective_state = state;
-			listener->DownEvent(device);
-			return true;
-		} else if (!state && ((now - state_change_time) >= delay_up)) {
-			effective_state = state;
-			listener->UpEvent(device);
-			return true;
+	if (state != last_state) {
+		last_state = state;
+		if (state) {
+			press_blocked = ToggleLocked();
+			blocked_notified = false;
+			if (press_blocked)
+				blocked_press_time = now;
 		}
+		if (!press_blocked)
+			state_change_time = now;
 	}
 
+	if (state && press_blocked && !blocked_notified
+			&& (delay_down <= 0 || now - blocked_press_time >= (ULONGLONG)delay_down)) {
+		blocked_notified = true;
+		NoteToggleLockBlocked(device);
+	}
+
+	bool pressed = state && !press_blocked;
+	if (pressed == effective_state)
+		return false;
+
+	if (pressed && now - state_change_time >= delay_down) {
+		if (delay_down && ToggleLocked()) {
+			press_blocked = true;
+			blocked_notified = true;
+			NoteToggleLockBlocked(device);
+			return false;
+		}
+		effective_state = true;
+		listener->DownEvent(device);
+		return true;
+	}
+	if (!pressed && now - state_change_time >= delay_up) {
+		effective_state = false;
+		listener->UpEvent(device);
+		return true;
+	}
 	return false;
 }
 
@@ -455,7 +505,8 @@ static std::vector<class InputAction *> actions;
 
 void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 		shared_ptr<InputListener> listener, int auto_repeat, int down_delay,
-		int up_delay, InputDisableScope input_disable_scope)
+		int up_delay, InputDisableScope input_disable_scope,
+		shared_ptr<const vector<wstring>> toggle_lock_directories)
 {
 	class InputAction *action;
 	class InputButton *button;
@@ -496,6 +547,7 @@ void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 	}
 
 	action->disable_scope = input_disable_scope;
+	action->toggle_lock_directories = std::move(toggle_lock_directories);
 
 	LogInfoW(L"  %s=%s\n", iniKey, keyName);
 	actions.push_back(action);
@@ -621,6 +673,7 @@ bool DispatchInputEvents(HackerDevice *device)
 
 	last_time = now;
 
+	toggle_lock_blocked_in_pass = false;
 	for (i = actions.begin(); i != actions.end(); i++) {
 		action = *i;
 
@@ -631,6 +684,9 @@ bool DispatchInputEvents(HackerDevice *device)
 
 		input_processed |= action->Dispatch(device);
 	}
+
+	if (toggle_lock_blocked_in_pass)
+		DesktopChannelToggleLockBlocked();
 
 	return input_processed;
 }

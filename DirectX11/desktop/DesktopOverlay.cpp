@@ -4,6 +4,9 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <atomic>
+#if defined(_M_IX86)
+#include <emmintrin.h>
+#endif
 #include <string>
 #include <vector>
 #include <d3d11_1.h>
@@ -317,7 +320,13 @@ void request_texture()
 
 uint64_t section_seq()
 {
+#if defined(_M_IX86)
+	// MOVQ reads the aligned sequence in one load from the read-only mapping.
+	__m128i seq = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(texture.view));
+	return uint32_t(_mm_cvtsi128_si32(seq)) | (uint64_t(uint32_t(_mm_cvtsi128_si32(_mm_srli_si128(seq, 4)))) << 32);
+#else
 	return *(const volatile uint64_t*)texture.view;
+#endif
 }
 
 // A copy skipped under the game's predicate would count as done
@@ -929,9 +938,18 @@ bool capture_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, uint32_t connect
 		send_input(input, connection);
 		return true;
 	}
+	case WM_IME_SETCONTEXT:
+	case WM_IME_STARTCOMPOSITION:
+	case WM_IME_COMPOSITION:
+	case WM_IME_ENDCOMPOSITION:
+	case WM_IME_NOTIFY:
+	case WM_IME_REQUEST:
+		*result = DefWindowProcW(hwnd, msg, wp, lp);
+		return true;
+	case WM_IME_CHAR:
 	case WM_CHAR:
 	case WM_SYSCHAR: {
-		if (game_repeat_scans[scan])
+		if (msg != WM_IME_CHAR && game_repeat_scans[scan])
 			return true;
 		WCHAR c = (WCHAR)wp;
 		if (IS_HIGH_SURROGATE(c)) {

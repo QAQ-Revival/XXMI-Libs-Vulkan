@@ -25,6 +25,15 @@ struct ShimStageState {
 	UINT srv_unbound[(SHIM_SRV_SLOTS + 31) / 32];
 };
 
+struct TextureOverride;
+class ResourceCopyOperation;
+
+struct SkinBindingSource {
+	const TextureOverride *override;
+	const ResourceCopyOperation *command;
+	bool operator==(const SkinBindingSource &) const = default;
+};
+
 struct ShimState {
 	ShimStageState stages[DX12_STAGE_COUNT];
 	ID3D11UnorderedAccessView *cs_uavs[SHIM_UAV_SLOTS];
@@ -53,6 +62,7 @@ struct ShimState {
 	ID3D11Buffer *ib;
 	DXGI_FORMAT ib_format;
 	UINT ib_offset;
+	SkinBindingSource skin_ib, skin_uv;
 	// A mod set no index buffer, as with a file of it that is missing,
 	// which is not the same as ib being NULL for the game's being kept
 	bool ib_unbound;
@@ -72,7 +82,8 @@ bool Dx12ShimSupportsShaderBindings(const ShimShader *shader);
 // itself. They return false if it cannot be done, having said why in the log,
 // and the call has to be dropped.
 bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed);
-bool Dx12ShimPrepareDispatch(const ShimState *state);
+class Dx12GameListResources;
+bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game = nullptr);
 
 // Under the shim lock, once a frame: after a config load, has the compute
 // pipelines of its CustomShader sections made on another thread

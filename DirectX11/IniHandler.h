@@ -5,6 +5,7 @@ void ToggleInput(HackerDevice *device, void *private_data);
 void LoadConfigFile();
 bool ReloadConfig(HackerDevice *device);
 void LoadSkippedIncludes();
+std::wstring GetIniSectionSource(const std::wstring &section);
 // Whether [ShaderOverride] sections with a hash_dx12 were read without
 // knowing whether the game is D3D12, and so went by their D3D11 hash
 bool IniDx12HashesProvisional();
@@ -94,6 +95,7 @@ T2 GetIniEnumClass(const wchar_t *section, const wchar_t *key, T2 def, bool *fou
 		struct EnumName_t<T1, T2> *enum_names);
 
 bool ParseBinaryLiterals(const wstring& input, size_t start, uint64_t& out, size_t& length);
+float ParseWideFloat(const wchar_t* input, wchar_t** end);
 
 inline wchar_t ascii_tolower(wchar_t c)
 {

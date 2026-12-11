@@ -24,6 +24,7 @@ class InputListener {
 public:
 	virtual void DownEvent(HackerDevice *device) = 0;
 	virtual void UpEvent(HackerDevice *device);
+	virtual bool CanHandleDownEvent(HackerDevice *device);
 };
 
 
@@ -113,11 +114,17 @@ public:
 // an action.
 
 class InputAction {
+protected:
+	bool press_blocked = false;
+	bool ToggleLocked() const;
+	void NoteToggleLockBlocked(HackerDevice *device) const;
+
 public:
 	bool last_state;
 	InputButton *button;
 	shared_ptr<InputListener> listener;
 	InputDisableScope disable_scope = InputDisableScope::INVALID;
+	shared_ptr<const vector<wstring>> toggle_lock_directories;
 
 	InputAction(InputButton *button, shared_ptr<InputListener> listener);
 	virtual ~InputAction();
@@ -147,6 +154,8 @@ private:
 	int delay_down, delay_up;
 	bool effective_state;
 	ULONGLONG state_change_time;
+	bool blocked_notified;
+	ULONGLONG blocked_press_time;
 public:
 	DelayedInputAction(InputButton *button, shared_ptr<InputListener> listener, int delayDown, int delayUp);
 	bool Dispatch(HackerDevice *device) override;
@@ -161,7 +170,8 @@ public:
 
 void RegisterKeyBinding(LPCWSTR iniKey, const wchar_t *keyName,
 		shared_ptr<InputListener> listener, int auto_repeat, int down_delay,
-		int up_delay, InputDisableScope input_disable_scope = InputDisableScope::INVALID);
+		int up_delay, InputDisableScope input_disable_scope = InputDisableScope::INVALID,
+		shared_ptr<const vector<wstring>> toggle_lock_directories = nullptr);
 bool RegisterIniKeyBinding(LPCWSTR app, LPCWSTR key,
 		InputCallback down_cb, InputCallback up_cb, int auto_repeat,
 		void *private_data, InputDisableScope input_disable_scope = InputDisableScope::INVALID);

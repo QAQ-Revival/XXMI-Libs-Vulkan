@@ -56,7 +56,7 @@ static DWORD launch_tick, first_present_ms;
 // After the first Present, which starts the channel, presents wait until the
 // client lets them go on, so that the first configuration reload runs when
 // the client chooses
-static volatile LONG hold_present = 1, frames_presented;
+static volatile LONG hold_present = 1, present_held, frames_presented;
 static HWND harness_window;
 static bool srgb_back_buffer;
 // In srgb mode the render loop presents with a geometry shader bound that
@@ -64,7 +64,7 @@ static bool srgb_back_buffer;
 static ID3D11GeometryShader *present_gs;
 static volatile LONG present_gs_lost;
 // Messages that reached the harness's own window procedure
-static volatile LONG game_mouse_moves, game_keys, game_key_ups, game_button_ups;
+static volatile LONG game_mouse_moves, game_keys, game_key_ups, game_button_ups, game_ime_chars;
 // The render loop presents with an occlusion predicate set that skips
 // rendering, as a game may leave it
 static volatile LONG present_predicated;
@@ -451,6 +451,10 @@ static void check_reload_order(HANDLE h)
 
 static LRESULT CALLBACK harness_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+	if (msg == WM_IME_CHAR) {
+		InterlockedIncrement(&game_ime_chars);
+		return 0;
+	}
 	if (msg == WM_MOUSEMOVE)
 		InterlockedIncrement(&game_mouse_moves);
 	else if (msg == WM_KEYDOWN || msg == WM_CHAR)
@@ -740,6 +744,13 @@ static void check_overlay(HANDLE *connection)
 		&& in[2].scan == 0x1e && in[2].down && in[3].kind == INPUT_CHAR && in[3].rune == 0x1f600);
 	expect("captured input does not reach the game", game_mouse_moves == moves && game_keys == keys);
 
+	LONG ime_chars = game_ime_chars;
+	SendMessageW(harness_window, WM_IME_CHAR, 0xd55c, 1);
+	OverlayInput ime;
+	ok = ime_chars == game_ime_chars && receive_input(h, &ime);
+	expect("a committed IME character reaches the overlay as Unicode",
+		ok && ime.kind == INPUT_CHAR && ime.rune == 0xd55c);
+
 	PostMessageW(harness_window, WM_KEYDOWN, 'W', 0x40110001);
 	PostMessageW(harness_window, WM_KEYUP, 'W', 0xc0110001);
 	// After the character TranslateMessage queued for the repeat
@@ -1013,6 +1024,50 @@ static void check_overlay_srgb(HANDLE h)
 	dev->Release();
 }
 
+static bool check_overlay_backlog(HANDLE h)
+{
+	const uint32_t first = 2000, last = first + 40;
+	InterlockedExchange(&present_held, 0);
+	InterlockedExchange(&hold_present, 1);
+	bool ok = wait_count(&present_held, 0);
+
+	OverlaySetTexture texture;
+	texture.kind = OVERLAY_KMT; // Deliberately invalid. Only the last request should be processed.
+	OverlayCapture capturing;
+	capturing.capture = true;
+	for (uint32_t id = first; ok && id < last; id += 2) {
+		ok = send(h, MessageType::OverlaySetTexture, id, texture)
+			&& send(h, MessageType::OverlayCapture, id + 1, capturing);
+	}
+	GetVars get;
+	get.names = { TEST_VARIABLE };
+	texture.kind = OVERLAY_NONE;
+	capturing.capture = false;
+	Ping ping;
+	Pong pong;
+	ok = ok && send(h, MessageType::OverlaySetTexture, last, texture)
+		&& send(h, MessageType::OverlayCapture, last + 1, capturing)
+		&& send(h, MessageType::GetVars, last + 2, get)
+		&& send(h, MessageType::Ping, last + 3, ping);
+	for (uint32_t id = first; ok && id < last; id++)
+		ok = error_reply(h, id, "SUPERSEDED");
+	ok = ok && receive_as(h, MessageType::Pong, last + 3, &pong);
+	InterlockedExchange(&hold_present, 0);
+	expect("overlay requests replace pending state while Present is stopped", ok);
+	if (!ok)
+		return false;
+
+	OverlayTextureSet set;
+	OverlayCaptured captured;
+	VarsReply vars;
+	ok = receive_as(h, MessageType::OverlayTextureSet, last, &set)
+		&& receive_as(h, MessageType::OverlayCaptured, last + 1, &captured)
+		&& receive_as(h, MessageType::VarsReply, last + 2, &vars)
+		&& vars.values.size() == 1 && vars.values[0].exists;
+	expect("latest overlay state and GetVars succeed at the next Present", ok);
+	return ok;
+}
+
 static DWORD WINAPI client(LPVOID)
 {
 	HANDLE h = INVALID_HANDLE_VALUE;
@@ -1038,9 +1093,10 @@ static DWORD WINAPI client(LPVOID)
 	HelloReply info;
 	bool ok = send(h, MessageType::Hello, 1, hello) && receive_as(h, MessageType::HelloReply, 1, &info);
 	expect("HelloReply", ok);
-	expect("HelloReply: version 1, this process, D3D11, VARS and OVERLAY", info.version == 1
+	const uint64_t required = CAPABILITY_VARS | CAPABILITY_OVERLAY | CAPABILITY_TOGGLE_LOCK;
+	expect("HelloReply: version 1, this process, D3D11, VARS, OVERLAY and TOGGLE_LOCK", info.version == 1
 		&& info.pid == GetCurrentProcessId() && info.render_api == RENDER_D3D11
-		&& info.capabilities == (CAPABILITY_VARS | CAPABILITY_OVERLAY));
+		&& (info.capabilities & required) == required);
 	expect("HelloReply: the importer folder is the run folder", !_stricmp(info.importer_folder.c_str(), run_folder.c_str()));
 	printf("  DLL version %s, exe %s\n", info.dll_version.c_str(), info.exe_path.c_str());
 	if (srgb_back_buffer) {
@@ -1088,7 +1144,8 @@ static DWORD WINAPI client(LPVOID)
 	check_reconnect(&h);
 	check_reply_backpressure(h);
 	check_variable_limits(h);
-	check_overlay(&h);
+	if (check_overlay_backlog(h))
+		check_overlay(&h);
 
 	CloseHandle(h);
 	client_done = true;
@@ -1206,6 +1263,7 @@ int main(int argc, char **argv)
 			DispatchMessageW(&msg);
 		}
 		if (hold_present && frames_presented) {
+			InterlockedExchange(&present_held, 1);
 			Sleep(1);
 			continue;
 		}

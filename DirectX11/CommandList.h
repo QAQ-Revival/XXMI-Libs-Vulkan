@@ -32,6 +32,7 @@ class HackerDevice;
 class HackerContext;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
+class ResourceCopyOperation;
 class FileContents;
 struct FileIdentity;
 class ResourceFilterTarget;
@@ -130,6 +131,7 @@ public:
 	// invocation - a constant buffer we are analysing, a render target
 	// being cleared, etc.
 	ResourceCopyTarget *this_target;
+	const TextureOverride *texture_override = nullptr;
 	ID3D11Resource **resource;
 	ID3D11View *view;
 	bool view_resource_pending = false;
@@ -307,8 +309,12 @@ extern VariableWriteLog *variable_boundary_log;
 // second is set, for whoever reads the log not to go by it.
 const size_t VARIABLE_BOUNDARY_LOG_MAX = 1 << 22;
 extern bool variable_boundary_log_overflowed;
+extern thread_local bool dx12_skin_variable_tracking;
+void Dx12NoteSkinVariableWrite(float *value);
 static inline void LogVariableWrite(float *fval)
 {
+	if (dx12_skin_variable_tracking)
+		Dx12NoteSkinVariableWrite(fval);
 	if (variable_boundary_log) {
 		if (variable_boundary_log->size() < VARIABLE_BOUNDARY_LOG_MAX)
 			variable_boundary_log->emplace_back(fval, *fval);
@@ -1699,7 +1705,8 @@ public:
 			UINT offset,
 			DXGI_FORMAT format,
 			UINT buf_size,
-			const UINT *source_stride = nullptr);
+			const UINT *source_stride = nullptr,
+			const ResourceCopyOperation *binding = nullptr);
 
 	void FindTextureOverrides(
 			CommandListState *state,

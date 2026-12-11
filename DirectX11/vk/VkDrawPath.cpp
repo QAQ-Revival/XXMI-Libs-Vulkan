@@ -4,6 +4,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <bit>
 #include <deque>
 #include <map>
 #include <memory>
@@ -3558,7 +3559,8 @@ struct Brought {
 // the meshes it moves
 static std::map<std::tuple<ShimResource*, UINT64, UINT64>, Brought> brought;
 
-static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UINT64 reach, ModBuffer *buffer)
+static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UINT64 reach, ModBuffer *buffer,
+		ShimResource *copy_source = nullptr)
 {
 	auto key = std::make_tuple(resource, offset, bytes);
 	const BYTE *data;
@@ -3592,7 +3594,8 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 	data = buffer_contents(resource);
 	if (data && offset + bytes > resource->shadow.size())
 		data = NULL;
-	if (!data && share_from_gpu(resource, offset, bytes, reach, &buffer->buffer, &buffer->offset)) {
+	if (!data && ((copy_source && share_from_gpu(copy_source, offset, bytes, reach, &buffer->buffer, &buffer->offset))
+			|| share_from_gpu(resource, offset, bytes, reach, &buffer->buffer, &buffer->offset))) {
 		stats.brought_from_gpu++;
 		fence = Dx12ShimPendingFence();
 		reads_shim(fence);
@@ -3725,7 +3728,6 @@ struct RetiredTexture {
 // The contents of an image, where they are in a buffer of the game's device
 // by the time the transfers are done
 struct Upload {
-	VkImage image;
 	VkBuffer buffer;
 	bool filled;
 	UINT mips, layers;
@@ -3744,7 +3746,7 @@ struct UploadCommands {
 static std::vector<ImageBlock*> image_blocks;
 static std::unordered_map<ShimResource*, ModTexture> mod_textures;
 static std::vector<RetiredTexture> retired_textures;
-static std::vector<Upload> uploads;
+static std::unordered_map<VkImage, Upload> uploads;
 static std::vector<UploadCommands> upload_commands;
 static std::unordered_map<VkQueue, uint32_t> queue_families;
 static std::unordered_map<uint32_t, VkCommandPool> upload_pools;
@@ -4260,11 +4262,10 @@ static VkImageView show_shared(ModTexture *texture, ShimResource *resource, cons
 	if (!texture->filled) {
 		Upload upload = {};
 
-		upload.image = texture->image;
 		upload.mips = desc->MipLevels;
 		upload.layers = 1;
 		upload.shared = true;
-		uploads.push_back(std::move(upload));
+		uploads[texture->image] = std::move(upload);
 	} else {
 		texture->changed_frame = max(mods_frame, 1u);
 	}
@@ -4283,13 +4284,12 @@ static VkImageView show_shared(ModTexture *texture, ShimResource *resource, cons
 // finish_transfers has the game's queue wait for it, or waits for it itself
 // when it cannot. With the readback of fill_image, a texture a mod writes every
 // frame has the thread that submits wait for the D3D12 device every frame.
-static bool fill_image_shared(const Upload &base, ShimResource *resource, const D3D12_RESOURCE_DESC *desc,
+static bool fill_image_shared(Upload &upload, ShimResource *resource, const D3D12_RESOURCE_DESC *desc,
 	const std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> &layouts, const std::vector<UINT64> &row_sizes,
 	const std::vector<UINT> &rows, UINT64 total)
 {
 	const UINT64 align = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 	D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
-	Upload upload = base;
 	SharedBuffer *shared;
 	VkDeviceSize at;
 	UINT64 start;
@@ -4344,11 +4344,20 @@ static bool fill_image_shared(const Upload &base, ShimResource *resource, const 
 	shared_copies.push_back({ shared->buffer, start,
 		start + ShimAlign(total, 4) <= shared->size ? ShimAlign(total, 4) : VK_WHOLE_SIZE, Dx12ShimPendingFence() });
 	upload.buffer = shared->buffer;
-	uploads.push_back(std::move(upload));
 	copies_pending = true;
 	transfers_pending = true;
 	stats.textures_shared++;
 	return true;
+}
+
+static void queue_upload(ModTexture *texture, Upload &&upload)
+{
+	// Every upload replaces all mips and layers before any game draw can read
+	// them. Only the last source and the layout before the first upload matter.
+	Upload &pending = uploads[texture->image];
+	upload.filled = pending.buffer ? pending.filled : texture->filled;
+	pending = std::move(upload);
+	texture->filled = true;
 }
 
 // Has a list of the shim copy what the resource holds to where it can be read,
@@ -4372,12 +4381,10 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 	if (!total || total == UINT64_MAX)
 		return false;
 
-	upload.image = texture->image;
-	upload.filled = texture->filled;
 	upload.mips = desc->MipLevels;
 	upload.layers = desc->DepthOrArraySize;
 	if (fill_image_shared(upload, resource, desc, layouts, row_sizes, rows, total)) {
-		texture->filled = true;
+		queue_upload(texture, std::move(upload));
 		texture->version = resource->version;
 		for (i = 0; i < count; i++)
 			stats.textures_bytes += row_sizes[i] * rows[i];
@@ -4436,10 +4443,9 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 		bytes += row_sizes[i] * rows[i];
 	}
 
-	uploads.push_back(std::move(upload));
+	queue_upload(texture, std::move(upload));
 	transfers_pending = true;
 
-	texture->filled = true;
 	texture->version = resource->version;
 	stats.textures_bytes += bytes;
 	if (dx12_merge_checks)
@@ -4602,53 +4608,66 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
 			1, &barrier, 0, NULL, 0, NULL);
 	}
-	for (const Upload &upload : uploads) {
-		VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	if (!uploads.empty()) {
+		std::vector<VkImageMemoryBarrier> barriers;
+		barriers.reserve(uploads.size());
+		for (const auto &[image, upload] : uploads) {
+			VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 
-		barrier.srcAccessMask = upload.filled ? VK_ACCESS_SHADER_READ_BIT : 0;
-		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		barrier.oldLayout = upload.filled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-		barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.image = upload.image;
-		barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		barrier.subresourceRange.levelCount = upload.mips;
-		barrier.subresourceRange.layerCount = upload.layers;
-		if (upload.shared) {
-			// What the D3D12 device wrote is there already, and is to
-			// stay through the change of layout. From UNDEFINED it need
-			// not ("the contents of that range may be discarded", Image
-			// Layout Transitions of the specification), and what is
-			// shared with another API by external memory is to have its
-			// ownership passed between the external queue family and
-			// that of the queue (Queue Family Ownership Transfer). So
-			// the image is acquired from the external family, in the
-			// layout an API that is not Vulkan has an image in: GENERAL
-			// (issue 3 of VK_KHR_external_memory, and what
-			// VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-12332
-			// has for a D3D11 texture).
-			barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-			barrier.dstQueueFamilyIndex = family->second;
-			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-			barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-				0, NULL, 0, NULL, 1, &barrier);
-			continue;
+			barrier.srcAccessMask = upload.filled ? VK_ACCESS_SHADER_READ_BIT : 0;
+			barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.oldLayout = upload.filled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+			barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.image = image;
+			barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			barrier.subresourceRange.levelCount = upload.mips;
+			barrier.subresourceRange.layerCount = upload.layers;
+			if (upload.shared) {
+				// What the D3D12 device wrote is there already, and is to
+				// stay through the change of layout. From UNDEFINED it need
+				// not ("the contents of that range may be discarded", Image
+				// Layout Transitions of the specification), and what is
+				// shared with another API by external memory is to have its
+				// ownership passed between the external queue family and
+				// that of the queue (Queue Family Ownership Transfer). So
+				// the image is acquired from the external family, in the
+				// layout an API that is not Vulkan has an image in: GENERAL
+				// (issue 3 of VK_KHR_external_memory, and what
+				// VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-12332
+				// has for a D3D11 texture).
+				barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+				barrier.dstQueueFamilyIndex = family->second;
+				barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+					0, NULL, 0, NULL, 1, &barrier);
+			} else {
+				barriers.push_back(barrier);
+			}
 		}
-		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-			0, NULL, 0, NULL, 1, &barrier);
+		if (!barriers.empty()) {
+			api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+				0, NULL, 0, NULL, (uint32_t)barriers.size(), barriers.data());
 
-		api.CmdCopyBufferToImage(cmd, upload.buffer, upload.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			(uint32_t)upload.regions.size(), upload.regions.data());
+			for (const auto &[image, upload] : uploads) {
+				if (upload.shared)
+					continue;
+				api.CmdCopyBufferToImage(cmd, upload.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+					(uint32_t)upload.regions.size(), upload.regions.data());
+			}
 
-		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-			0, NULL, 0, NULL, 1, &barrier);
+			for (auto &barrier : barriers) {
+				barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+				barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			}
+			api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+				0, NULL, 0, NULL, (uint32_t)barriers.size(), barriers.data());
+		}
 	}
 	uploads.clear();
 	if (api.EndCommandBuffer(cmd) != VK_SUCCESS)
@@ -7004,7 +7023,13 @@ static volatile LONG64 uploads_hashed_bytes, upload_ticks;
 static MappedHere uploads_mapped_here;
 // What the command buffers being handed to a queue on this thread write, with
 // the hashes of their sources as they are now
-static thread_local std::vector<IndexWrite> submitting;
+static std::vector<IndexWrite>& pending_index_writes()
+{
+	// Debug iterators allocate even for an empty vector. A rejected DLL load
+	// must not register its destructor before DllMain checks the target.
+	static thread_local std::vector<IndexWrite> writes;
+	return writes;
+}
 
 // Whether a section can be for this many bytes of indices. Hashing every copy
 // would read all the game uploads, hundreds of MB, from write-combined memory.
@@ -7156,6 +7181,7 @@ void VkModsIndexWritesSubmitting(VkCommandBuffer cmd)
 		return;
 
 	start = G->vk_dump_hashes ? ticks() : 0;
+	auto &submitting = pending_index_writes();
 	for (IndexWrite write : *state->index_writes) {
 		AcquireSRWLockShared(&memory_lock);
 		fits = index_buffer(write.dst, &size) && write.offset + write.bytes <= size;
@@ -7178,6 +7204,7 @@ void VkModsIndexWritesSubmitting(VkCommandBuffer cmd)
 
 void VkModsIndexWritesSubmitted(bool taken)
 {
+	auto &submitting = pending_index_writes();
 	if (submitting.empty())
 		return;
 
@@ -7381,6 +7408,11 @@ struct Scope {
 	// stage, and what it was given
 	UINT cbs_asked[DX12_STAGE_COUNT];
 	ID3D11Buffer *cbs[DX12_STAGE_COUNT][SHIM_CBV_SLOTS];
+	struct ConstantCopy {
+		Microsoft::WRL::ComPtr<ID3D11Resource> destination, source;
+		UINT64 destination_version, source_version;
+		UINT epoch;
+	} constant_copy;
 	// The same of the buffers at the first t registers
 	UINT srvs_asked[DX12_STAGE_COUNT];
 	ID3D11ShaderResourceView *srvs[DX12_STAGE_COUNT][SCOPE_SRVS];
@@ -7441,9 +7473,9 @@ struct ModDraw {
 	VkPipelineLayout patch_layout;
 };
 
-// Those of the scope. A mod draws a mesh in parts, and what stands in for a
-// part that cannot be drawn is the game's mesh, all of it: so nothing is
-// recorded before the last of them is known to be possible.
+// When the original draw is skipped, pre and post commands can each supply
+// part of the replacement. Keep them together so a failed part leaves the
+// original mesh visible.
 static std::vector<ModDraw> mod_draws;
 
 // Where the GPU was when the game's device was lost (VkModsDeviceLost), with
@@ -7503,6 +7535,14 @@ static void reads_shim(UINT64 fence)
 bool VkInDrawScope()
 {
 	return !!scope;
+}
+
+void VkScopeNoteConstantCopy(ID3D11Resource *destination, ID3D11Resource *source)
+{
+	if (scope && handle_properties) {
+		scope->constant_copy = { destination, source, ShimResourceOf(destination)->version,
+			ShimResourceOf(source)->version, dx12_shim_epoch };
+	}
 }
 
 bool VkScopeHasShader(int stage)
@@ -7934,7 +7974,7 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 
 void VkScopePrefetchShaderResources(int stage, UINT slots)
 {
-	if (G->track_texture_subresources || !scope || stage != DX12_STAGE_PS)
+	if (!scope || stage != DX12_STAGE_PS)
 		return;
 	slots &= ~scope->srvs_asked[stage];
 	if (!slots || !(slots & (slots - 1)))
@@ -7961,7 +8001,8 @@ void VkScopePrefetchShaderResources(int stage, UINT slots)
 	UINT found_sets = 0;
 	VkImageView images[SCOPE_SRVS] = {};
 
-	const UINT known = textures & scope->original_formats_asked;
+	const bool track_views = G->track_texture_subresources;
+	const UINT known = track_views ? 0 : textures & scope->original_formats_asked;
 	if (textures != known) {
 		AcquireSRWLockShared(&descriptor_lock);
 		for (UINT pending = textures & ~known; _BitScanForward(&slot, pending); pending &= pending - 1) {
@@ -7975,11 +8016,17 @@ void VkScopePrefetchShaderResources(int stage, UINT slots)
 		ReleaseSRWLockShared(&descriptor_lock);
 	}
 
+	UINT published = 0;
 	for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
 		scope->srvs[stage][slot] = (known & (1u << slot))
 			? shown_texture(scope->original_images[slot]) : shown_texture(images[slot]);
-		stats.textures_shown += !!scope->srvs[stage][slot];
+		if (scope->srvs[stage][slot])
+			published |= 1u << slot;
 	}
+	if (track_views && published)
+		VkDHashPublishViews(published, images, scope->srvs[stage]);
+	else
+		stats.textures_shown += std::popcount(published);
 	scope->srvs_asked[stage] |= textures;
 }
 
@@ -8012,8 +8059,10 @@ ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot)
 		if (view->kind == SPIRV_TEXTURE || view->kind == SPIRV_TEXTURE_SAMPLER) {
 			if (G->track_texture_subresources) {
 				VkImageView native = game_texture_view(view);
-				auto *original = static_cast<ShimShaderResourceView*>(shown_texture(native));
-				scope->srvs[stage][slot] = VkDHashPublishedView(native, original);
+				auto &srv = scope->srvs[stage][slot];
+				srv = shown_texture(native);
+				if (srv)
+					VkDHashPublishViews(1, &native, &srv);
 				return scope->srvs[stage][slot];
 			}
 			scope->srvs[stage][slot] = (scope->original_formats_asked & (1u << slot))
@@ -8232,8 +8281,7 @@ static void mod_draw_failed(const char *why)
 	scope->mod_draws_failed++;
 	stats.mod_draws_failed++;
 	if (reported.insert(why).second)
-		VkDumpNote("*** Mods: a draw of a mod could not be made: %s. None of the mod's are made for that draw of "
-			"the game then, and the game's is.\n", why);
+		VkDumpNote("*** Mods: a draw of a mod could not be made: %s.\n", why);
 	if (G->vk_dump_hashes)
 		note_draw_place(&failed_draws, why);
 }
@@ -8745,8 +8793,11 @@ static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
 	return true;
 }
 
-static void record_mod_draws()
+static bool record_mod_draws()
 {
+	if (scope->mod_draws_failed || mod_draws.empty())
+		return false;
+
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_RECORD_DRAWS);
 	const CmdState *game = &scope->state;
 	Timed timed(TIMED_RECORDING);
@@ -8800,6 +8851,7 @@ static void record_mod_draws()
 			api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
 	}
 	restore_bindings();
+	return true;
 }
 
 // The shaders are the game's: a mod with one of its own for the draw needs a
@@ -8850,24 +8902,13 @@ struct Replaced {
 };
 
 // For the report: what the game has at a view of a pixel shader
-static void describe_game_view(const SpirvBinding *slot, char *text, size_t size)
+static void describe_game_view(const SpirvBinding *slot, VkImageView bound, char *text, size_t size)
 {
-	const CmdState *game = &scope->state;
-	VkImageView bound = VK_NULL_HANDLE;
-
 	if (slot->kind != SPIRV_TEXTURE) {
 		_snprintf_s(text, size, _TRUNCATE, "buffer");
 		return;
 	}
 	_snprintf_s(text, size, _TRUNCATE, "s%ub%u dim %u ?", slot->set, slot->binding, slot->dim);
-	if (slot->set >= MAX_SETS || !game->sets[slot->set])
-		return;
-	AcquireSRWLockShared(&descriptor_lock);
-	DescriptorSet *set = find_set(game->sets[slot->set]);
-	if (set && slot->binding < set->layout->bindings.size() && set->layout->bindings[slot->binding].image
-	    && set->layout->bindings[slot->binding].count)
-		bound = set->images[set->layout->bindings[slot->binding].first_image].view;
-	ReleaseSRWLockShared(&descriptor_lock);
 	if (!bound)
 		return;
 	AcquireSRWLockShared(&image_lock);
@@ -8891,6 +8932,9 @@ static void describe_game_view(const SpirvBinding *slot, char *text, size_t size
 static void note_game_views(const ShaderLayout *shader)
 {
 	static std::unordered_set<UINT64> listed;
+	static std::pair<UINT64, std::vector<VkImageView>> bindings;
+	static std::set<decltype(bindings)> seen;
+	static LONG seen_epoch;
 	const CmdState *game = &scope->state;
 	char there[96], all[900] = "";
 	UINT64 key = game->pipeline->shaders[DX12_STAGE_PS];
@@ -8898,10 +8942,34 @@ static void note_game_views(const ShaderLayout *shader)
 
 	if (listed.size() >= 1000)
 		return;
+	bindings.first = key;
+	auto &views = bindings.second;
+	views.resize(shader->views.size());
+	const DescriptorSet *sets[MAX_SETS] = {};
+	AcquireSRWLockShared(&descriptor_lock);
+	for (UINT set = 0; set < MAX_SETS; set++)
+		if (game->sets[set])
+			sets[set] = find_set(game->sets[set]);
+	for (v = 0; v < views.size(); v++) {
+		const auto &slot = shader->views[v];
+		views[v] = slot.kind == SPIRV_TEXTURE && slot.set < MAX_SETS
+			? bound_image(sets[slot.set], slot.binding) : VK_NULL_HANDLE;
+	}
+	ReleaseSRWLockShared(&descriptor_lock);
+
+	// A view can acquire a hash or be reused for another image without its handle changing.
+	const LONG epoch = image_epoch;
+	if (seen_epoch != epoch || seen.size() >= 1000) {
+		seen.clear();
+		seen_epoch = epoch;
+	}
+	if (!(epoch & 1) && !seen.insert(bindings).second)
+		return;
+
 	for (v = 0; v < shader->views.size(); v++) {
 		if (shader->views[v].kind != SPIRV_TEXTURE)
 			continue;
-		describe_game_view(&shader->views[v], there, sizeof(there));
+		describe_game_view(&shader->views[v], views[v], there, sizeof(there));
 		if (!strchr(there, '/'))
 			continue;
 		_snprintf_s(all + strlen(all), sizeof(all) - strlen(all), _TRUNCATE, " t%u:%s", v, there);
@@ -8931,7 +8999,8 @@ static void note_mod_texture(UINT i, const ShaderLayout *shader, const ShimView 
 
 	if (listed.size() < 80 && listed.insert(hash).second) {
 		for (v = 0; v < shader->views.size(); v++) {
-			describe_game_view(&shader->views[v], there, sizeof(there));
+			const auto &slot = shader->views[v];
+			describe_game_view(&slot, slot.kind == SPIRV_TEXTURE ? game_texture_view(&slot) : VK_NULL_HANDLE, there, sizeof(there));
 			_snprintf_s(all + strlen(all), sizeof(all) - strlen(all), _TRUNCATE, " t%u:%s", v, there);
 		}
 		VkDumpNote("Mods: views of %016llx (vs %016llx):%s\n", hash, game->pipeline->shaders[DX12_STAGE_VS], all);
@@ -9070,7 +9139,7 @@ static const int* material_slots(const MaterialTextures *material, ShaderLayout 
 		else if (from == MATERIAL_FORMAT_STAND_IN)
 			stats.material_stand_ins_unknown++;
 		if (G->vk_dump_hashes) {
-			describe_game_view(&shader->views[v], there, sizeof(there));
+			describe_game_view(&shader->views[v], game_texture_view(&shader->views[v]), there, sizeof(there));
 			_snprintf_s(part, _TRUNCATE, " t%u:%s%s", v, there, from == MATERIAL_FORMAT_BEFORE ? " (stand-in, taken as before)"
 				: from == MATERIAL_FORMAT_STAND_IN ? " (stand-in)" : "");
 			seen += part;
@@ -9266,8 +9335,16 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 			bytes = state->cb_count[slot] ? (UINT64)state->cb_count[slot] * 16 : buffer->mDesc.ByteWidth;
 			if (offset < buffer->mDesc.ByteWidth)
 				bytes = min(bytes, min(buffer->mDesc.ByteWidth - offset, (UINT64)shader->cbs[slot].bytes));
+			const auto &copy = scope->constant_copy;
+			ShimResource *copy_source = nullptr;
+			// The unchanged source can supply the Vulkan copy without transitioning the destination to COPY_SOURCE.
+			if (copy.destination.Get() == buffer && copy.destination_version == buffer->r.version && copy.epoch == dx12_shim_epoch) {
+				auto *source = ShimResourceOf(copy.source.Get());
+				if (source->version == copy.source_version)
+					copy_source = source;
+			}
 			if (*count == MAX_REPLACED || offset >= buffer->mDesc.ByteWidth
-			    || !bring_buffer(&buffer->r, offset, bytes, shader->cbs[slot].bytes, &replaced[*count].buffer)) {
+			    || !bring_buffer(&buffer->r, offset, bytes, shader->cbs[slot].bytes, &replaced[*count].buffer, copy_source)) {
 				// Like a texture that is missing
 				if (stage == DX12_STAGE_PS)
 					continue;
@@ -10827,19 +10904,32 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	}
 	stats.draws++;
 	stats.skipped += c.call_info.skip;
-	stats.idle_draws += !c.call_info.skip && stats.mod_draws == mod_draws_before;
-	dx12_perf.idle_draws += !c.call_info.skip && stats.mod_draws == mod_draws_before;
-	if (!opened.mod_draws_failed)
-		record_mod_draws();
-	// A mesh the mod was to replace and could not is better seen as it was
-	// than not at all
-	if (!c.call_info.skip || opened.mod_draws_failed) {
+
+	const auto draw_game = [&] {
 		if (indexed)
 			draw_indexed(cmd, count, instances, first, vertex_offset, first_instance);
 		else
 			draw(cmd, count, instances, first, first_instance);
+	};
+	const bool game_drawn = !c.call_info.skip || opened.mod_draws_failed;
+	bool recorded_pre_draws = false;
+	if (game_drawn) {
+		recorded_pre_draws = record_mod_draws();
+		mod_draws.clear();
+		draw_game();
 	}
-	if (set_checkpoint && !opened.mod_draws_failed && !mod_draws.empty()) {
+
+	perf_before = __rdtsc();
+	dx12_shim->hacker_context->Dx12AfterDraw(c);
+	dx12_perf.after_draw_ticks += __rdtsc() - perf_before;
+	const bool recorded_remaining_draws = record_mod_draws();
+	if (!game_drawn && opened.mod_draws_failed)
+		draw_game();
+	const bool idle_draw = game_drawn && stats.mod_draws == mod_draws_before;
+	stats.idle_draws += idle_draw;
+	dx12_perf.idle_draws += idle_draw;
+
+	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {
 		Checkpoint *point = checkpoint(cmd, "past the draws of mods and the game's draw they were for");
 
 		point->game_count = count;
@@ -10847,11 +10937,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		point->game_base_vertex = vertex_offset;
 		set_checkpoint(cmd, point);
 	}
-	perf_before = __rdtsc();
-	dx12_shim->hacker_context->Dx12AfterDraw(c);
-	dx12_perf.after_draw_ticks += __rdtsc() - perf_before;
 
 	scope = NULL;
+	opened.constant_copy = {};
 	Dx12CloseForeignScope();
 
 	if (timed) {

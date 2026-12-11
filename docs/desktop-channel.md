@@ -77,6 +77,10 @@ All integers are little-endian. A frame is:
   - bit 0 `VARS`: GetVars and SetVars.
   - bit 1: reserved for D3D11 picking.
   - bit 2 `OVERLAY`: the overlay messages, D3D11 only.
+  - bit 3 `TOGGLE_LOCK`: per-game-session toggle lock requests.
+  - bit 4 `ACTIVE_MODS`: active on-screen mods and runtime hash conflict queries.
+  - bit 5 `KEY_BINDINGS`: key binding queries and variable change notifications.
+  - bit 6 `RELOAD`: protocol-native config reload and INI load diagnostics.
   - Other bits are reserved.
 - **Error** answers the request with the same `request_id`. Codes used in
   version 1:
@@ -85,7 +89,8 @@ All integers are little-endian. A frame is:
   - `NOT_READY` (sent before Hello)
   - `UNSUPPORTED` (capability missing)
   - `BUSY`
-  - `RESPONSE_TOO_LARGE` (the variable response would exceed 4 MiB)
+  - `RESPONSE_TOO_LARGE` (the reply would exceed the protocol limits)
+  - `INVALID_DIRECTORY` (the toggle lock directory is invalid)
   - `OVERLAY_OPEN_FAILED` (OverlaySetTexture)
 
 ### INI variables
@@ -113,6 +118,61 @@ All integers are little-endian. A frame is:
   `RESPONSE_TOO_LARGE` and the same `request_id`. A rejected SetVars changes no
   variables. The client can retry with fewer variables on the same connection.
 
+### Toggle locks
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| `0x0030` | GetToggleLocks | client to server | empty |
+| `0x0031` | ToggleLocks | server to client | `u16 count`, then `str directory` per entry |
+| `0x0032` | SetToggleLock | client to server | `str directory`, `bool locked` |
+| `0x0033` | ToggleLockApplied | server to client | `str directory`, `bool locked` |
+
+- Use these messages when HelloReply advertises `TOGGLE_LOCK`. Requests are applied at the existing GameLink `Present` step. The reply confirms the state used by subsequent input dispatches.
+- A directory is relative to HelloReply's importer folder. Use backslashes and omit leading or trailing separators. Empty components, absolute paths, and `.` or `..` components receive `INVALID_DIRECTORY`. Matching is Windows ordinal case-insensitive and applies to key bindings in that directory and its descendants.
+- Locks are specific to the game process and survive disconnects and INI reloads. After reconnecting, use GetToggleLocks to obtain the current state. Each SetToggleLock sets the requested state explicitly. If adding a directory would exceed the snapshot's wire bounds, the server returns `RESPONSE_TOO_LARGE` before applying it.
+
+### Active mods and conflicts
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| `0x0040` | GetActiveMods | client to server | `u32 window_frames` |
+| `0x0041` | ActiveModsReply | server to client | `u64 frame`, `ActiveMod[u16] mods`, `ActiveConflict[u16] conflicts` |
+
+- Use these messages when HelloReply advertises `ACTIVE_MODS`.
+- `window_frames` selects how many recent frames count as active (0 defaults to 60, clamped to 600).
+- `ActiveMod` is `str ini_path`, `u64 last_frame`, `u32 hit_count`.
+- `ActiveConflict` is `u8 kind` (1 TextureOverride, 2 ShaderOverride), `u64 hash`, `u64 last_frame`, `str[u16] ini_paths` (in execution order; the last entry wins).
+- `ini_path` is relative to HelloReply's importer folder when under it, using backslashes.
+
+### Key bindings and variable watch
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| `0x0050` | GetKeyBindings | client to server | `bool active_only`, `u32 window_frames` |
+| `0x0051` | KeyBindingsReply | server to client | `u64 frame`, `KeyBinding[u16] bindings` |
+| `0x0052` | WatchVars | client to server | `u8 mode`, `str[u16] names` |
+| `0x0053` | WatchVarsReply | server to client | `u8 mode`, `u32 watched_count` |
+| `0x0054` | VarChanged | server to client, `request_id` 0 | `u64 frame`, `u8 source`, `VarChange[u16] changes` |
+
+- Use these messages when HelloReply advertises `KEY_BINDINGS`.
+- `KeyBinding` is `str section`, `str ini_path`, `u8 kind` (1 activate, 2 hold, 3 toggle, 4 cycle), `bool active`, `bool condition_met`, `bool toggle_locked`, `str[u8] keys`, `str[u8] back_keys`, `i32 current_index`, `KeyBindingVar[u8] vars`.
+- `KeyBindingVar` is `str name`, `f32 current_value`, `f32[u16] cycle_values`.
+- `WatchVars` `mode`: 0 off, 1 key-bound variables, 2 explicit `names`.
+- `VarChanged` `source`: 1 key binding, 2 script/other. `VarChange` is `str name`, `f32 old_value`, `f32 new_value`, `str ini_path`, `str key_section`, `bool has_cycle_max`, and, when present, `f32 cycle_max`. The maximum is the highest finite value assigned to this variable by the triggering cycle. Changes made by `SetVars` or config reloads do not emit `VarChanged`.
+
+### Native reload and INI diagnostics
+
+| Type | Name | Direction | Payload |
+|---|---|---|---|
+| `0x0060` | ReloadConfig | client to server | `u8 flags` |
+| `0x0061` | ReloadQueued | server to client | `u64 frame` |
+| `0x0062` | GetDiagnostics | client to server | empty |
+| `0x0063` | DiagnosticsReply | server to client | `u64 reload_frame`, `u32 load_duration_ms`, `u32 loaded_inis`, `Diagnostic[u16] diagnostics` |
+
+- Use these messages when HelloReply advertises `RELOAD`.
+- `ReloadConfig` `flags`: bit 0 wipes user config before reloading; 0 performs a normal reload on the next `Present`. Completion emits `Event` `RELOADED`.
+- `Diagnostic` is `u8 level` (1 info, 2 notice, 3 warning, 4 error), `str ini_path`, `u32 line` (1-based, 0 if unknown), `str section`, `str message`. Diagnostics are captured during config load and reload regardless of `[Logging] show_warnings` and persist until the next reload.
+
 ### Events
 
 | Type | Name | Direction | Payload |
@@ -122,6 +182,7 @@ All integers are little-endian. A frame is:
 `kind`:
 - 1 `RELOADED`: the INI files were reloaded.
 - 2 `SHUTDOWN`: the DLL is unloading.
+- 3 `TOGGLE_LOCK_BLOCKED`: a toggle lock blocked an eligible in-game key binding press (emitted at most once per input dispatch pass).
 
 Events, VarsReply and VarsApplied arrive in the order the server produced them
 at `Present`. A `RELOADED` therefore precedes the replies to requests applied
@@ -186,18 +247,24 @@ texture after every OverlaySurface with a nonzero `width`.
 area without scaling. The server answers OverlayTextureSet, or Error
 `OVERLAY_OPEN_FAILED` when it cannot open the texture or mapping. A handle of
 another adapter's texture fails the same way; the desktop compares its adapter
-with the LUID of OverlaySurface. A failed request leaves no overlay set.
+with the LUID of OverlaySurface and can use a section after a failed KMT open.
+A failed request leaves no overlay set.
 
-**OverlayFrame.** The desktop finished drawing a new frame, numbered `seq`. At
-the next `Present`, if `seq` changed:
-- kind 1: the DLL calls `AcquireSync(0, 0)`. If it gets the key it copies the
-  texture and releases key 0; otherwise it draws its previous copy and retries
-  at the following `Present`. It never waits for the key. On `WAIT_ABANDONED`
-  it drops the texture, draws nothing and sends OverlaySurface.
-- kind 2: the DLL reads the mapping when its header `seq` changed.
-  The desktop sets `seq` to 0 before it writes the pixels and to the frame's
-  `seq` after, so the DLL skips a mapping whose `seq` is 0 and drops a copy
-  during which `seq` changed.
+**OverlayFrame.** For kind 1, the desktop sends the number of its new frame
+as `seq`. At the next `Present`, if `seq` changed, the DLL calls
+`AcquireSync(0, 0)`. If it gets the key it copies the texture and releases
+key 0. Otherwise it draws its previous copy and retries at the following
+`Present`. It never waits for the key. On `WAIT_ABANDONED` it drops the
+texture and sends OverlaySurface.
+
+For kind 2, the DLL checks the mapping's sequence number on every `Present`.
+The desktop sets the sequence number to 0 before it writes the pixels and
+sets it to the frame number after the write. The DLL skips a mapping whose
+sequence number is 0 and drops a copy during which the number changed.
+
+While waiting for `Present`, the DLL keeps only the newest queued request of
+each overlay state type, OverlaySetTexture and OverlayCapture. A request that
+replaces an earlier one returns Error `SUPERSEDED` with the earlier request ID.
 
 **OverlayCapture.** With `capture` 1 the server forwards input as OverlayInput
 and keeps it from the game: mouse, keyboard, character and `WM_INPUT` messages
@@ -214,6 +281,9 @@ and keyboard with `RIDEV_NOLEGACY` are registered without it during the capture
 and restored when it ends, unless the game registered those devices again in
 between. With `capture` 0 input goes to the game again. The server answers
 OverlayCaptured.
+When Windows supplies IME text to the game window, the overlay forwards
+committed characters as OverlayInput. Windows handles the composition UI
+through the default window procedure.
 
 A capture that cannot start is answered with OverlayCaptured followed by
 OverlayInput kind 6. This happens when the swap chain's window cannot be

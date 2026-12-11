@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
+#include <optional>
 
 #include "util_min.h"
 #include "DirectXMath.h"
@@ -277,6 +278,9 @@ struct ShaderOverride {
 	CommandList command_list;
 	CommandList post_command_list;
 
+	uint64_t desktop_hash = 0;
+	std::vector<uint32_t> desktop_ini_ids;
+
 	ShaderOverride() :
 		depth_filter(DepthBufferFilter::NONE),
 		allow_duplicate_hashes(1),
@@ -288,8 +292,38 @@ struct ShaderOverride {
 };
 typedef std::unordered_map<UINT64, struct ShaderOverride> ShaderOverrideMap;
 
+enum class Dx12SkinRole {
+	NONE, POSITION, BLEND, OUTPUT, INDEX, TEXCOORD
+};
+
+struct Dx12SkinCandidate {
+	uint32_t position, ib, texcoord;
+	const TextureOverride *override;
+	const ResourceCopyOperation *binding = nullptr;
+	bool unconditional = false;
+	uint32_t original_position = 0;
+	bool shared_directory = false;
+	bool native_weights = false;
+	uint32_t vertices = 0;
+	uint64_t spare_uv_vertices = UINT64_MAX;
+	bool operator==(const Dx12SkinCandidate &) const = default;
+};
+
+struct Dx12SkinCandidateGroupRef {
+	size_t group;
+	uint32_t capacity_bytes;
+};
+
+struct Dx12InferredSkinCandidates {
+	std::vector<std::vector<Dx12SkinCandidate>> groups;
+	std::unordered_map<uint32_t, std::vector<Dx12SkinCandidateGroupRef>> outputs;
+	uint64_t generation = 0;
+};
+
 struct TextureOverride {
 	std::wstring ini_section;
+	std::wstring dx12_skin_group;
+	Dx12SkinRole dx12_skin_role = Dx12SkinRole::NONE;
 	int format;
 	int width;
 	int height;
@@ -315,6 +349,11 @@ struct TextureOverride {
 
 	CommandList command_list;
 	CommandList post_command_list;
+
+	std::optional<uint32_t> desktop_hash;
+	uint32_t desktop_ini_id = 0;
+
+	bool allows_duplicate_hash() const { return has_draw_context_match || has_match_priority; }
 
 	TextureOverride() :
 		format(-1),
@@ -684,6 +723,7 @@ struct Globals
 
 	ShaderOverrideMap mShaderOverrideMap;
 	TextureOverrideMap mTextureOverrideMap;
+	Dx12InferredSkinCandidates dx12_inferred_skin_candidates;
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 
 	std::unordered_map<UINT64, ShaderModelCacheEntry> mShaderModelCache;

@@ -2,14 +2,18 @@
 #include "IniText.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <limits>
 #include <ranges>
 #include <iterator>
 #include <string>
 #include <strsafe.h>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <pcre2.h>
 #include <codecvt>
 
@@ -21,6 +25,7 @@
 #include "ShaderRegex.h"
 #include "cursor.h"
 #include "dx12/Bridge.h"
+#include "dx12/DxilAtlas.h"
 #include "dx12/HashDump.h"
 #include "dx12/MergeCheck.h"
 #include "dx12/PipelineRegistry.h"
@@ -34,7 +39,6 @@
 #include <cmath>
 
 #include "QaqrRuntime.inc"
-#include "ReShadeRuntime.hpp"
 
 #define INI_FILENAME L"d3dx.ini"
 
@@ -330,22 +334,28 @@ bool get_section_namespace(const wchar_t *section, wstring *ret)
 	return _get_section_namespace(&ini_sections, section, ret);
 }
 
+static const wstring &ini_section_path(const IniSection &entry)
+{
+	return entry.ini_path.empty() ? entry.ini_namespace : entry.ini_path;
+}
+
 static bool _get_section_path(IniSections *custom_ini_sections, const wchar_t *section, wstring *ret)
 {
-	IniSection *entry;
-
-	try {
-		entry = &custom_ini_sections->at(wstring(section));
-	} catch (std::out_of_range) {
+	auto entry = custom_ini_sections->find(wstring(section));
+	if (entry == custom_ini_sections->end())
 		return false;
-	}
 
-	if (entry->ini_path.empty())
-		*ret = entry->ini_namespace;
-	else
-		*ret = entry->ini_path;
-
+	*ret = ini_section_path(entry->second);
 	return (!ret->empty());
+}
+
+wstring GetIniSectionSource(const wstring &section)
+{
+	auto entry = ini_sections.find(section);
+	if (entry == ini_sections.end())
+		return L"";
+	const wstring &path = ini_section_path(entry->second);
+	return path.empty() ? INI_FILENAME : path;
 }
 
 static size_t get_section_namespace_endpos(const wchar_t *section)
@@ -431,7 +441,7 @@ static bool get_section_path_keyed_name_lower(const wchar_t *section, wstring *r
 static void ParseIniSectionLine(wstring *wline, wstring *section,
 		int *warn_duplicates, bool *warn_lines_without_equals,
 		IniSection **section_entry, const wstring *ini_namespace,
-		const wstring *ini_path)
+		const wstring *ini_path, bool capture_diagnostics)
 {
 	bool allow_duplicate_sections = false;
 	size_t first, last;
@@ -481,6 +491,8 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	// continue warning about duplicate sections and match the old
 	// behaviour.
 	// the behaviour of GetPrivateProfileString.
+	if (capture_diagnostics)
+		DesktopChannelSetParseSection(section->c_str());
 	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
@@ -630,9 +642,20 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 	section_entry->kv_vec.emplace_back(std::move(key), std::move(val), *wline, *ini_namespace, ini_path);
 }
 
-static void ParseIniText(const wstring &text, const wstring *_ini_namespace)
+static uint32_t loaded_ini_files_count = 0;
+
+struct DesktopParseContextGuard {
+	~DesktopParseContextGuard() { DesktopChannelSetParseFile(nullptr); }
+};
+
+static void ParseIniText(const wstring &text, const wstring *_ini_namespace, const wchar_t *source_path = nullptr)
 {
+	DesktopParseContextGuard parse_context_guard;
+	bool capture_diagnostics = DesktopChannelCapturingDiagnostics();
+	if (capture_diagnostics)
+		DesktopChannelSetParseFile(source_path);
 	wstring wline, section, ini_path;
+	uint32_t line_no = 0;
 
 	IniSection* section_entry = NULL;
 
@@ -654,6 +677,9 @@ static void ParseIniText(const wstring &text, const wstring *_ini_namespace)
 	ForEachIniLine(text, [&](const wchar_t *line, size_t len) {
 		size_t first = 0, last = len;
 
+		line_no++;
+		if (capture_diagnostics)
+			DesktopChannelSetParseLine(line_no);
 		// Strip preceding and trailing whitespace:
 		while (first < len && (line[first] == L' ' || line[first] == L'\t'))
 			first++;
@@ -694,7 +720,7 @@ static void ParseIniText(const wstring &text, const wstring *_ini_namespace)
 			ParseIniSectionLine(&wline, &section, &warn_duplicates,
 					    &warn_lines_without_equals,
 					    &section_entry, &ini_namespace,
-					    &ini_path);
+					    &ini_path, capture_diagnostics);
 			return true;
 		}
 
@@ -757,19 +783,25 @@ static bool ReadIniText(const wchar_t *path, wstring *text)
 // it, make sure you delay calling it until after the log file has been opened!
 static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namespace)
 {
+	const wchar_t *source_path = ini_namespace ? ini_namespace->c_str() : INI_FILENAME;
 	wstring text;
 
 	if (!ReadIniText(ini, &text)) {
+		DesktopParseContextGuard parse_context_guard;
+		if (DesktopChannelCapturingDiagnostics())
+			DesktopChannelSetParseFile(source_path);
 		LogOverlay(LOG_WARNING, "  Error opening %S\n", ini);
 		return;
 	}
-	ParseIniText(text, ini_namespace);
+	loaded_ini_files_count++;
+	ParseIniText(text, ini_namespace, source_path);
 }
 
 static void ParseIniFile(const wchar_t *ini)
 {
 	ini_sections.clear();
 	overridden_ini_paths.clear();
+	loaded_ini_files_count = 0;
 
 	return ParseNamespacedIniFile(ini, NULL);
 }
@@ -1294,21 +1326,22 @@ inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
 	return true;
 }
 
+float ParseWideFloat(const wchar_t* input, wchar_t** end)
+{
+	errno = 0;
+	float value = std::wcstof(input, end);
+	// ERANGE also reports underflow, for which wcstof returns a subnormal or signed zero.
+	if (errno == ERANGE && std::fabs(value) >= 1.0f)
+		return std::copysign(std::numeric_limits<float>::infinity(), value);
+	return value;
+}
+
 bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
 {
 	wchar_t* end = nullptr;
-	errno = 0;
-	out = std::wcstof(val.c_str(), &end); // TODO: C++17: use std::from_chars.
-	
+	out = ParseWideFloat(val.c_str(), &end);
 	if (*end == L'\0')
-	{
-		if (errno == ERANGE)
-		{
-			// Treat floating-point overflow as ±infinity.
-			out = std::signbit(out) ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
-		}
 		return true;
-	}
 
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);
 }
@@ -1738,7 +1771,7 @@ static std::optional<std::string> unsaved_user_config;
 static void ParsePersistentSettings()
 {
 	if (unsaved_user_config) {
-		ParseIniText(from_utf8(*unsaved_user_config), &G->user_config);
+		ParseIniText(from_utf8(*unsaved_user_config), &G->user_config, G->user_config.c_str());
 		return;
 	}
 
@@ -1764,6 +1797,8 @@ static void RegisterPresetKeyBindings()
 	IniSections::iterator lower, upper, i;
 	vector<wstring> keys;
 	vector<wstring> back;
+	const wstring &module_dir = migoto_directory();
+	const wstring dll_dir = module_dir.empty() ? wstring() : full_path_name(module_dir);
 
 	lower = ini_sections.lower_bound(wstring(L"Key"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Key"));
@@ -1786,23 +1821,40 @@ static void RegisterPresetKeyBindings()
 		release_delay = GetIniInt(id, L"release_delay", 0, NULL);
 
 		// Only keys declared by INIs from "recursive_includes" paths should be disabled by "input_disable_mode = mods".
-		bool is_mod = starts_with_any(i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path, recursive_includes);
+		const wstring &ini_path = i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path;
+		bool is_mod = starts_with_any(ini_path, recursive_includes);
 		InputDisableScope input_disable_scope = is_mod ? InputDisableScope::MODS : InputDisableScope::ALL;
+
+		shared_ptr<vector<wstring>> toggle_lock_directories;
+		if (!dll_dir.empty() && !ini_path.empty()) {
+			// The user config keeps its open path. Included INI paths are relative to the DLL.
+			wstring path = full_path_name(ini_path == G->user_config ? ini_path : dll_dir + ini_path);
+			if (path.size() > dll_dir.size() && CompareStringOrdinal(path.c_str(), (int)dll_dir.size(),
+					dll_dir.c_str(), (int)dll_dir.size(), TRUE) == CSTR_EQUAL) {
+				for (size_t slash = path.rfind(L'\\'); slash != wstring::npos && slash > dll_dir.size();
+						slash = path.rfind(L'\\', slash - 1)) {
+					if (!toggle_lock_directories)
+						toggle_lock_directories = make_shared<vector<wstring>>();
+					toggle_lock_directories->push_back(path.substr(dll_dir.size(), slash - dll_dir.size()));
+				}
+			}
+		}
 
 		if (type == KeyOverrideType::CYCLE) {
 			shared_ptr<KeyOverrideCycle> cycle_preset = make_shared<KeyOverrideCycle>();
 			shared_ptr<KeyOverrideCycleBack> cycle_back = make_shared<KeyOverrideCycleBack>(cycle_preset);
 			preset = cycle_preset;
 			for (wstring key : back)
-				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay, input_disable_scope);
+				RegisterKeyBinding(L"Back", key.c_str(), cycle_back, 0, delay, release_delay, input_disable_scope, toggle_lock_directories);
 		} else {
 			preset = make_shared<KeyOverride>(type);
 		}
 
 		preset->ParseIniSection(id);
+		DesktopChannelRegisterKeyBinding(i->first, ini_path, type, keys, back, toggle_lock_directories, preset);
 
 		for (wstring key : keys)
-			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope);
+			RegisterKeyBinding(L"Key", key.c_str(), preset, 0, delay, release_delay, input_disable_scope, toggle_lock_directories);
 	}
 }
 
@@ -2887,6 +2939,10 @@ static void ParseShaderOverrideSections()
 
 		duplicate = !!G->mShaderOverrideMap.count(hash);
 		override = &G->mShaderOverrideMap[hash];
+		override->desktop_hash = hash;
+		uint32_t ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(i->first));
+		if (ini_id && std::find(override->desktop_ini_ids.begin(), override->desktop_ini_ids.end(), ini_id) == override->desktop_ini_ids.end())
+			override->desktop_ini_ids.push_back(ini_id);
 		G->shader_override_generation++;
 		if (!duplicate)
 			override->first_ini_section = id;
@@ -3280,7 +3336,7 @@ static bool parse_shader_regex_spirv_group(const std::wstring *section_id, Shade
 }
 
 // Keep InsertDeclarations as the original D3D11 lines for groups that also
-// have Pattern subsections, and collect Texture1D and Texture2D SRVs for DXIL.
+// have Pattern subsections, and collect DXIL resource declarations.
 static bool parse_shader_regex_dxil_group(const std::wstring *section_id, ShaderRegexGroup *regex_group)
 {
 	if (regex_group->spirv()) {
@@ -3297,19 +3353,21 @@ static bool parse_shader_regex_dxil_group(const std::wstring *section_id, Shader
 	regex_group->dxil_declarations.clear();
 	for (const std::string &line : regex_group->declarations) {
 		DxilDeclaration declaration;
-		bool texture = !_strnicmp(line.c_str(), "texture2d", 9) || !_strnicmp(line.c_str(), "dcl_resource_texture2d", 22)
-			|| !_strnicmp(line.c_str(), "texture1d", 9) || !_strnicmp(line.c_str(), "dcl_resource_texture1d", 22);
+		const bool dxil_srv = !_strnicmp(line.c_str(), "texture2d", 9)
+			|| !_strnicmp(line.c_str(), "texture1d", 9) || !_strnicmp(line.c_str(), "buffer<", 7);
+		const bool legacy_srv = !_strnicmp(line.c_str(), "dcl_resource_texture2d", 22)
+			|| !_strnicmp(line.c_str(), "dcl_resource_texture1d", 22);
 
 		bool raw_uav = !_strnicmp(line.c_str(), "dcl_uav_raw", 11);
 		bool sampler = !_strnicmp(line.c_str(), "dcl_sampler", 11);
-		if (!texture && !raw_uav && !sampler)
+		if (!dxil_srv && !legacy_srv && !raw_uav && !sampler)
 			continue;
 		if (!parse_dxil_declaration(line, &declaration)) {
 			IniWarningW(L"A DXIL declaration must name a supported register, not: %S\n - [%ls]\n",
 				line.c_str(), section_id->c_str());
 			return false;
 		}
-		if (!regex_group->patterns.empty() && (!_strnicmp(line.c_str(), "texture2d ", 10) || !_strnicmp(line.c_str(), "texture1d ", 10))) {
+		if (!regex_group->patterns.empty() && dxil_srv) {
 			IniWarningW(L"A group with legacy Pattern subsections must use D3D11 declaration syntax in InsertDeclarations\n - [%ls]\n",
 				section_id->c_str());
 			return false;
@@ -3444,6 +3502,17 @@ static void ParseShaderRegexSections()
 				shader_regex_d3d_groups = true;
 		} else {
 			shader_regex_d3d_groups = true;
+			auto pattern = ini_sections.find(regex_id + L".Pattern");
+			if (pattern != ini_sections.end() && current->second.shader_models.count("ps_5_0")) {
+				std::vector<std::string> lines;
+				for (const auto &line : pattern->second.kv_vec)
+					lines.emplace_back(line.raw_line.begin(), line.raw_line.end());
+				if (ParseDxilAtlas(lines, &current->second)) {
+					shader_regex_dxil_groups = true;
+					dx12_keep_shader_bytecode = true;
+					LogInfo("ShaderRegex: [%S] material atlas can be converted for DX12\n", regex_id.c_str());
+				}
+			}
 		}
 
 		if (!valid) {
@@ -3557,6 +3626,8 @@ const wchar_t *const TextureOverrideIniKeys[] = {
 	L"expand_region_copy",
 	L"deny_cpu_read",
 	L"match_priority",
+	L"dx12_skin_group",
+	L"dx12_skin_role",
 	TEXTURE_OVERRIDE_FUZZY_MATCHES,
 	TEXTURE_OVERRIDE_DRAW_CALL_MATCHES,
 	NULL
@@ -3974,6 +4045,7 @@ static void parse_texture_override_fuzzy_match(const wchar_t *section)
 	}
 
 	parse_texture_override_common(section, fuzzy->texture_override, true);
+	fuzzy->texture_override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(section));
 
 	if (!G->mFuzzyTextureOverrides.insert(std::shared_ptr<FuzzyMatchResourceDesc>(fuzzy)).second) {
 		IniWarning("BUG: Unexpected error inserting fuzzy texture override\n");
@@ -3986,7 +4058,7 @@ static void warn_if_duplicate_texture_hash(TextureOverride *override, uint32_t h
 	TextureOverrideMap::iterator i;
 	TextureOverrideList::iterator j;
 
-	if (override->has_draw_context_match || override->has_match_priority)
+	if (override->allows_duplicate_hash())
 		return;
 
 	i = lookup_textureoverride(hash);
@@ -4001,7 +4073,7 @@ static void warn_if_duplicate_texture_hash(TextureOverride *override, uint32_t h
 		// 1. Fuzzy resource description matching (no hash - will have bailed above)
 		// 2. Draw context matching
 		// 3. Whenever a match_priority has been specified
-		if (j->has_draw_context_match || j->has_match_priority)
+		if (j->allows_duplicate_hash())
 			continue;
 
 		IniWarningW(L"Possible Mod Conflict: Duplicate TextureOverride hash=%08lx\n"
@@ -4051,6 +4123,398 @@ static void update_byte_width_overrides(map<uint32_t, int>& max_byte_width_map)
 	}
 }
 
+struct SkinPositionLayout {
+	int count;
+	bool native_weights;
+	auto operator<=>(const SkinPositionLayout &) const = default;
+};
+
+struct SkinPosition {
+	const CustomResource *vertices;
+	SkinPositionLayout layout;
+};
+
+struct SkinBinding {
+	const ResourceCopyOperation *command;
+	const CustomResource *resource;
+	bool index;
+	bool unconditional;
+	int index_count;
+};
+
+struct SkinOverrideCommands {
+	std::vector<SkinPosition> positions;
+	std::map<std::pair<const ResourceCopyOperation *, bool>, SkinBinding> bindings;
+	unsigned ib_writes = 0, uv_writes = 0;
+	bool vb0_written = false;
+};
+
+enum class SkinWeights { NATIVE, REPLACEMENT, UNKNOWN };
+
+struct SkinInputState {
+	const CustomResource *vertices = nullptr;
+	SkinWeights weights = SkinWeights::NATIVE;
+	std::map<const CustomResource *, const CustomResource *> references;
+	auto operator<=>(const SkinInputState &) const = default;
+};
+
+using SkinInputs = std::set<SkinInputState>;
+using SkinCommandStack = std::array<const CommandList *, MAX_COMMAND_LIST_RECURSION + 1>;
+
+static bool static_draw_count(DrawCommand *draw, int *count, unsigned start_arg = 1)
+{
+	float value, start;
+	if (!draw->args[0].static_evaluate(&value) || value <= 0 || value >= (float)INT_MAX || value != floorf(value)
+	    || !draw->args[start_arg].static_evaluate(&start) || start != 0)
+		return false;
+	*count = (int)value;
+	return true;
+}
+
+static bool static_skin_draw_count(DrawCommand *draw, int *count)
+{
+	if (draw->type == DrawCommandType::DRAW)
+		return static_draw_count(draw, count);
+	float instances, first_instance;
+	return draw->type == DrawCommandType::DRAW_INSTANCED
+		&& draw->args[1].static_evaluate(&instances) && instances == 1
+		&& draw->args[3].static_evaluate(&first_instance) && first_instance == 0
+		&& static_draw_count(draw, count, 2);
+}
+
+static bool is_skin_file_buffer(const CustomResource *resource)
+{
+	return resource && !resource->filename.empty() && resource->override_type == CustomResourceType::BUFFER;
+}
+
+static const CustomResource *skin_file_source(const SkinInputState &input, const CustomResource *resource)
+{
+	const auto ref = input.references.find(resource);
+	if (ref != input.references.end())
+		return ref->second;
+	return is_skin_file_buffer(resource) ? resource : nullptr;
+}
+
+static SkinInputs merge_skin_branches(SkinInputs yes, SkinInputs no)
+{
+	constexpr size_t reference_state_limit = 64;
+	yes.merge(no);
+	if (yes.size() <= reference_state_limit)
+		return yes;
+
+	// Independent reference assignments can multiply paths without changing
+	// the bound skin inputs. Keep only file sources that those paths agree on.
+	std::map<std::pair<const CustomResource *, SkinWeights>, SkinInputState> merged;
+	for (const auto &input : yes) {
+		auto [entry, inserted] = merged.try_emplace(std::pair{ input.vertices, input.weights }, input);
+		if (inserted)
+			continue;
+		auto &known = entry->second.references;
+		for (auto &[resource, source] : known) {
+			if (source != skin_file_source(input, resource))
+				source = nullptr;
+		}
+		for (const auto &[resource, source] : input.references) {
+			if (source != (is_skin_file_buffer(resource) ? resource : nullptr))
+				known.try_emplace(resource, nullptr);
+		}
+	}
+
+	SkinInputs inputs;
+	for (auto &[layout, input] : merged) {
+		std::erase_if(input.references, [](const auto &ref) {
+			return !ref.second && !is_skin_file_buffer(ref.first);
+		});
+		inputs.insert(std::move(input));
+	}
+	return inputs;
+}
+
+static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
+		SkinOverrideCommands *found, SkinCommandStack &stack, unsigned depth = 0)
+{
+	if (depth > MAX_COMMAND_LIST_RECURSION || std::find(stack.begin(), stack.begin() + depth, &list) != stack.begin() + depth)
+		return {};
+	stack[depth] = &list;
+	bool unconditional = depth == 0 && !list.post;
+	for (size_t i = 0; i < list.commands.size() && !inputs.empty(); ++i) {
+		auto *command = list.commands[i].get();
+		if (const auto *copy = dynamic_cast<const ResourceCopyOperation *>(command)) {
+			const auto &dst = copy->dst;
+			const bool this_slot = dst.type == ResourceCopyTargetType::THIS_RESOURCE;
+			const bool index = this_slot || dst.type == ResourceCopyTargetType::INDEX_BUFFER;
+			const bool vertex = dst.type == ResourceCopyTargetType::VERTEX_BUFFER;
+			const bool dynamic_slot = this_slot || (vertex && (dst.slot_expression || dst.IsRange()));
+			const bool uv = dynamic_slot || (vertex && dst.slot == 1);
+			const bool skin_input = dynamic_slot || (vertex && (dst.slot == 0 || dst.slot == 2));
+			found->ib_writes += index;
+			found->uv_writes += uv;
+			found->vb0_written |= dynamic_slot || (vertex && dst.slot == 0);
+			const auto *source = copy->src.StaticCustomResource();
+			const auto *destination = dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE ? dst.StaticCustomResource() : nullptr;
+			if (index || uv) {
+				int index_count = 0;
+				if (index && i + 1 < list.commands.size()) {
+					auto *draw = dynamic_cast<DrawCommand *>(list.commands[i + 1].get());
+					float base;
+					if (draw && draw->type == DrawCommandType::DRAW_INDEXED
+					    && draw->args[2].static_evaluate(&base) && base == 0)
+						static_draw_count(draw, &index_count);
+				}
+				for (const auto &input : inputs) {
+					const auto *resource = skin_file_source(input, source);
+					const bool direct_binding = unconditional && !dynamic_slot && resource == source;
+					for (const bool is_index : { false, true }) {
+						if (is_index ? !index : !uv)
+							continue;
+						auto [binding, added] = found->bindings.try_emplace(std::pair{copy, is_index},
+							SkinBinding{ copy, resource, is_index, direct_binding, is_index ? index_count : 0 });
+						if (!added) {
+							if (binding->second.resource != resource)
+								binding->second.resource = nullptr;
+							binding->second.unconditional &= direct_binding;
+						}
+					}
+				}
+			}
+			if (skin_input || destination) {
+				SkinInputs next;
+				for (auto input : inputs) {
+					const auto *resource = skin_file_source(input, source);
+					if (destination) {
+						const bool reference = (copy->options & ResourceCopyOptions::REFERENCE)
+							&& copy->src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE;
+						if ((reference && resource) || is_skin_file_buffer(destination))
+							input.references[destination] = reference ? resource : nullptr;
+						else
+							input.references.erase(destination);
+					} else if (dynamic_slot) {
+						input.vertices = nullptr;
+						input.weights = SkinWeights::UNKNOWN;
+					} else if (dst.slot == 0) {
+						input.vertices = resource;
+					} else {
+						input.weights = resource ? SkinWeights::REPLACEMENT : SkinWeights::UNKNOWN;
+					}
+					next.insert(std::move(input));
+				}
+				inputs = std::move(next);
+			}
+		} else if (auto *branch = dynamic_cast<IfCommand *>(command)) {
+			const auto &yes_list = list.post ? branch->true_commands_post : branch->true_commands_pre;
+			const auto &no_list = list.post ? branch->false_commands_post : branch->false_commands_pre;
+			float condition;
+			if (branch->expression.static_evaluate(&condition)) {
+				inputs = scan_skin_commands(condition ? *yes_list : *no_list, std::move(inputs), found, stack, depth + 1);
+			} else {
+				auto yes = scan_skin_commands(*yes_list, inputs, found, stack, depth + 1);
+				auto no = scan_skin_commands(*no_list, std::move(inputs), found, stack, depth + 1);
+				inputs = merge_skin_branches(std::move(yes), std::move(no));
+			}
+			unconditional = false;
+		} else if (auto *draw = dynamic_cast<DrawCommand *>(command)) {
+			int count;
+			if (static_skin_draw_count(draw, &count))
+				for (const auto &input : inputs)
+					if (input.vertices && input.weights != SkinWeights::UNKNOWN)
+						found->positions.push_back({ input.vertices, { count, input.weights == SkinWeights::NATIVE } });
+		} else if (const auto *run = dynamic_cast<const RunExplicitCommandList *>(command)) {
+			const auto &section = *run->command_list_section;
+			if (!list.post || run->run_pre_and_post_together)
+				inputs = scan_skin_commands(section.command_list, std::move(inputs), found, stack, depth + 1);
+			if (list.post || run->run_pre_and_post_together)
+				inputs = scan_skin_commands(section.post_command_list, std::move(inputs), found, stack, depth + 1);
+			unconditional = false;
+		} else if (dynamic_cast<const AbortCommand *>(command)) {
+			return {};
+		} else if (!dynamic_cast<const SkipCommand *>(command)) {
+			unconditional = false;
+			if (dynamic_cast<const RunCustomShaderCommand *>(command)
+			    || dynamic_cast<const CheckTextureOverrideCommand *>(command)) {
+				++found->ib_writes;
+				++found->uv_writes;
+				found->vb0_written = true;
+				inputs = { { nullptr, SkinWeights::UNKNOWN } };
+			}
+		}
+	}
+	return inputs;
+}
+
+static bool same_skin_position(const TextureOverride &a, const TextureOverride &b)
+{
+	if (!a.post_command_list.commands.empty() || !b.post_command_list.commands.empty()
+	    || a.has_draw_context_match || b.has_draw_context_match
+	    || std::tie(a.override_byte_width, a.override_num_elements, a.expand_region_copy, a.deny_cpu_read, a.filter_index, a.iterations)
+	       != std::tie(b.override_byte_width, b.override_num_elements, b.expand_region_copy, b.deny_cpu_read, b.filter_index, b.iterations))
+		return false;
+	// Only collapse aliases whose commands have the same observable effects.
+	return std::ranges::equal(a.command_list.commands, b.command_list.commands, [](const auto &left, const auto &right) {
+		if (dynamic_cast<const SkipCommand *>(left.get()))
+			return dynamic_cast<const SkipCommand *>(right.get()) != nullptr;
+		if (const auto *copy = dynamic_cast<const ResourceCopyOperation *>(left.get())) {
+			const auto *other = dynamic_cast<const ResourceCopyOperation *>(right.get());
+			return other && copy->options == other->options && copy->src.StaticCustomResource()
+				&& copy->src.StaticCustomResource() == other->src.StaticCustomResource()
+				&& copy->src.type == ResourceCopyTargetType::CUSTOM_RESOURCE && other->src.type == copy->src.type
+				&& copy->src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE && other->src.evaluation_mode == copy->src.evaluation_mode
+				&& copy->dst.type == ResourceCopyTargetType::VERTEX_BUFFER && other->dst.type == copy->dst.type
+				&& !copy->dst.slot_expression && !other->dst.slot_expression && !copy->dst.IsRange() && !other->dst.IsRange()
+				&& copy->dst.slot == other->dst.slot;
+		}
+		auto *draw = dynamic_cast<DrawCommand *>(left.get());
+		auto *other = dynamic_cast<DrawCommand *>(right.get());
+		int count, other_count;
+		return draw && other && other->type == draw->type
+			&& static_skin_draw_count(draw, &count) && static_skin_draw_count(other, &other_count) && count == other_count;
+	});
+}
+
+struct SkinBindingSize {
+	uint64_t minimum_vertices = 0;
+	uint64_t uv_vertices = 0;
+};
+
+static SkinBindingSize skin_binding_size(const SkinBinding &binding)
+{
+	const auto &copy = *binding.command;
+	const auto &resource = *binding.resource;
+	if (resource.written_by_command_list || resource.override_byte_width > 0
+	    || copy.src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
+		return {};
+	if (!binding.index) {
+		FileContents file;
+		if (resource.override_stride > 0 && file.open(resource.filename.c_str()) && file.identity.size % resource.override_stride == 0)
+			return { 0, file.identity.size / resource.override_stride };
+		return {};
+	}
+
+	const unsigned stride = resource.override_format == DXGI_FORMAT_R16_UINT ? 2 :
+		resource.override_format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	if (!stride || !binding.index_count)
+		return {};
+	FileContents file;
+	if (!file.open(resource.filename.c_str()) || file.identity.size != (uint64_t)binding.index_count * stride || !file.read())
+		return {};
+	uint32_t last_vertex = 0;
+	for (size_t offset = 0; offset < file.size; offset += stride) {
+		uint32_t vertex = 0;
+		memcpy(&vertex, file.data + offset, stride);
+		last_vertex = (std::max)(last_vertex, vertex);
+	}
+	// A strip-cut value is indistinguishable here from an out-of-range index.
+	if (last_vertex == (stride == 2 ? UINT16_MAX : UINT32_MAX))
+		return {};
+	return { (uint64_t)last_vertex + 1 };
+}
+
+struct SkinCandidateHash {
+	size_t operator()(const Dx12SkinCandidate &candidate) const
+	{
+		const uint64_t fields[] = {
+			candidate.position, candidate.ib, candidate.texcoord,
+			reinterpret_cast<uintptr_t>(candidate.override), reinterpret_cast<uintptr_t>(candidate.binding),
+			candidate.unconditional, candidate.original_position, candidate.shared_directory,
+			candidate.native_weights, candidate.vertices, candidate.spare_uv_vertices,
+		};
+		return crc32c_hw(0, fields, sizeof(fields));
+	}
+};
+
+static void infer_skin_candidates()
+{
+	struct SkinNamespace {
+		std::map<uint32_t, uint32_t> outputs;
+		std::map<uint32_t, std::map<SkinPositionLayout, std::set<wstring, WStringInsensitiveLess>>> positions;
+		std::vector<std::pair<const TextureOverride *, SkinBinding>> bindings;
+	};
+	const auto asset_directory = [](const CustomResource *resource) {
+		return std::filesystem::path(resource->filename).lexically_normal().parent_path().wstring();
+	};
+	std::map<wstring, SkinNamespace, WStringInsensitiveLess> namespaces;
+	auto &candidates = G->dx12_inferred_skin_candidates;
+	if (!G->extended_rendering)
+		return;
+
+	SkinCommandStack stack;
+	for (const auto &[hash, overrides] : G->mTextureOverrideMap) {
+		for (const auto &override : overrides) {
+			if (override.dx12_skin_role != Dx12SkinRole::NONE)
+				continue;
+			const bool resize = override.override_byte_width > 0 && override.override_num_elements >= 0;
+			const bool without_commands = override.command_list.commands.empty() && override.post_command_list.commands.empty();
+			SkinOverrideCommands commands;
+			if (!without_commands) {
+				auto inputs = scan_skin_commands(override.command_list, SkinInputs{ {} }, &commands, stack);
+				if (inputs.empty())
+					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
+				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, stack);
+			}
+			if (!resize && !without_commands && commands.positions.empty() && commands.bindings.empty())
+				continue;
+			auto &assets = namespaces[ini_sections.at(override.ini_section).ini_namespace];
+			if (resize)
+				assets.outputs[hash] = override.override_byte_width;
+			else if (without_commands)
+				assets.outputs.try_emplace(hash, 0);
+			for (const auto &position : commands.positions)
+				assets.positions[hash][position.layout].insert(asset_directory(position.vertices));
+			for (auto &[command, binding] : commands.bindings) {
+				if (!binding.resource)
+					continue;
+				binding.unconditional &= !commands.vb0_written && (binding.index ? commands.ib_writes : commands.uv_writes) == 1;
+				assets.bindings.emplace_back(&override, binding);
+			}
+		}
+	}
+
+	for (const auto &[name, assets] : namespaces) {
+		if (assets.positions.empty() || assets.outputs.empty())
+			continue;
+		std::vector<Dx12SkinCandidate> group;
+		std::unordered_set<Dx12SkinCandidate, SkinCandidateHash> seen;
+		for (const auto &[override, binding] : assets.bindings) {
+			const auto size = assets.positions.size() > 1 ? skin_binding_size(binding) : SkinBindingSize{};
+			const auto directory = asset_directory(binding.resource);
+			std::map<uint32_t, uint32_t> compatible;
+			for (const auto &[hash, counts] : assets.positions) {
+				if ((uint64_t)counts.rbegin()->first.count < size.minimum_vertices)
+					continue;
+				const auto &sections = G->mTextureOverrideMap.at(hash);
+				const auto equivalent = std::ranges::find_if(compatible, [&](const auto &entry) {
+					const auto &other = G->mTextureOverrideMap.at(entry.second);
+					return sections.size() == 1 && other.size() == 1 && same_skin_position(sections.front(), other.front());
+				});
+				compatible.emplace(hash, equivalent == compatible.end() ? hash : equivalent->second);
+			}
+
+			const bool index = binding.index;
+			const uint32_t evidence_hash = *override->desktop_hash;
+			for (const auto &[position, alias] : compatible) {
+				Dx12SkinCandidate candidate = { alias, index ? evidence_hash : 0, index ? 0 : evidence_hash,
+					override, binding.command, binding.unconditional, position == alias ? 0 : position };
+				for (const auto &[layout, directories] : assets.positions.at(position)) {
+					if ((uint64_t)layout.count < size.minimum_vertices)
+						continue;
+					candidate.vertices = layout.count;
+					candidate.native_weights = layout.native_weights;
+					candidate.shared_directory = directories.contains(directory);
+					// A UV buffer can cover a subset of the positions, or have spare entries.
+					candidate.spare_uv_vertices = (uint64_t)layout.count <= size.uv_vertices ? size.uv_vertices - layout.count : UINT64_MAX;
+					if (seen.insert(candidate).second)
+						group.push_back(candidate);
+				}
+			}
+		}
+		if (group.empty())
+			continue;
+		const size_t group_index = candidates.groups.size();
+		candidates.groups.push_back(std::move(group));
+		for (const auto &[hash, byte_width] : assets.outputs)
+			candidates.outputs[hash].push_back({ group_index, byte_width });
+	}
+}
+
 static void ParseTextureOverrideSections()
 {
 	IniSections::iterator lower, upper, i;
@@ -4059,12 +4523,22 @@ static void ParseTextureOverrideSections()
 	uint32_t hash;
 	bool found;
 	map<uint32_t, int> max_byte_width_map;
+	static EnumName_t<const wchar_t *, Dx12SkinRole> skin_roles[] = {
+		{ L"position", Dx12SkinRole::POSITION },
+		{ L"blend", Dx12SkinRole::BLEND },
+		{ L"output", Dx12SkinRole::OUTPUT },
+		{ L"index", Dx12SkinRole::INDEX },
+		{ L"texcoord", Dx12SkinRole::TEXCOORD },
+		{ NULL, Dx12SkinRole::NONE },
+	};
 
 	// Lock entire routine, this can be re-inited.  These shaderoverrides
 	// are unlikely to be changing much, but for consistency.
 	//  We actually already lock the entire config reload, so this is redundant -DSS
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
+	G->dx12_inferred_skin_candidates.outputs.clear();
+	G->dx12_inferred_skin_candidates.groups.clear();
 	G->mTextureOverrideMap.clear();
 	G->mFuzzyTextureOverrides.clear();
 	InvalidateTextureOverrideCandidates();
@@ -4094,6 +4568,22 @@ static void ParseTextureOverrideSections()
 		G->mTextureOverrideMap[hash].emplace_back(); // C++ gotcha: invalidates pointers into the vector
 		override = &G->mTextureOverrideMap[hash].back();
 		override->ini_section = id;
+		override->desktop_hash = hash;
+		override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(i->first));
+
+		const wstring *skin_group = GetIniWstring(id, L"dx12_skin_group");
+		const auto skin_role = GetIniEnumClass(id, L"dx12_skin_role", Dx12SkinRole::NONE, NULL, skin_roles);
+		if (skin_group || skin_role != Dx12SkinRole::NONE) {
+			if (!skin_group || skin_group->empty() || skin_group->contains(L'\\') || skin_role == Dx12SkinRole::NONE) {
+				IniWarningW(L"DX12 skinning requires dx12_skin_group and a valid dx12_skin_role\n - [%ls]\n", id);
+			} else {
+				override->dx12_skin_role = skin_role;
+				get_section_namespace(id, &override->dx12_skin_group);
+				override->dx12_skin_group += L'\\' + *skin_group;
+				std::transform(override->dx12_skin_group.begin(), override->dx12_skin_group.end(),
+					override->dx12_skin_group.begin(), towlower);
+			}
+		}
 
 		// Important that we do *not* register the command lists yet:
 		parse_texture_override_common(id, override, false);
@@ -4108,7 +4598,7 @@ static void ParseTextureOverrideSections()
 		}
 	}
 
-	// Apply the largest per-hash buffer size overridesto all relevant TextureOverride sections.
+	// Apply the largest per-hash buffer size overrides to all relevant TextureOverride sections.
 	update_byte_width_overrides(max_byte_width_map);
 
 	for (auto &tolkv : G->mTextureOverrideMap) {
@@ -4138,6 +4628,9 @@ static void ParseTextureOverrideSections()
 			registered_command_lists.push_back(&to.post_command_list);
 		}
 	}
+
+	infer_skin_candidates();
+	++G->dx12_inferred_skin_candidates.generation;
 
 	// Note whether any TextureOverride uses one of the options that the hot
 	// resource and copy paths would otherwise have to look up on every call.
@@ -5139,6 +5632,7 @@ void BuildTextureOverrideDrawMaps()
 
 void LoadConfigFile()
 {
+	CriticalSectionGuard(&G->mCriticalSection);
 	wchar_t iniFile[MAX_PATH], logFilename[MAX_PATH];
 	wchar_t setting[MAX_PATH];
 
@@ -5224,9 +5718,7 @@ void LoadConfigFile()
 
 	gLogDebug = gLogVerbosity == LogVerbosity::DEBUG;
 
-	if (gLogDebug)
-		InitializeHooksLog();
-
+	DesktopChannelBeginConfigLoad();
 	ParseIniFile(iniFile);
 	InsertBuiltInIniSections();
 
@@ -5679,6 +6171,7 @@ void LoadConfigFile()
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 
+	DesktopChannelEndConfigLoad(loaded_ini_files_count);
 	emit_ini_warning_tone();
 }
 

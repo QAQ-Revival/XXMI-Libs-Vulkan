@@ -206,11 +206,10 @@ struct ShimResource {
 	// copy fills all of it again, what it holds is not what was copied
 	bool readback_lost = false;
 
-	// Not 0 for a vertex buffer that stands for vertices DrawPath had
-	// skinned for a mod, which are in a buffer only it knows: the buffer
-	// of the game they take the place of. A copy of such a buffer stands
-	// for the same, see copy_buffer.
+	// Address of the game's buffer that DrawPath skinned a mod's vertices for.
 	UINT64 skin_va;
+	// One plus the frame in which a post-skinning command wrote this resource.
+	UINT64 post_skin_frame = 0;
 
 	// The views made of the resource, for ShimRenameResource to make them
 	// again. Not referenced: a view goes before its resource.
@@ -368,6 +367,8 @@ UINT64 Dx12ShimBufferAddress(ID3D11Buffer *buffer, D3D12_RESOURCE_STATES state,
 struct ShimView {
 	D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
 	D3D12_CPU_DESCRIPTOR_HANDLE handle;
+	D3D12_GPU_DESCRIPTOR_HANDLE compute_uav_table;
+	UINT64 compute_uav_heap_generation;
 	// Referenced
 	ID3D11Resource *resource11;
 	ShimResource *resource;

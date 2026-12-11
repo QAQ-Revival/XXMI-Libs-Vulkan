@@ -177,6 +177,8 @@ ULONG STDMETHODCALLTYPE Dx12Device::Release()
 	ref = InterlockedDecrement(&mRef);
 	if (ref || tied) {
 		orig->Release();
+		if (!ref)
+			Dx12ReleaseRetiredRootSignatures();
 		return ref;
 	}
 
@@ -188,6 +190,7 @@ ULONG STDMETHODCALLTYPE Dx12Device::Release()
 	Dx12LogInfo("Dx12Device %p destroyed\n", this);
 	delete this;
 	orig->Release();
+	Dx12ReleaseRetiredRootSignatures();
 	return 0;
 }
 

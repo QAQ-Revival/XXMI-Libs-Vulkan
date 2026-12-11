@@ -8,12 +8,14 @@
 //             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N]
 //             [video] [planes=N] [streaming=N [streaming-count=K]] [buffers=N [buffer-count=K] [buffer-bytes=B]]
 //             [gpu-upload] [upload-queue=copy]
-//             [dxil] [no-srv] [rootconst] [debug] [threads=1] [rereach=K] [contend] [generated=N]
+//             [dxil] [dxbc-5.1] [strip-dxbc-reflection] [no-srv] [rootconst]
+//             [debug] [threads=1] [rereach=K] [contend] [generated=N]
 //             [generated_thread=1] [interleave=1] [queue2=1] [markers=1] [decay]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
 //             [scene=file [slot=vb0] [appear=N]]
 //             [warmup=300] [lockstep=<ring>:<index>:<count> [block=N] [times=file]]
+//             [preload=file.dll]
 // Prints the median frame time of the frames after the first `warmup`.
 //   lockstep=...   the frames after the warmup take turns with other
 //                  harness processes, block (4) frames at a time
@@ -26,6 +28,9 @@
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
 //   min-ms=MS   keep drawing for at least MS milliseconds
 //   key=VK         a key press the shim sees at frame keyframe
+//   preload=file.dll  loads that DLL from the harness's folder before
+//                  d3d11.dll, as a program injected before the DLL is
+//                  (check.sh reshade)
 //   uploads, churn the buffers handed out from the upload ring each frame
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
 //   video          a 1080p texture written whole every frame
@@ -528,6 +533,8 @@ static UINT64 signal()
 }
 
 static bool use_dxil;
+static bool use_dxbc_51;
+static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
 static bool no_srv;
 static bool early_depth;
@@ -1043,7 +1050,7 @@ static void create_pipelines()
 
 	for (i = 0; i < PIPELINES; i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		ID3DBlob *vs = compile(shader_source, "vs", "vs_5_0", i);
+		ID3DBlob *vs = compile(shader_source, "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
 		ID3DBlob *ps;
 		if (game_converted_ps) {
 			ID3DBlob *dxbc = NULL;
@@ -1065,7 +1072,13 @@ static void create_pipelines()
 			ps = convert_dxbc(dxbc);
 			dxbc->Release();
 		} else {
-			ps = compile(shader_source, "ps", "ps_5_0", i);
+			ps = compile(shader_source, "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
+			if (strip_dxbc_reflection) {
+				ID3DBlob *stripped = NULL;
+				CHECK(D3DStripShader(ps->GetBufferPointer(), ps->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA, &stripped));
+				ps->Release();
+				ps = stripped;
+			}
 		}
 
 		desc.pRootSignature = root_signature;
@@ -1559,7 +1572,7 @@ int main(int argc, char **argv)
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
-	const char *dump = NULL;
+	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
 	WNDCLASSW window_class = {};
 	DXGI_SWAP_CHAIN_DESC1 swap_desc = {};
@@ -1604,6 +1617,7 @@ int main(int argc, char **argv)
 		}
 		else if (!strncmp(argv[a], "passes=", 7)) passes = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
+		else if (!strncmp(argv[a], "preload=", 8)) preload = argv[a] + 8;
 		else if (!strncmp(argv[a], "pause=", 6)) {
 			char extra;
 			if (sscanf(argv[a] + 6, "%u,%u%c", &pause_frame, &pause_ms, &extra) != 2 || !pause_ms) {
@@ -1641,6 +1655,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "gpu-upload")) gpu_upload = true;
 		else if (!strcmp(argv[a], "upload-queue=copy")) copy_queue_uploads = true;
 		else if (!strcmp(argv[a], "dxil")) use_dxil = true;
+		else if (!strcmp(argv[a], "dxbc-5.1")) use_dxbc_51 = true;
+		else if (!strcmp(argv[a], "strip-dxbc-reflection")) strip_dxbc_reflection = true;
 		else if (!strcmp(argv[a], "debug")) debug = true;
 		else if (!strcmp(argv[a], "gpu-debug")) debug = gpu_debug = true;
 		else if (!strcmp(argv[a], "dump-sampler-dxil")) dump_sampler = true;
@@ -1729,6 +1745,18 @@ int main(int argc, char **argv)
 	if (!capture_frames.empty() && capture_frames.back() >= frame_count) {
 		printf("capture frames must be less than frames=%u\n", frame_count);
 		return 1;
+	}
+
+	if (preload) {
+		char path[MAX_PATH];
+
+		GetModuleFileNameA(NULL, path, MAX_PATH);
+		char *name = strrchr(path, '\\') + 1;
+		strcpy_s(name, path + MAX_PATH - name, preload);
+		if (!LoadLibraryA(path)) {
+			printf("could not load %s: %lu\n", path, GetLastError());
+			return 1;
+		}
 	}
 
 	if (load_dll) {

@@ -124,8 +124,18 @@ the settings that harness needs. To change more settings, append
   level of a texture whose hash `case/test.ini` lists. With
   `track_texture_updates = 1` the copy has to be drawn with
   `match_lower_mip_textures = 0` and hidden with `1`.
+- `check.sh reshade`: runs `test` with ReShade loaded before the DLL, once
+  injected (`preload=ReShade64.dll`, with `RESHADE_DISABLE_LOADING_CHECK=1`)
+  and once as the `dxgi.dll` the harness imports. Set `RESHADE_DLL` to the
+  path of a `ReShade64.dll`. It is not in the default list, and fails without
+  running when `run` already has a `ReShade64.dll` or `dxgi.dll`. ReShade's
+  `CreateDXGIFactory` jumps to its `CreateDXGIFactory1`; the DLL fails to
+  load when it puts a hook for each export on that one function.
 - `check.sh ref`: compares the pictures of `run` and `ref` with the mod in
   `case/Mods` and with `test.ini`.
+- `check.sh dxil-legacy-atlas` checks that a legacy atlas patch changes the
+  output of a native DXIL shader with both the original and relocated resource
+  registers. Set `DXC` to the Windows SDK's `dxc.exe` if it is outside PATH.
 - `bench.sh [runs] [args]`: reports the median recording and presenting times
   per frame with no DLL, with `ref` and with `run`, and `run/ref`, the three
   timed in turns (see above).
@@ -447,5 +457,6 @@ breaks this: it is destroyed after the CRT heap is torn down.
 
 Run `inject\check_hook_lifetime.bat` after an x64 Release build to check
 that an inspection-only D3D11 mapping unloads, a forwarded export keeps its
-code owner loaded, and removing the last hook releases MinHook after a
-duplicate installation attempt.
+code owner loaded, a second hook on the same function is refused, and
+function hooks keep working next to other programs' hooks and after their
+code is restored.

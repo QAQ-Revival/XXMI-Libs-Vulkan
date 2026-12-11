@@ -1,0 +1,281 @@
+name: Release
+on: workflow_dispatch
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      notes-artifact-id: ${{ steps.notes.outputs.artifact-id }}
+
+    steps:
+    - name: Require the master branch
+      run: |
+        if [[ "$GITHUB_REF" != refs/heads/master ]]; then
+          echo 'Releases must run from the master branch.' >&2
+          exit 1
+        fi
+
+    - name: Checkout complete history
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: '26.14.0'
+        cache: npm
+        cache-dependency-path: tools/release-planning/package-lock.json
+
+    - name: Install release planning dependencies
+      run: npm ci --prefix tools/release-planning --ignore-scripts
+
+    - name: Calculate version and release notes
+      id: plan
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: node tools/release-planning/plan.mjs
+
+    - name: Upload release notes
+      id: notes
+      if: steps.plan.outputs.tag != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: release-notes-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-notes.md
+        if-no-files-found: error
+
+  tag:
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Create release tag
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      run: |
+        $PSNativeCommandUseErrorActionPreference = $true
+        $tagRef = "refs/tags/$env:RELEASE_TAG"
+        $refs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$env:RELEASE_TAG" --jq '.[].ref'
+        if ($refs -ccontains $tagRef) {
+          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/$tagRef" --jq '.sha'
+          if ($tagCommit -cne $env:GITHUB_SHA) {
+            throw "$env:RELEASE_TAG already points to $tagCommit. Re-run the original workflow to retry that release."
+          }
+        } else {
+          $previous = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
+          $zipAssets = @($previous.assets | Where-Object name -CLike '*.zip')
+          $incompleteZips = @($zipAssets | Where-Object { $_.state -cne 'uploaded' -or $_.size -le 0 })
+          if ($incompleteZips) {
+            $names = $incompleteZips.name -join ', '
+            throw "Release $($previous.tag_name) has incomplete ZIP uploads for $names. Repair those uploads before starting a new Release run."
+          }
+          $masterCommit = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha'
+          if ($masterCommit -cne $env:GITHUB_SHA) {
+            throw "master moved from $env:GITHUB_SHA to $masterCommit. Start a new Release run from master."
+          }
+          $tagObject = @{
+            tag = $env:RELEASE_TAG
+            message = @{ zipAssets = @($zipAssets | Select-Object id, name, size, digest) } | ConvertTo-Json -Depth 4 -Compress
+            object = $env:GITHUB_SHA
+            type = 'commit'
+            tagger = @{ name = 'github-actions[bot]'; email = '41898282+github-actions[bot]@users.noreply.github.com' }
+          } | ConvertTo-Json -Depth 4 -Compress | gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/tags" --input - --jq '.sha'
+          gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=$tagRef" -f "sha=$tagObject" --silent
+        }
+
+  # Build with a read-only token. Separate jobs attest the output and create the draft.
+  build:
+    needs: [plan, tag]
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Add MSBuild for VS 2026 to PATH
+      uses: microsoft/setup-msbuild@v3
+      with:
+        vs-version: '[18.12,19.0)'
+
+    - name: Build d3d11.dll and 3dmloader.dll
+      run: >
+        msbuild StereovisionHacks.sln
+        '-target:DirectX11:Rebuild;InjectorLib:Rebuild'
+        -maxCpuCount
+        -property:Configuration=Release
+        -property:Platform=x64
+        -verbosity:minimal
+
+    # The release assets and the PDBs, which are attested but not released.
+    # Copied under their own names, which the attestation gives its subjects.
+    - name: Stage release files
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $assets = @(./tools/release-assets.ps1)
+        New-Item -ItemType Directory release | Out-Null
+        Copy-Item -LiteralPath ($assets + @('x64/Release/d3d11.pdb', 'x64/Release/3dmloader.pdb')) -Destination release
+
+    - name: Upload release files and symbols
+      id: upload
+      uses: actions/upload-artifact@v7
+      with:
+        name: d3d11-${{ needs.plan.outputs.tag }}-${{ github.run_attempt }}
+        path: release/
+        if-no-files-found: error
+
+  attest:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+
+    steps:
+    - name: Download release files and symbols
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ needs.build.outputs.artifact-id }}
+        path: release
+
+    - name: Stage release tag for provenance
+      shell: pwsh
+      env:
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      run: Set-Content -LiteralPath release/xxmi-release-tag -Value $env:RELEASE_TAG -NoNewline -Encoding ascii
+
+    # Launchers check the d3dx.ini, 3dmloader.dll, d3dcompiler_47.dll, the
+    # dependency manifest and the libraries it lists against this provenance too,
+    # so they are attested with the DLL under the names the release gives them.
+    - name: Generate build provenance
+      id: provenance
+      uses: actions/attest@v4
+      with:
+        subject-path: release/*
+
+    - name: Verify release provenance for Nahida Desktop
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $identity = "https://github.com/$env:GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/master"
+        $verified = gh attestation verify release/d3d11.dll --repo $env:GITHUB_REPOSITORY `
+          --bundle $env:PROVENANCE_BUNDLE --cert-identity $identity --source-ref refs/heads/master `
+          --source-digest $env:GITHUB_SHA --predicate-type https://slsa.dev/provenance/v1 `
+          --deny-self-hosted-runners --format json | ConvertFrom-Json
+        $tagBytes = [Text.Encoding]::UTF8.GetBytes($env:RELEASE_TAG)
+        $tagDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($tagBytes)).ToLowerInvariant()
+        $subjects = $verified.verificationResult.statement.subject
+        if (-not ($subjects | Where-Object { $_.name -ceq 'xxmi-release-tag' -and $_.digest.sha256 -ceq $tagDigest })) {
+          throw "The build provenance does not attest the release tag $env:RELEASE_TAG as xxmi-release-tag."
+        }
+
+  release:
+    needs: [plan, build, attest]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - name: Download release files
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ needs.build.outputs.artifact-id }}
+        path: release
+
+    - name: Download release notes
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ needs.plan.outputs.notes-artifact-id }}
+        path: release-notes
+
+    - name: Create or update draft release
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $assets = @(Get-ChildItem release -File | Where-Object Extension -ne '.pdb' | ForEach-Object FullName)
+
+        # A re-run fills the draft the failed run left instead of making a second one.
+        # Listing (drafts included) keeps "no release" apart from a failed request,
+        # which gh release view <tag> reports with the same exit code.
+        $existing = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | {tag_name, draft, assets: [.assets[] | {name, state, size, digest}]}' |
+          ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object tag_name -CEQ $env:RELEASE_TAG
+        if ($existing | Where-Object { -not $_.draft }) {
+          throw "$env:RELEASE_TAG is already published."
+        }
+
+        $tagEndpoint = "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:RELEASE_TAG"
+        $missingPlan = "Release tag $env:RELEASE_TAG has no recorded ZIP list. See docs/runtime-dependencies.md for recovery."
+        $tagRef = gh api $tagEndpoint | ConvertFrom-Json
+        if ($tagRef.object.type -cne 'tag') {
+          throw $missingPlan
+        }
+        $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$($tagRef.object.sha)" | ConvertFrom-Json
+        if ($tag.object.sha -cne $env:GITHUB_SHA) {
+          throw "$env:RELEASE_TAG now points to $($tag.object.sha) instead of the build commit $env:GITHUB_SHA."
+        }
+        try {
+          $plan = ConvertFrom-Json -InputObject $tag.message
+        } catch {
+          throw $missingPlan
+        }
+        if ($plan.zipAssets -isnot [array]) {
+          throw $missingPlan
+        }
+
+        New-Item -ItemType Directory carry | Out-Null
+        foreach ($zip in $plan.zipAssets) {
+          if ($zip.name -cnotmatch '^[^/\\#\x00-\x1f]*\.zip\z' -or $zip.id -notmatch '^[1-9][0-9]*\z' -or $zip.size -le 0) {
+            throw "Invalid ZIP entry in release tag $env:RELEASE_TAG."
+          }
+          if ($zip.digest -and ($existing.assets | Where-Object {
+            $_.state -ceq 'uploaded' -and $_.name -ceq $zip.name -and $_.size -eq $zip.size -and $_.digest -ceq $zip.digest
+          })) { continue }
+
+          $path = Join-Path carry $zip.name
+          gh api -H 'Accept: application/octet-stream' "repos/$env:GITHUB_REPOSITORY/releases/assets/$($zip.id)" > $path
+          if ((Get-Item -LiteralPath $path).Length -ne $zip.size -or
+              ($zip.digest -and ('sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()) -cne $zip.digest)) {
+            throw "ZIP $($zip.name) does not match the asset recorded in $env:RELEASE_TAG."
+          }
+          $assets += $path
+        }
+
+        $currentTag = gh api $tagEndpoint --jq '.object.sha'
+        if ($currentTag -cne $tagRef.object.sha) {
+          throw "Release tag $env:RELEASE_TAG moved after the ZIP list was loaded."
+        }
+
+        if ($existing) {
+          gh release upload $env:RELEASE_TAG -R $env:GITHUB_REPOSITORY --clobber @assets
+        } else {
+          gh release create $env:RELEASE_TAG -R $env:GITHUB_REPOSITORY --draft --verify-tag --title $env:RELEASE_TAG --notes-file release-notes/release-notes.md @assets
+        }

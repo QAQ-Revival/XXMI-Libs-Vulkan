@@ -1,9 +1,12 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [filter] [present] [rename] [ref]: the
-# checks of the D3D12 shim, in the run folder setup.sh makes (default: test decay refetch fold
-# move lowmip filter present rename).
+# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [srv-type] [filter] [present] [rename] [rename-uav] [ref]
+# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch fold
+# move lowmip srv-type filter present rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
+#   reshade  test with ReShade injected before the DLL, hooking the same exports
+#          of dxgi.dll and d3d12.dll, and with ReShade as the dxgi.dll the
+#          harness imports; RESHADE_DLL names a ReShade64.dll
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
@@ -47,11 +50,17 @@
 #   rename  the mod's vertex buffer copied whole from a constant buffer at
 #          every draw, which a game list still uses from the draw before: the
 #          picture has to be that of the mod without the copies, with renames
+#   rename-uav  a compute shader writes a texture a game list still reads:
+#          the new backing resource must give the same picture as a write
+#          without the game list holding the previous resource
 #   ref    the pictures of test and of the mod in case/Mods against those of
 #          the ref folder (setup.sh ref <older d3d11.dll>)
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
+#   srv-type  a declared pixel SRV passes the override condition in DXIL and DXBC with or without RDEF
 #   dxil-iniparams  a DXIL patch reads a 1D IniParams texture on a game draw
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
+#   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
+#   dxil-legacy-atlas  a legacy material patch works on native DXIL, also with different added registers
 #   dxil-uav-blocked  an ordinary build must refuse a writable DXIL UAV patch
 #   dxil-uav-replace-blocked  also refuse a UAV injected only by replacement text
 #   dxil-direct-heap-blocked  refuse quoted direct descriptor-heap handles
@@ -121,6 +130,34 @@ run_test() {
 		echo "test: OK ($got)"
 	else
 		echo "test: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
+		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
+		ok=0
+	fi
+}
+
+# ReShade64.dll is injected before the DLL. dxgi.dll is the proxy the harness
+# imports. Each pass removes the ReShade files it leaves in run.
+run_reshade() {
+	local name=$1 out status got
+	cp "$RESHADE_DLL" "run/$name" || { ok=0; return; }
+	cp case/test.ini run/Mods/test.ini
+	if [ "$name" = ReShade64.dll ]; then
+		# ReShade's loading check refuses a load that is not from its own injector
+		out=$(cd run && RESHADE_DISABLE_LOADING_CHECK=1 timeout 60 ./harness.exe frames=900 test \
+			preload=$name dump=reshade.bmp 2>&1); status=$?
+	else
+		out=$(cd run && timeout 60 ./harness.exe frames=900 test dump=reshade.bmp 2>&1); status=$?
+	fi
+	if ! rm -f run/Mods/test.ini "run/$name" run/ReShade.ini run/ReShade.log run/reshade.bmp; then
+		echo "reshade $name: FAILED to clean up run files"
+		ok=0
+		return 1
+	fi
+	got=$(echo "$out" | watched)
+	if [ $status = 0 ] && [ "$got" = "$expect_test" ]; then
+		echo "reshade $name: OK ($got)"
+	else
+		echo "reshade $name: FAILED (exit $status)"; echo "  expected: $expect_test"; echo "  got:      $got"
 		echo "$out" | grep -v "^  mesh" | head -5 | sed 's/^/  /'
 		ok=0
 	fi
@@ -427,21 +464,67 @@ run_root_uav() {
 	echo 'root-uav: OK (9 combinations, GPU validation)'
 }
 
-run_dxil_iniparams() {
-	local a b args=""
-	cp case/dxil-iniparams.ini run/Mods/dxil-iniparams.ini || return 1
-	if [ "$1" = no-srv ]; then
-		sed -i '/^dx12_match_registers = /d' run/Mods/dxil-iniparams.ini
+run_srv_type() {
+	local args baseline gated expected fixture=run/Mods/srv-type.ini
+	for args in '' dxil strip-dxbc-reflection 'dxbc-5.1 strip-dxbc-reflection'; do
+		sed 's/^if ps->srv_type.*$/if 0/' case/srv-type.ini > "$fixture" || { ok=0; return; }
+		baseline=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-base.bmp 2>&1) || { ok=0; echo "$baseline"; rm -f "$fixture"; return; }
+		cp case/srv-type.ini "$fixture" || { ok=0; rm -f "$fixture"; return; }
+		gated=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-gated.bmp 2>&1) || { ok=0; echo "$gated"; rm -f "$fixture"; return; }
+		sed -i 's/^if ps->srv_type.*$/if 1/' "$fixture" || { ok=0; rm -f "$fixture"; return; }
+		expected=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-expected.bmp 2>&1) || { ok=0; echo "$expected"; rm -f "$fixture"; return; }
+		rm -f "$fixture"
+		if [[ "$gated" == *'picture checksum '* && "$expected" == "$gated" && "$baseline" != "$gated" ]]; then
+			echo "srv-type: OK (${args:-dxbc})"
+		else
+			echo "srv-type: FAILED (${args:-dxbc}, base [$baseline], gated [$gated], unconditional [$expected])"
+			ok=0
+		fi
+	done
+}
+
+run_dxil_red_channel_patch() {
+	local a b args="" name=$1 fixture=$1
+	if [ "$name" = dxil-iniparams-no-srv ]; then
+		fixture=dxil-iniparams
 		args=no-srv
 	fi
-	(cd run && ./harness.exe dxil $args frames=60 dump=dxil-iniparams-on.bmp >/dev/null 2>&1); a=$?
-	rm -f run/Mods/dxil-iniparams.ini
-	(cd run && ./harness.exe dxil $args frames=60 dump=dxil-iniparams-off.bmp >/dev/null 2>&1); b=$?
-	if [ "$a" = 0 ] && [ "$b" = 0 ] && python check_dxil_iniparams.py run/dxil-iniparams-on.bmp run/dxil-iniparams-off.bmp; then
-		echo "dxil-iniparams${1:+-$1}: OK"
-	else
-		echo "dxil-iniparams${1:+-$1}: FAILED (exit $a, $b)"; ok=0
+	cp "case/$fixture.ini" "run/Mods/$name.ini" || { ok=0; return; }
+	if [ "$args" = no-srv ]; then
+		sed -i '/^dx12_match_registers = /d' "run/Mods/$name.ini"
 	fi
+	(cd run && ./harness.exe dxil $args frames=60 "dump=$name-on.bmp" >"$name.log" 2>&1); a=$?
+	rm -f "run/Mods/$name.ini"
+	(cd run && ./harness.exe dxil $args frames=60 "dump=$name-off.bmp" >/dev/null 2>&1); b=$?
+	if [ "$a" = 0 ] && [ "$b" = 0 ] && python check_dxil_iniparams.py "run/$name-on.bmp" "run/$name-off.bmp"; then
+		echo "$name: OK"
+	else
+		echo "$name: FAILED (exit $a, $b)"; ok=0
+	fi
+}
+
+run_legacy_atlas() {
+	local fixture=run/Mods/legacy-atlas.ini mode baseline checksum
+	"${DXC:-dxc.exe}" -nologo -T ps_6_0 -E main -validator-version 1.8 -Fo run/legacy-atlas.dxil case/legacy-atlas.hlsl || { ok=0; return; }
+	(cd run && ./harness.exe dxil gpu-debug frames=4 probe-shader=legacy-atlas.dxil >legacy-atlas-off.log 2>&1) || { ok=0; return; }
+	baseline=$(awk '/^captured shader output / {print $4}' run/legacy-atlas-off.log)
+	for mode in original relocated; do
+		cp case/legacy-atlas.ini "$fixture" || { ok=0; return; }
+		if [ "$mode" = relocated ]; then
+			sed -i 's/AtlasFixture/OtherMaterial/; s/ShaderRegexMaterial/ShaderRegexExample/; s/t4\([1-9]\)\b/t7\1/g' "$fixture"
+		fi
+		if (cd run && ./harness.exe dxil gpu-debug frames=4 probe-shader=legacy-atlas.dxil >"legacy-atlas-$mode.log" 2>&1); then
+			checksum=$(awk '/^captured shader output / {print $4}' "run/legacy-atlas-$mode.log")
+			if [ -n "$baseline" ] && [ -n "$checksum" ] && [ "$checksum" != "$baseline" ] &&
+			    ! grep -q '^D3D12 debug error:' "run/legacy-atlas-$mode.log"; then
+				echo "dxil-legacy-atlas ($mode): OK"
+				continue
+			fi
+		fi
+		echo "dxil-legacy-atlas ($mode): FAILED"
+		ok=0
+	done
+	rm -f "$fixture"
 }
 
 run_dxil_failures() {
@@ -915,6 +998,42 @@ run_rename() {
 	fi
 }
 
+run_rename_uav() {
+	local mod=run/Mods/mod/mod.ini ini=run/d3dx.ini shader=run/Mods/mod/rename-uav.hlsl
+	local name status renamed expected actual
+	cp "$mod" "$mod.rename-uav-backup" || { ok=0; return; }
+	if ! cp "$ini" "$ini.rename-uav-backup"; then
+		rm "$mod.rename-uav-backup"
+		ok=0
+		return
+	fi
+	if sed -i '/^\[TextureOverrideMesh100\]/,/^\[/{ /^ps-t0 = ResourceModDiffuse$/d; s/^drawindexed = auto$/run = CommandListRenameUavDraw/; }' "$mod" \
+		&& cat case/rename-uav.ini >> "$mod" \
+		&& cp case/rename-uav.hlsl "$shader" \
+		&& sed -i 's/^;\?dx12_dump_hashes *=.*/dx12_dump_hashes = 1/' "$ini"; then
+		for name in expected actual; do
+			if [ "$name" = actual ]; then
+				sed -i 's/^global \$rename_uav_pin = 0$/global $rename_uav_pin = 1/' "$mod" || break
+			fi
+			rm -f run/dx12_report.txt
+			(cd run && timeout 60 ./harness.exe frames=330 meshes=101 draw-from=100 passes=1 dump=rename-uav-$name.bmp >rename-uav-$name.out 2>&1)
+			status=$?
+			[ "$status" = 0 ] || { echo "rename-uav: $name exited $status"; break; }
+			printf -v "$name" '%s' "$(sed -n 's/^picture checksum //p' "run/rename-uav-$name.out")"
+		done
+		renamed=$(grep -o '[0-9]* times a resource of a mod' run/dx12_report.txt 2>/dev/null \
+			| awk '{ n += $1 } END { print n + 0 }')
+	fi
+	mv "$mod.rename-uav-backup" "$mod"
+	mv "$ini.rename-uav-backup" "$ini"
+	rm -f "$shader"
+	if [[ "$expected" =~ ^[0-9a-f]+$ && "$expected" = "$actual" && "${renamed:-0}" -gt 0 ]]; then
+		echo "rename-uav: OK ($renamed renames)"
+	else
+		echo "rename-uav: FAILED (without pin: ${expected:-?}, with pin: ${actual:-?}, ${renamed:-0} renames)"; ok=0
+	fi
+}
+
 present_prepare() {
 	# The mod of case/present.ini on the mesh, the log on for the counts,
 	# fake_nvapi for markers=1
@@ -1218,9 +1337,18 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
+for what in ${@:-test decay refetch fold move lowmip srv-type filter present rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
+	reshade)
+		# The harness imports a dxgi.dll in run in either case
+		if [ ! -f "$RESHADE_DLL" ]; then
+			echo "reshade: FAILED (RESHADE_DLL must name a ReShade64.dll)"; ok=0
+		elif [ -e run/ReShade64.dll ] || [ -e run/dxgi.dll ]; then
+			echo "reshade: FAILED (run has a ReShade64.dll or dxgi.dll, move it away first)"; ok=0
+		else
+			run_reshade ReShade64.dll && run_reshade dxgi.dll
+		fi ;;
 	decay) run_decay ;;
 	refetch) run_refetch ;;
 	fold) run_fold ;;
@@ -1236,10 +1364,12 @@ for what in ${@:-test decay refetch fold move lowmip filter present rename}; do
 	bb-scope) run_bb_scope ;;
 	side) run_side ;;
 	rename) run_rename ;;
+	rename-uav) run_rename_uav ;;
 	ref) run_ref ;;
 	root-uav) run_root_uav ;;
-	dxil-iniparams) run_dxil_iniparams '' ;;
-	dxil-iniparams-no-srv) run_dxil_iniparams no-srv ;;
+	srv-type) run_srv_type ;;
+	dxil-iniparams|dxil-iniparams-no-srv|dxil-typed-srvs) run_dxil_red_channel_patch "$what" ;;
+	dxil-legacy-atlas) run_legacy_atlas ;;
 	dxil-failures) run_dxil_failures ;;
 	dxil-failed-group) run_dxil_failed_group ;;
 	dxil-matched-group) run_dxil_matched_group ;;

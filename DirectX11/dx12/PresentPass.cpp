@@ -476,6 +476,7 @@ static bool frame_input_actions(HackerDevice *device)
 	if (G->hunting == HUNTING_MODE_ENABLED)
 		UpdateHuntingBufferSelection(device);
 
+	CriticalSectionGuard(&G->mCriticalSection);
 	new_event = DispatchInputEvents(device);
 
 	CurrentTransition.UpdatePresets(device);
@@ -1125,7 +1126,7 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 
 		Profiling::Spike::sample_mod_state();
 		if (desktop_channel_enabled)
-			DesktopChannelFrame(NULL, NULL, vk_mods_active ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
+			DesktopChannelFrame(dx12_shim->hacker_device, NULL, vk_mods_active ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
 		if (!G->suppress_overlay)
 			Dx12DrawOverlay();
 		G->suppress_overlay = false;
@@ -1137,6 +1138,10 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 		if (new_frame)
 			Dx12FrameDumpFramePresented();
 		phase_buffer = UINT_MAX;
+	} else if (!dx12_shim && !G->gConfigInitialized
+	    && (GetSystemTicks() - G->ticks_at_launch) / 1'000'000.0f > G->gConfigInitializationDelay) {
+		// Load the overrides for hash comparison even without a rendering shim.
+		LoadSkippedIncludes();
 	}
 	const uint64_t serial = active ? pending_present : 0;
 	Dx12ShimUnlock();
