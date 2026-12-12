@@ -577,6 +577,7 @@ struct Globals
 	bool vk_cache_patched_shaders;
 	bool vk_draw_bound;
 	bool vk_share_textures;
+	bool vk_share_textures_set = false;
 	bool track_region_hashes;
 	DataCacheBindFlags cache_resource_data = (DataCacheBindFlags)0;
 	bool track_implicit_index_buffers;

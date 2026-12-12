@@ -5991,7 +5991,7 @@ void LoadConfigFile()
 	G->vk_buffers_first = GetIniBool(L"Rendering", L"vk_buffers_first", false, NULL);
 	G->vk_cache_patched_shaders = GetIniBool(L"Rendering", L"vk_cache_patched_shaders", true, NULL);
 	G->vk_draw_bound = GetIniBool(L"Rendering", L"vk_draw_bound", true, NULL);
-	G->vk_share_textures = GetIniBool(L"Rendering", L"vk_share_textures", true, NULL);
+	G->vk_share_textures = GetIniBool(L"Rendering", L"vk_share_textures", true, &G->vk_share_textures_set);
 	LogInfo("  Vulkan: a draw of the game a mod bound something for, without drawing or skipping it, is made with it (vk_draw_bound): %s\n",
 		G->vk_draw_bound ? "on" : "off");
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);

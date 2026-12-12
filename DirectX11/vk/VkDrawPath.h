@@ -153,6 +153,8 @@ struct VkModsApi {
 void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
+// Resolve the default only after the game has selected a Vulkan adapter.
+bool VkModsShareTextures();
 // What was taken out of use with the lock of dx12/Bridge.h held and is to be
 // destroyed without it (dx12_shim_doomed), for Dx12ShimUnlock: taken with the
 // lock, NULL if there is nothing. The release worker owns the batch until
@@ -160,6 +162,8 @@ void VkModsForgetDevice(VkDevice device);
 struct VkModsDoomed;
 VkModsDoomed* VkModsTakeDoomed();
 void VkModsDestroyDoomed(VkModsDoomed *taken);
+// From the watchdog. Never takes a rendering lock or calls the driver.
+void VkModsNotePendingFree(DWORD thread, ULONGLONG now);
 
 // For dx12/MergeCheck with [Rendering] dx12_check_merges = 2, with the lock of
 // dx12/Bridge.h held but for the first, which is to follow VkModsDevice.
@@ -170,6 +174,8 @@ void VkModsImageReadFunction(VkDevice device, PFN_vkCmdCopyImageToBuffer copy_im
 // some present after the next. zero_bytes of them from zero_from are then made
 // zeros, for dx12_check_merges_fault. What to ask by, or 0 with why not.
 struct ShimResource;
+// With the shim lock held. A copy can be sampled without its D3D12 source.
+bool VkModsHasTextureCopy(ShimResource *resource);
 UINT64 VkModsReadImage(ShimResource *resource, UINT64 version, UINT64 bytes, UINT64 zero_from, UINT64 zero_bytes, const char **why);
 // 1 with where they are once they are there, 0 before, -1 if they will not be
 int VkModsImageRead(UINT64 id, const BYTE **data);

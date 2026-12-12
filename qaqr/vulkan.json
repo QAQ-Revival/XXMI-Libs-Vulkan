@@ -27,7 +27,7 @@
     "The variables of [Present] are put back for each picture by what the frame wrote instead of from a copy of all of them taken every frame, which took about 10 ms a frame with a hundred thousand persistent variables; dx12_note_written_variables = 0 in [Rendering] goes back to the copy, and every 256th frame both are compared",
     "A draw of the game is handed to the engine for a TextureOverride that can match one of its buffers, not because some section matches textures by format",
     "A resource of a mod that comes from a file and that no command wrote to is let go of when unused (dx12_unload_idle and the settings by it) and read again when used; memory counts as short by the share of the budget in use without the textures counted twice, by what is evicted of the budget, or by the memory of the system",
-    "The game's device reads the single-layer 2D textures of mods in the memory the D3D12 device has them in rather than a copy (vk_share_textures, on by default): it waits for a texture to be in the memory of the GPU first and acquires it from the external queue family",
+    "When vk_share_textures enables direct imports, the game reads supported single-layer 2D textures from D3D12 memory after residency and external queue family acquisition.",
     "What the mods copied is no longer finished at each present frame generation adds, which had the thread recording the next frame wait about 3 ms a frame",
     "Keys, presets and transitions run between [Present] and its post commands at the end of the game's frame, as in D3D11, so that the item of an exclusive group of a menu stays chosen",
     "The buffers a copy command keeps for the sizes it was asked for are let go of when unused for 2 s or past 16 to a pool, and those of a pool no longer asked by a look once a second: the vertex buffers of the game come in ever new sizes, and these had grown to 12 GB",
@@ -39,7 +39,9 @@
     "RabbitFX's Vulkan edition (tools/rabbitfx/build_vkini.py) leaves out the discard the game fades a character by while RabbitFX's censor key is on, in the draws of mods",
     "A worker releases retired Vulkan objects and D3D12 references in order. A stalled vkFreeMemory no longer keeps the frame generation thread from handing the picture to the driver. Device destruction drains the worker outside the rendering locks.",
     "Draws and texture uploads keep their resources until their Vulkan fences signal. Discarded recordings release their reservations when their command buffer or pool is reset or freed. Low memory no longer forces early reuse.",
-    "The Vulkan bridge checks D3D12 signals before queuing GPU waits and keeps pending readbacks intact after a failed wait."
+    "The Vulkan bridge checks D3D12 signals before queuing GPU waits and keeps pending readbacks intact after a failed wait.",
+    "NVIDIA adapters use pooled Vulkan images by default to avoid freeing one imported allocation per texture after a reload. Explicit vk_share_textures settings still apply. New images follow the upload budget, and idle D3D12 sources with Vulkan copies are first to leave GPU memory under pressure.",
+    "vk_events.txt records the selected texture mode and pending retirements on reload. If a release stalls in vkFreeMemory the watchdog reports its allocation type, size and retirement frame."
   ],
   "validation": "tools/harness/vk draws through a Vulkan device and the D3D12 present path with no game, and compares the pictures of two builds"
 }

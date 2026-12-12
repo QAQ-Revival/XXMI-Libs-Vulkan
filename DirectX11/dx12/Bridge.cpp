@@ -1421,39 +1421,47 @@ static bool resource_idle(ShimResource *resource, ULONGLONG idle_since)
 	return resource->resource->Release() == 1;
 }
 
-// Evicts the resources idle since then, oldest first, until that many bytes
-// are freed. Whether any was.
-static bool evict(UINT64 bytes, ULONGLONG idle_since)
+// Under budget pressure prefer the source of a completed Vulkan texture
+// copy. Sampling that image does not read the D3D12 resource. Still require
+// the source's own fence, idle interval and reference checks.
+static bool evict(UINT64 bytes, ULONGLONG idle_since, ULONGLONG copy_since = 0)
 {
 	std::vector<std::pair<ULONGLONG, ShimResource*>> idle;
 	std::vector<ID3D12Pageable*> pageables;
 	UINT64 freed = 0;
 
 	for (ShimResource *resource : residents) {
-		if (resource_idle(resource, idle_since))
-			idle.push_back({ resource->used_time, resource });
+		if (!resource_idle(resource, max(idle_since, copy_since)))
+			continue;
+		const bool copied = copy_since && resource->mirrored && resource->used_time <= copy_since
+			&& resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && VkModsHasTextureCopy(resource);
+		if (copied || resource->used_time <= idle_since)
+			idle.push_back({ copied ? 0 : resource->used_time, resource });
 	}
 	std::sort(idle.begin(), idle.end());
 	for (auto &entry : idle) {
 		if (freed >= bytes)
 			break;
+		pageables.push_back(entry.second->resource);
+		freed += entry.second->allocated;
+	}
+	if (pageables.empty() || FAILED(shim.device->Evict((UINT)pageables.size(), pageables.data())))
+		return false;
+	// A failed Evict must not be balanced with another MakeResident.
+	for (size_t i = 0; i < pageables.size(); ++i) {
+		auto &entry = idle[i];
 		// Its transition to the common state at the next submission
 		// has nothing to do, and would make it resident again
 		if (entry.second->touched_epoch == dx12_shim_epoch) {
 			Dx12ShimForgetResource(entry.second);
 			entry.second->touched_epoch = 0;
 		}
-		pageables.push_back(entry.second->resource);
 		entry.second->evicted = true;
-		freed += entry.second->allocated;
 		dx12_memory.evicted++;
 		dx12_memory.evicted_bytes += entry.second->allocated;
 		dx12_memory.evictions++;
 		dx12_memory.eviction_bytes += entry.second->allocated;
 	}
-	if (pageables.empty())
-		return false;
-	shim.device->Evict((UINT)pageables.size(), pageables.data());
 	return true;
 }
 
@@ -1471,8 +1479,11 @@ static void evict_idle()
 	if (!Dx12ShimProcessMemory(&memory))
 		return;
 	limit = memory.Budget / 100 * G->dx12_evict_budget_percent;
-	if (memory.CurrentUsage > limit && present_time >= idle_ms)
-		evict(memory.CurrentUsage - limit, present_time - idle_ms);
+	if (memory.CurrentUsage > limit && present_time >= idle_ms) {
+		const ULONGLONG copy_since = vk_mods_active && !VkModsShareTextures()
+			? present_time - min(idle_ms, EVICT_INTERVAL_MS) : 0;
+		evict(memory.CurrentUsage - limit, present_time - idle_ms, copy_since);
+	}
 }
 
 // Evicting only moves a resource out of the memory of the GPU: Windows keeps
@@ -1648,7 +1659,7 @@ HRESULT Dx12ShimCreateResource(const D3D12_RESOURCE_DESC *desc, ID3D12Resource *
 	// A texture the game's Vulkan device may be to draw with is made so that
 	// that device can have an image in the same memory (make_shared_image of
 	// vk/VkDrawPath.cpp) rather than a copy of it in memory of its own
-	const D3D12_HEAP_FLAGS shared = vk_mods_active && G->vk_share_textures
+	const D3D12_HEAP_FLAGS shared = vk_mods_active && VkModsShareTextures()
 		&& desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->DepthOrArraySize == 1
 		&& desc->SampleDesc.Count == 1 && !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
 		? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE;
@@ -2719,6 +2730,7 @@ static bool note_stall(ULONGLONG beat, ULONGLONG now, unsigned note, StallThread
 		"(stall %u of the %u noted in a run). The last present was by thread %lu. The lock of the D3D12 shim is held by "
 		"thread %lu%s; the lock of the engine by thread %lu (0: by none)%s",
 		(now - beat) / 1000.0, note, STALL_NOTES_MAX, stall_beat_thread.load(), shim_owner, at, engine_owner, destroys);
+	VkModsNotePendingFree(destroying, now);
 
 	// Where the threads with the locks are, before anything else is asked
 	stall_holders(threads, shim_owner, engine_owner, destroying);
@@ -2805,6 +2817,7 @@ static bool note_stall_again(ULONGLONG beat, ULONGLONG now, unsigned again, Stal
 	Dx12EventNote("*** Still nothing presented, for %.1f s (look %u of the %u after the first). The lock of the D3D12 shim is "
 		"held by thread %lu%s; the lock of the engine by thread %lu (0: by none)%s",
 		(now - beat) / 1000.0, again, STALL_AGAIN_MAX, shim_owner, at, engine_owner, destroys);
+	VkModsNotePendingFree(destroying, now);
 
 	stall_holders(threads, shim_owner, engine_owner, destroying);
 	for (int i = 0; i < STALL_THREADS; i++) {

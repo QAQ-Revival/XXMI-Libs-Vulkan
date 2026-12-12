@@ -50,7 +50,8 @@ run() {
 	bad=
 	cp "../case/tests/$name.ini" Mods/test.ini || { echo "no $name"; ok=0; return 1; }
 	cp d3dx.ini d3dx.ini.merges
-	for setting in "$@"; do
+	# These cases check direct imports unless the case asks for a copy.
+	for setting in vk_share_textures=1 "$@"; do
 		sed -i "s/^;\{0,1\}${setting%%=*} *=.*/${setting%%=*} = ${setting#*=}/" d3dx.ini
 	done
 	rm -f vk_events.txt

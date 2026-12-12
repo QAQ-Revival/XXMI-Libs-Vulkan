@@ -13,7 +13,7 @@
 # resources of files let go of, objects of the game's device destroyed and references to objects of the
 # D3D12 device let go of once the lock was, and vk_events.txt is to have no line with ***. Exits with 1
 # when a run does not come to that.
-#   shared     as it is: the game's device reads the textures in the memory the D3D12 device has them
+#   shared     vk_share_textures = 1: the game reads textures in the memory the D3D12 device has them
 #              in, and the memory destroyed has to be counted as such
 #   generated  the same with 2 generated presents by an overlay thread and the frame drawn by 3
 #              submissions, as frame generation presents: from another thread than the game's draws
@@ -85,8 +85,8 @@ run() {
 
 for what in ${@:-shared generated own}; do
 	case $what in
-	shared) run shared "" ;;
-	generated) run "generated, 2 presents by an overlay thread and 3 submissions" "--generated 2 --overlay --submits 3" ;;
+	shared) run shared "" vk_share_textures=1 ;;
+	generated) run "generated, 2 presents by an overlay thread and 3 submissions" "--generated 2 --overlay --submits 3" vk_share_textures=1 ;;
 	own) run "own, vk_share_textures = 0" "--generated 2 --overlay --submits 3" vk_share_textures=0 ;;
 	*) sed -n '2,20p' "$0"; exit 1 ;;
 	esac

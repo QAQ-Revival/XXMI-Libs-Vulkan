@@ -2284,6 +2284,15 @@ static VkDevice mods_device;
 static void *mods_device_key;
 static VkModsApi api;
 static VkPhysicalDeviceLimits device_limits;
+static uint32_t device_vendor;
+
+bool VkModsShareTextures()
+{
+	// On NVIDIA, retiring a group of imported images after reload can block
+	// in NtGdiDdDDIDestroyAllocation2, even on a separate release thread.
+	// Use the Vulkan image pool by default. Keep buffer transfers on the GPU.
+	return G->vk_share_textures && (G->vk_share_textures_set || device_vendor != 0x10de);
+}
 // See VkModsNullDescriptor
 static bool null_descriptor;
 static VkPhysicalDeviceMemoryProperties memory_properties;
@@ -2307,10 +2316,16 @@ static bool budget_known;
 // VkModsForgetDevice drains it before the device goes. A command buffer is not left
 // for then: freeing one takes its pool to be used by nothing else meanwhile,
 // and the pools are used with the lock.
+enum class AllocationKind { ImportedImage, ImportedBuffer, ImagePool, BufferPool, Readback };
+
 struct Doomed {
 	// VK_OBJECT_TYPE_UNKNOWN for a reference to an object of the D3D12 device
 	VkObjectType type;
 	UINT64 handle;
+	// Only for vkFreeMemory. The driver stack is the same for every kind.
+	AllocationKind kind;
+	UINT frame;
+	UINT64 bytes;
 };
 
 struct VkModsDoomed {
@@ -2339,12 +2354,44 @@ static void doom(VkObjectType type, Handle handle)
 	dx12_shim_doomed = true;
 }
 
-static void doom_memory(VkDeviceMemory memory, UINT64 bytes, bool shared = false)
+static void doom_memory(VkDeviceMemory memory, UINT64 bytes, AllocationKind kind)
 {
+	if (!memory)
+		return;
 	doom(VK_OBJECT_TYPE_DEVICE_MEMORY, memory);
+	Doomed &object = doomed.objects.back();
+	object.kind = kind;
+	object.bytes = bytes;
+	object.frame = mods_frame;
 	doomed.bytes += bytes;
-	if (shared)
+	if (kind == AllocationKind::ImportedImage)
 		doomed.shared_bytes += bytes;
+}
+
+// Copy the small diagnostic record. Neither the driver call nor the event
+// writer runs inside this lock, and the watchdog never follows a batch pointer.
+struct PendingFree {
+	DWORD thread;
+	ULONGLONG since;
+	Doomed allocation;
+};
+static SRWLOCK free_note_lock = SRWLOCK_INIT;
+static PendingFree pending_free;
+
+void VkModsNotePendingFree(DWORD thread, ULONGLONG now)
+{
+	if (!thread || !TryAcquireSRWLockShared(&free_note_lock))
+		return;
+	const PendingFree note = pending_free;
+	ReleaseSRWLockShared(&free_note_lock);
+	if (note.thread != thread)
+		return;
+	static const char *const kinds[] = {
+		"imported D3D12 image", "imported D3D12 buffer", "Vulkan image block", "Vulkan buffer block", "diagnostic readback"
+	};
+	Dx12EventNote("***   Thread %lu in vkFreeMemory for %llu ms: %s, %llu bytes, retired in frame %u",
+		thread, now > note.since ? now - note.since : 0, kinds[(unsigned)note.allocation.kind],
+		note.allocation.bytes, note.allocation.frame);
 }
 
 // After the memory the game's device has of the object, where it has any: the
@@ -2392,7 +2439,13 @@ void VkModsDestroyDoomed(VkModsDoomed *taken)
 				of.DestroyImage(device, (VkImage)object.handle, NULL);
 				break;
 			case VK_OBJECT_TYPE_DEVICE_MEMORY:
+				AcquireSRWLockExclusive(&free_note_lock);
+				pending_free = { GetCurrentThreadId(), GetTickCount64(), object };
+				ReleaseSRWLockExclusive(&free_note_lock);
 				of.FreeMemory(device, (VkDeviceMemory)object.handle, NULL);
+				AcquireSRWLockExclusive(&free_note_lock);
+				pending_free.thread = 0;
+				ReleaseSRWLockExclusive(&free_note_lock);
 				break;
 			case VK_OBJECT_TYPE_PIPELINE:
 				of.DestroyPipeline(device, (VkPipeline)object.handle, NULL);
@@ -2619,7 +2672,7 @@ static MirrorBlock* new_mirror_block(const VkMemoryRequirements *needed)
 			if (api.AllocateMemory(mods_device, &info, NULL, &memory) != VK_SUCCESS)
 				continue;
 			if (api.MapMemory(mods_device, memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) {
-				doom_memory(memory, info.allocationSize);
+				doom_memory(memory, info.allocationSize, AllocationKind::BufferPool);
 				continue;
 			}
 
@@ -2856,6 +2909,8 @@ static BYTE* transient_bytes(VkDeviceSize bytes, VkDeviceSize reach, VkBuffer *b
 	UINT frame = mods_frame;
 
 	for (Transient &transient : transients) {
+		if (reach > transient.size)
+			continue;
 		if (transient.frame != frame) {
 			if (!reusable(transient.frame))
 				continue;
@@ -2929,7 +2984,7 @@ static void free_empty_mirror_blocks()
 			mirror_blocks[kept++] = block;
 			continue;
 		}
-		doom_memory(block->memory, block->size);
+		doom_memory(block->memory, block->size, AllocationKind::BufferPool);
 		delete block;
 	}
 	mirror_blocks.resize(kept);
@@ -3099,6 +3154,7 @@ struct SharedBuffer {
 	ID3D12Resource *resource;
 	VkBuffer buffer;
 	VkDeviceMemory memory;
+	VkDeviceSize allocation_bytes;
 	VkDeviceSize size, used;
 	// The last it had anything given out
 	UINT frame;
@@ -3200,7 +3256,7 @@ static SharedBuffer* new_shared_buffer(VkDeviceSize size)
 			allocate.memoryTypeIndex = index;
 			made = api.AllocateMemory(mods_device, &allocate, NULL, &shared.memory) == VK_SUCCESS;
 			if (made && api.BindBufferMemory(mods_device, shared.buffer, shared.memory, 0) != VK_SUCCESS) {
-				doom_memory(shared.memory, needed.size);
+				doom_memory(shared.memory, needed.size, AllocationKind::ImportedBuffer);
 				made = false;
 			}
 		}
@@ -3215,6 +3271,7 @@ static SharedBuffer* new_shared_buffer(VkDeviceSize size)
 	}
 
 	shared.size = desc.Width;
+	shared.allocation_bytes = needed.size;
 	shared.frame = mods_frame;
 	shared_buffers.push_back(shared);
 	if (G->vk_dump_hashes) {
@@ -3239,6 +3296,10 @@ static SharedBuffer* shared_bytes(VkDeviceSize bytes, VkDeviceSize reach, VkDevi
 		return NULL;
 
 	for (SharedBuffer &shared : shared_buffers) {
+		// A large texture upload must not refresh the idle age of smaller
+		// buffers it cannot use.
+		if (reach > shared.size)
+			continue;
 		if (shared.frame != frame) {
 			if (!reusable(shared.frame))
 				continue;
@@ -3317,7 +3378,7 @@ static void destroy_shared_buffers(bool all)
 			continue;
 		}
 		doom(VK_OBJECT_TYPE_BUFFER, shared.buffer);
-		doom_memory(shared.memory, shared.size);
+		doom_memory(shared.memory, shared.allocation_bytes, AllocationKind::ImportedBuffer);
 		doom_reference(shared.resource);
 	}
 	shared_buffers.resize(kept);
@@ -3953,7 +4014,7 @@ static void destroy_texture(const ModTexture *texture)
 	doom(VK_OBJECT_TYPE_IMAGE_VIEW, texture->view);
 	doom(VK_OBJECT_TYPE_IMAGE, texture->image);
 	if (texture->shared_memory) {
-		doom_memory(texture->shared_memory, texture->shared_bytes, true);
+		doom_memory(texture->shared_memory, texture->shared_bytes, AllocationKind::ImportedImage);
 		shared_textures--;
 		shared_texture_bytes -= texture->shared_bytes;
 	}
@@ -3974,7 +4035,7 @@ static void free_empty_image_blocks()
 			image_blocks[kept++] = block;
 			continue;
 		}
-		doom_memory(block->memory, block->size);
+		doom_memory(block->memory, block->size, AllocationKind::ImagePool);
 		delete block;
 	}
 	image_blocks.resize(kept);
@@ -3994,6 +4055,16 @@ void VkModsMemory(UINT64 *texture_bytes, UINT64 *buffer_bytes, UINT *shared_coun
 UINT64 VkModsSharedTextureBytes()
 {
 	return shared_texture_bytes;
+}
+
+bool VkModsHasTextureCopy(ShimResource *resource)
+{
+	auto found = mod_textures.find(resource);
+	if (found == mod_textures.end())
+		return false;
+	const ModTexture &texture = found->second;
+	return texture.block && texture.filled && texture.version == resource->version
+		&& !resource->write_pending && resource->deferred_writes.empty() && !uploads.contains(texture.image);
 }
 
 void VkModsTexturesMissed(UINT missed[5], UINT *of_game, UINT *unshared, UINT *shown_evicted, UINT *shown_stale, UINT *without_image)
@@ -4186,7 +4257,7 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 	const bool readable = dx12_check_merges >= 2;
 
 	// One layer, as the shader of the game samples it
-	if (!G->vk_share_textures || !handle_properties || !dx12_shim || resource->foreign || slot->dim != 1
+	if (!VkModsShareTextures() || !handle_properties || !dx12_shim || resource->foreign || slot->dim != 1
 	    || desc->DepthOrArraySize != 1 || !shared_format(format, readable))
 		return false;
 	if (FAILED(resource->resource->GetHeapProperties(&heap, &heap_flags)) || !(heap_flags & D3D12_HEAP_FLAG_SHARED))
@@ -4236,7 +4307,7 @@ static bool make_shared_image(ModTexture *texture, ShimResource *resource, const
 		}
 		if (!made) {
 			doom(VK_OBJECT_TYPE_IMAGE, image);
-			doom_memory(memory, memory ? needed.size : 0, true);
+			doom_memory(memory, needed.size, AllocationKind::ImportedImage);
 		}
 	}
 	// The memory is the resource's, which the handle was only the name of
@@ -4500,6 +4571,10 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 	if (queue_families.empty())
 		return texture_missed(TEXTURE_MISSED_NO_QUEUES);
 
+	if (texture_frame != mods_frame) {
+		texture_frame = mods_frame;
+		texture_frame_bytes = 0;
+	}
 	auto found = mod_textures.find(resource);
 	if (found != mod_textures.end()) {
 		texture = &found->second;
@@ -4527,6 +4602,10 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 			make = true;
 		}
 	} else {
+		// A reload can expose several GB at once. Do not allocate the whole
+		// second set of images before this frame can even start filling them.
+		if (!VkModsShareTextures() && texture_frame_bytes >= TEXTURE_BYTES_PER_FRAME)
+			return texture_missed(TEXTURE_MISSED_NOT_FILLED);
 		texture = &mod_textures[resource];
 		resource->mirrored = true;
 		make = true;
@@ -4560,10 +4639,6 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 
 	// The rest of what a mod has just had loaded is there some frames
 	// later, rather than all of it after one frame that takes that long
-	if (texture_frame != mods_frame) {
-		texture_frame = mods_frame;
-		texture_frame_bytes = 0;
-	}
 	copied = stats.textures_bytes;
 	desc = resource->resource->GetDesc();
 	if (texture_frame_bytes >= TEXTURE_BYTES_PER_FRAME || !fill_image(texture, resource, &desc))
@@ -4726,6 +4801,7 @@ static VkResult submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 valu
 
 struct ImageRead {
 	UINT64 id;
+	UINT64 allocation_bytes;
 	VkImage image;
 	uint32_t width, height;
 	VkBuffer buffer;
@@ -4760,7 +4836,7 @@ static void destroy_image_read(const ImageRead &read)
 	if (read.cmd)
 		api.FreeCommandBuffers(mods_device, read.pool, 1, &read.cmd);
 	doom(VK_OBJECT_TYPE_BUFFER, read.buffer);
-	doom_memory(read.memory, 0);
+	doom_memory(read.memory, read.allocation_bytes, AllocationKind::Readback);
 }
 
 UINT64 VkModsReadImage(ShimResource *resource, UINT64 version, UINT64 bytes, UINT64 zero_from, UINT64 zero_bytes, const char **why)
@@ -4810,11 +4886,12 @@ UINT64 VkModsReadImage(ShimResource *resource, UINT64 version, UINT64 bytes, UIN
 	if (!read.memory || api.MapMemory(mods_device, read.memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS
 	    || api.BindBufferMemory(mods_device, read.buffer, read.memory, 0) != VK_SUCCESS) {
 		doom(VK_OBJECT_TYPE_BUFFER, read.buffer);
-		doom_memory(read.memory, 0);
+		doom_memory(read.memory, needed.size, AllocationKind::Readback);
 		return 0;
 	}
 
 	read.id = ++image_read_ids;
+	read.allocation_bytes = needed.size;
 	read.image = found->second.image;
 	read.width = (uint32_t)resource->desc.Width;
 	read.height = resource->desc.Height;
@@ -5013,6 +5090,7 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 		api.GetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
 		api.GetPhysicalDeviceProperties(physical_device, &properties);
 		device_limits = properties.limits;
+		device_vendor = properties.vendorID;
 		null_descriptor = false;
 		mods_physical_device = physical_device;
 		mods_device_key = *(void**)device;
@@ -5072,7 +5150,7 @@ void VkModsForgetDevice(VkDevice device)
 		upload_pools.clear();
 		queue_families.clear();
 		for (ImageBlock *block : image_blocks) {
-			doom_memory(block->memory, block->size);
+			doom_memory(block->memory, block->size, AllocationKind::ImagePool);
 			delete block;
 		}
 		image_blocks.clear();
@@ -5081,7 +5159,7 @@ void VkModsForgetDevice(VkDevice device)
 			doom(VK_OBJECT_TYPE_BUFFER, transient.buffer);
 		transients.clear();
 		for (MirrorBlock *block : mirror_blocks) {
-			doom_memory(block->memory, block->size);
+			doom_memory(block->memory, block->size, AllocationKind::BufferPool);
 			delete block;
 		}
 		mirror_blocks.clear();
@@ -5089,6 +5167,7 @@ void VkModsForgetDevice(VkDevice device)
 		reset_frame_submission();
 		mods_device = NULL;
 		mods_device_key = NULL;
+		device_vendor = 0;
 		releases = Dx12DetachReleaseQueue();
 	}
 	Dx12ShimUnlock();
@@ -11066,6 +11145,15 @@ void VkModsConfigReloaded()
 {
 	if (!vk_mods_active)
 		return;
+
+	UINT64 retired_shared = 0;
+	for (const RetiredTexture &retired : retired_textures)
+		retired_shared += retired.texture.shared_bytes;
+	Dx12EventNote("Vulkan texture mode: %s (%s, vendor 0x%04x). At config load: %zu live images, "
+		"%zu pending retirement (%llu MiB imported), %zu pending uploads",
+		VkModsShareTextures() ? "import D3D12 images" : "pooled Vulkan copies",
+		G->vk_share_textures_set ? "explicit" : "automatic", device_vendor,
+		mod_textures.size(), retired_textures.size(), retired_shared >> 20, uploads.size());
 
 	// The sections the shaders were linked to are gone
 	linked_shaders = matched_shaders = 0;
