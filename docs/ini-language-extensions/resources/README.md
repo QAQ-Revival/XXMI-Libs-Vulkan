@@ -10,6 +10,7 @@
 * [Slot Indexing](slot-indexing.md) — dynamic slot indices and slot ranges
 * [Sampler States](sampler-states.md) — sampler state resources bound to `ps-s0` and the other sampler slots
 * [Stream Output](stream-output.md) — binding `so0`–`so3`, the bind flags they need, and what D3D11 does not report back
+* [Buffer Resizing](buffer-resizing.md) — buffer size override options, including vertex count and stride
 * [Video Textures](video-textures.md) — a video file played into a texture resource
 
 ## Direct3D 12 skinning
@@ -33,4 +34,3 @@ Use `position` for the position override and `blend` for the game's bone weights
 Sections without these settings can be inferred from their commands. A non-indexed draw at vertex zero that binds a file-backed buffer to `vb0` identifies a position candidate. A single-instance draw is also supported. The draw can use a replacement `vb2` buffer or reuse the original weights when they cover the draw's vertices. An output override in the same INI namespace can declare its byte capacity with `override_vertex_count` and `override_byte_stride`. The capacity must cover the draw at the game's output stride, and the hash must match the original skinned output description. Separate INIs can declare the same namespace.
 
 Overrides without commands can also identify the original skinned buffer by its Direct3D 11 stream-output description hash. Metadata such as `match_priority` can be present. The original index or UV buffer hash must match an applicable override. The DLL checks for a draw that uses both the scoped mesh's vertices and the replacement binding, including draws submitted by post commands. An active mesh remains eligible while its toggles change. The replacement can be bound through a resource reference or through `this` when the checked slot is the index or UV buffer. A UV slot expression is checked against the slot it resolves to. When the shader's command lists are known to omit checks for that slot, a single unconditional binding can also identify the mesh. A full index draw can rule out candidates with too few positions. Shared replacement directories and the amount of spare UV or output capacity can help resolve multiple matches. Use the explicit group and role settings for meshes that remain ambiguous.
-* [Buffer Resizing](buffer-resizing.md) — buffer size override options, including vertex count and stride

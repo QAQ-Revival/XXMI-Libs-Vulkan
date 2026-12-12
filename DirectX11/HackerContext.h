@@ -576,7 +576,7 @@ public:
 	// declare (CustomShader::buffer_srv_slots), which the current handles do not say.
 	const UINT64 *mCustomShaderSrvSlots[6] = {};
 	void NoteCommandListSrv(wchar_t shader_type, UINT slot, bool bound);
-	void GuardShaderResources(bool compute);
+	bool GuardShaderResources(bool compute);
 	void ForgetCommandListSrvs(int stage, UINT first, UINT count)
 	{
 		UINT64 *slots = mCommandListSrvSlots[stage];

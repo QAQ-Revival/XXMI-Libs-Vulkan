@@ -93,15 +93,32 @@ match_dhash = 56577a2d6a2759a8
 
 Each Filter is matched against the [initial texture snapshot](#capturing-the-initial-texture-snapshot), rather than against a texture installed by an earlier Filter-based assignment. This gives all assignments a consistent baseline, even when multiple Filters target the same slot.
 
-If multiple Filter assignments target the same slot, a later assignment can replace the binding when its Hamming distance is equal to or smaller than the best distance already accepted for that slot.
+When multiple Filter assignments target the same slot, a later assignment can replace the current match if it finds an **equally good or better match**. This prevents a weaker match from overwriting a stronger one without unnecessarily rejecting equally similar replacements.
+
+### Reusing a Filter for Consecutive Replacements
+
+The same Filter can be reused across consecutive replacement assignments. This is useful when separate custom draw calls (for example, INI-toggleable parts) need different replacement textures while targeting the same original texture.
+
+For example:
 
 ```ini
-ps-t[FilterDiffuse] = ref ResourceDiffuse
-ps-t[FilterDiffuse] = null
-ps-t[FilterDiffuse] = ref ResourceOtherDiffuse
+; Draw the first 1000 indices using ResourceDiffuseA.
+ps-t[FilterDiffuse] = ref ResourceDiffuseA
+drawindexed = 1000, 0, 0
+
+; Draw the next 1000 indices using ResourceDiffuseB and the same Filter.
+ps-t[FilterDiffuse] = ref ResourceDiffuseB
+drawindexed = 1000, 1000, 0
 ```
 
-`null` clears the matched slots. The next assignment can rebind those slots using the same filter and initial snapshot.
+Each assignment matches against the original texture stored in the [initial texture snapshot](#capturing-the-initial-texture-snapshot), rather than against a texture installed by a previous assignment.
+
+To prevent weaker matches from overriding better ones, the implementation tracks the best match accepted for each slot during the current draw. A replacement is applied only when both conditions are met:
+
+1. Its similarity ties the Filter's best match across all eligible slots for the current assignment.
+2. Its similarity is equal to or greater than the best similarity previously accepted for that slot.
+
+A subsequent assignment can therefore replace an earlier one with an equally good match, while a less similar match is still rejected.
 
 ### Capturing the Initial Texture Snapshot
 

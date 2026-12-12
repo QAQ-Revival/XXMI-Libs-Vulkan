@@ -2230,6 +2230,7 @@ static const DescType* process_texture_override(uint32_t hash,
 		const DescType *origDesc,
 		DescType *newDesc)
 {
+	CriticalSectionGuard(&G->resource_creation_overrides_lock);
 	TextureOverrideMatches matches;
 	TextureOverride *textureOverride = NULL;
 	const DescType* ret = origDesc;
