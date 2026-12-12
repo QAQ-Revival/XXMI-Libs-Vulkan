@@ -539,13 +539,12 @@ static VkResult VKAPI_CALL Hooked_vkBeginCommandBuffer(VkCommandBuffer cmd, cons
 
 	if (vk_dump_active)
 		VkDumpBeginCommands(cmd);
-	if (vk_mods_active)
-		VkModsBeginCommands(cmd);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
 		result = next_BeginCommandBuffer(cmd)(cmd, info);
 	}
 	if (vk_mods_active && result == VK_SUCCESS) {
+		VkModsBeginCommands(cmd);
 		VkDHashBegin(cmd);
 		VkModsCommandsBegun(cmd);
 	}
@@ -619,38 +618,48 @@ static void VKAPI_CALL Hooked_vkDestroyImage(VkDevice device, VkImage image, con
 static VkResult VKAPI_CALL Hooked_vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *cmds)
 {
 	VkResult result = next_AllocateCommandBuffers(device)(device, info, cmds);
-	if (vk_mods_active && result == VK_SUCCESS)
+	if (vk_mods_active && result == VK_SUCCESS) {
+		VkModsAllocatedCommands(info->commandPool, info->commandBufferCount, cmds);
 		VkDHashAllocated(info->commandPool, info->commandBufferCount, cmds);
+	}
 	return result;
 }
 
 static void VKAPI_CALL Hooked_vkFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds)
 {
-	if (vk_mods_active && count)
+	if (vk_mods_active && count) {
+		VkModsDiscardCommands(count, cmds);
 		VkDHashFree(pool, count, cmds);
+	}
 	next_FreeCommandBuffers(device)(device, pool, count, cmds);
 }
 
 static VkResult VKAPI_CALL Hooked_vkResetCommandBuffer(VkCommandBuffer cmd, VkCommandBufferResetFlags flags)
 {
 	VkResult result = next_ResetCommandBuffer(cmd)(cmd, flags);
-	if (vk_mods_active && result == VK_SUCCESS)
+	if (vk_mods_active && result == VK_SUCCESS) {
+		VkModsDiscardCommands(1, &cmd);
 		VkDHashBegin(cmd);
+	}
 	return result;
 }
 
 static VkResult VKAPI_CALL Hooked_vkResetCommandPool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
 {
 	VkResult result = next_ResetCommandPool(device)(device, pool, flags);
-	if (vk_mods_active && result == VK_SUCCESS)
+	if (vk_mods_active && result == VK_SUCCESS) {
+		VkModsDiscardPool(pool);
 		VkDHashResetPool(pool, false);
+	}
 	return result;
 }
 
 static void VKAPI_CALL Hooked_vkDestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks *allocator)
 {
-	if (vk_mods_active)
+	if (vk_mods_active && pool) {
+		VkModsDiscardPool(pool);
 		VkDHashResetPool(pool, true);
+	}
 	next_DestroyCommandPool(device)(device, pool, allocator);
 }
 
@@ -1299,7 +1308,11 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 		// For vk_perf.txt: why the thread may have to wait in place of the GPU
 		if (shown && !can_wait)
 			InterlockedIncrement64(count != 1 ? &dx12_perf.submit_many : &dx12_perf.submit_valued);
-		semaphore = VkModsBeforeSubmit(queue, can_wait ? &value : NULL, !!shown, needed);
+		semaphore = VkModsBeforeSubmit(queue, can_wait ? &value : NULL, !!shown, needed, result);
+		if (result != VK_SUCCESS) {
+			VkModsIndexWritesSubmitted(false);
+			return check_lost(queue, result);
+		}
 	}
 	const VkSubmitInfo *driver_submits = submits;
 	if (semaphore) {
@@ -1375,7 +1388,11 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	if (vk_mods_active) {
 		if (event.shown)
 			InterlockedIncrement64(&dx12_perf.submit2_unchained);
-		VkModsBeforeSubmit(queue, NULL, !!event.shown, needed);
+		VkModsBeforeSubmit(queue, NULL, !!event.shown, needed, result);
+		if (result != VK_SUCCESS) {
+			VkModsIndexWritesSubmitted(false);
+			return check_lost(queue, result);
+		}
 	}
 	if (vk_mods_active && G->track_texture_subresources)
 		submits = VkDHashSubmit2(queue, count, submits);

@@ -301,16 +301,21 @@ void Dx12ShimLock()
 // See dx12_shim_doomed
 bool dx12_shim_doomed;
 static std::vector<IUnknown*> doomed_references;
+static Dx12ReleaseQueue *release_queue;
 
 // With the lock held: lets go of a reference that was kept until the GPU was
 // done with the object. The last one destroys the object, in the driver, which
 // is left for when the lock has been let go of.
 static void release_kept(IUnknown *object)
 {
-	object->AddRef();
-	if (object->Release() > 1) {
-		object->Release();
-		return;
+	// Another thread can drop the other reference between a refcount probe
+	// and Release. With a worker, hand it the actual reference unconditionally.
+	if (!release_queue) {
+		object->AddRef();
+		if (object->Release() > 1) {
+			object->Release();
+			return;
+		}
 	}
 	doomed_references.push_back(object);
 	dx12_shim_doomed = true;
@@ -323,32 +328,110 @@ static void release_kept(IUnknown *object)
 static volatile LONG destroying_thread;
 static volatile ULONGLONG destroying_since;
 
-// Lets go of the lock, held once, and destroys what was left for then
-static void unlock_and_destroy()
+struct ReleaseBatch {
+	VkModsDoomed *vulkan;
+	std::vector<IUnknown*> references;
+};
+
+static ReleaseBatch take_releases()
+{
+	ReleaseBatch batch = { VkModsTakeDoomed() };
+	batch.references.swap(doomed_references);
+	dx12_shim_doomed = false;
+	return batch;
+}
+
+static void destroy_batch(const ReleaseBatch &batch)
 {
 	const LONG thread = (LONG)GetCurrentThreadId();
-	std::vector<IUnknown*> references;
-	VkModsDoomed *doomed = VkModsTakeDoomed();
-	UINT64 took;
-
-	references.swap(doomed_references);
-	dx12_shim_doomed = false;
-	LeaveCriticalSection(&shim_lock);
-
-	took = __rdtsc();
+	UINT64 took = __rdtsc();
 	destroying_since = GetTickCount64();
 	destroying_thread = thread;
-	VkModsDestroyDoomed(doomed);
-	for (IUnknown *object : references)
+	VkModsDestroyDoomed(batch.vulkan);
+	for (IUnknown *object : batch.references)
 		object->Release();
 	InterlockedCompareExchange(&destroying_thread, 0, thread);
 	took = __rdtsc() - took;
 
-	InterlockedAdd64(&dx12_perf.doomed_references, (LONG64)references.size());
+	InterlockedAdd64(&dx12_perf.doomed_references, (LONG64)batch.references.size());
 	InterlockedIncrement64(&dx12_perf.doomed_turns);
 	InterlockedAdd64(&dx12_perf.doomed_ticks, (LONG64)took);
 	for (LONG64 longest = dx12_perf.doomed_longest; (LONG64)took > longest; longest = dx12_perf.doomed_longest)
 		InterlockedCompareExchange64(&dx12_perf.doomed_longest, (LONG64)took, longest);
+}
+
+// Enqueue in retirement order, before releasing the shim lock. In particular
+// a later batch can free the memory of an image in an earlier one. Neither
+// lock is held by the worker during driver calls. One outstanding work item
+// also keeps a slow vkFreeMemory from tying up more and more pool threads.
+struct Dx12ReleaseQueue {
+	PTP_WORK work;
+	HMODULE module;
+	std::mutex lock;
+	std::deque<ReleaseBatch> batches;
+	bool scheduled = false;
+
+	void push(ReleaseBatch batch)
+	{
+		std::lock_guard guard(lock);
+		batches.push_back(std::move(batch));
+		if (!scheduled) {
+			scheduled = true;
+			SubmitThreadpoolWork(work);
+		}
+	}
+
+	static void CALLBACK run(PTP_CALLBACK_INSTANCE, void *context, PTP_WORK)
+	{
+		auto &queue = *static_cast<Dx12ReleaseQueue*>(context);
+		for (;;) {
+			ReleaseBatch batch;
+			{
+				std::lock_guard guard(queue.lock);
+				if (queue.batches.empty()) {
+					queue.scheduled = false;
+					return;
+				}
+				batch = std::move(queue.batches.front());
+				queue.batches.pop_front();
+			}
+			destroy_batch(batch);
+		}
+	}
+};
+
+bool Dx12StartReleaseQueue()
+{
+	auto *queue = new Dx12ReleaseQueue;
+	queue->work = CreateThreadpoolWork(Dx12ReleaseQueue::run, queue, NULL);
+	if (!queue->work || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+			(LPCWSTR)&Dx12ReleaseQueue::run, &queue->module)) {
+		if (queue->work)
+			CloseThreadpoolWork(queue->work);
+		delete queue;
+		return false;
+	}
+	release_queue = queue;
+	return true;
+}
+
+Dx12ReleaseQueue *Dx12DetachReleaseQueue()
+{
+	Dx12ReleaseQueue *queue = release_queue;
+	if (dx12_shim_doomed)
+		queue->push(take_releases());
+	release_queue = NULL;
+	return queue;
+}
+
+void Dx12DrainReleaseQueue(Dx12ReleaseQueue *queue)
+{
+	if (!queue)
+		return;
+	WaitForThreadpoolWorkCallbacks(queue->work, FALSE);
+	CloseThreadpoolWork(queue->work);
+	FreeLibrary(queue->module);
+	delete queue;
 }
 
 void Dx12ShimUnlock()
@@ -359,8 +442,14 @@ void Dx12ShimUnlock()
 		// See Dx12ShimDoing
 		dx12_shim_doing = NULL;
 		if (dx12_shim_doomed) {
-			unlock_and_destroy();
-			return;
+			ReleaseBatch batch = take_releases();
+			if (release_queue) {
+				release_queue->push(std::move(batch));
+			} else {
+				LeaveCriticalSection(&shim_lock);
+				destroy_batch(batch);
+				return;
+			}
 		}
 	}
 	LeaveCriticalSection(&shim_lock);
@@ -2481,7 +2570,7 @@ static bool stall_running(ULONGLONG kernel_ms, ULONGLONG user_ms, ULONGLONG wall
 
 // The threads that have the lock of the shim ([0]) and, if it is another, that
 // of the engine ([1]), and one that is neither and is destroying what was left
-// for when the lock of the shim was let go of ([2], see unlock_and_destroy),
+// for when the lock of the shim was let go of ([2], see destroy_batch),
 // opened where they are not the ones from before
 const int STALL_THREADS = 3;
 
@@ -3607,6 +3696,12 @@ ID3D12Fence* Dx12ShimFence(UINT64 *signalled)
 	if (signalled)
 		*signalled = fence_signalled;
 	return fence;
+}
+
+bool Dx12ShimEnsureSignal(UINT64 value)
+{
+	return last_shim_signal >= value ||
+		(value <= fence_signalled && SUCCEEDED(signal_shim_queue(fence_signalled)));
 }
 
 bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)

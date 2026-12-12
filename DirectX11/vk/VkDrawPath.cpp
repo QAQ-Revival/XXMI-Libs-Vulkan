@@ -103,7 +103,7 @@ static struct {
 	UINT64 shared_bytes;
 	// Of those, how often there was no memory for another shared buffer, and
 	// how often one was given out again early then
-	unsigned shared_over_budget, shared_tight;
+	unsigned shared_over_budget;
 	// What was looked at of the storage buffers of the game for a shader of
 	// a mod, and what of it the D3D12 device had to be given
 	UINT64 compared_bytes, uploaded_bytes, upload_ticks;
@@ -2302,10 +2302,9 @@ static bool budget_known;
 // the D3D12 device kept from that lock. So with the lock, what goes is only
 // taken out of use: out of what is kept here, with what is counted of it
 // settled, and onto this list in the order it is to be destroyed in. The
-// thread that lets go of the lock destroys it then (Dx12ShimUnlock). Nothing
-// here knows the objects by then, so no other thread uses or destroys them,
-// and the device is there for as long as that takes: VkModsForgetDevice waits
-// for the threads that are at it (doomed_gate). A command buffer is not left
+// presenting thread can itself be needed to make progress in the driver,
+// even without that lock. Dx12ShimUnlock hands the list to a worker and
+// VkModsForgetDevice drains it before the device goes. A command buffer is not left
 // for then: freeing one takes its pool to be used by nothing else meanwhile,
 // and the pools are used with the lock.
 struct Doomed {
@@ -2326,8 +2325,6 @@ struct VkModsDoomed {
 };
 
 static VkModsDoomed doomed;
-// Held shared from when a list is taken until all of it is destroyed
-static SRWLOCK doomed_gate = SRWLOCK_INIT;
 
 template <typename Handle>
 static void doom(VkObjectType type, Handle handle)
@@ -2372,7 +2369,6 @@ VkModsDoomed* VkModsTakeDoomed()
 	taken = new VkModsDoomed(std::move(doomed));
 	doomed.objects.clear();
 	doomed.references = doomed.bytes = doomed.shared_bytes = 0;
-	AcquireSRWLockShared(&doomed_gate);
 	return taken;
 }
 
@@ -2427,7 +2423,6 @@ void VkModsDestroyDoomed(VkModsDoomed *taken)
 				break;
 		}
 	}
-	ReleaseSRWLockShared(&doomed_gate);
 
 	InterlockedAdd64(&dx12_perf.doomed_objects, (LONG64)(taken->objects.size() - taken->references));
 	InterlockedAdd64(&dx12_perf.doomed_references, (LONG64)taken->references);
@@ -2582,19 +2577,16 @@ struct RetiredMirror {
 	UINT frame;
 };
 
-// Frames before this one gave out nothing for mods that a command buffer of
-// the game may still read, as far as the fences of VkModsSubmitted tell
+// Frames before this one have no outstanding recordings or GPU submissions.
+// Present count alone says nothing about completion on a different queue.
 static UINT done_frame;
 
-// What was given out for the draws of a frame is given out again once the GPU
-// is done with them, and anyway this many frames later: a command buffer the
-// game recorded and never handed to a queue holds done_frame back, as does
-// one handed to a queue again before it was done.
+// A cache retention policy, never a substitute for a completion fence.
 const UINT MIRROR_KEEP_FRAMES = 8;
 
 static bool reusable(UINT frame)
 {
-	return (int)(done_frame - frame) > 0 || mods_frame - frame > MIRROR_KEEP_FRAMES;
+	return (int)(done_frame - frame) > 0;
 }
 
 static std::vector<MirrorBlock*> mirror_blocks;
@@ -2901,7 +2893,7 @@ static void destroy_idle_transients()
 	size_t kept = 0;
 
 	for (const Transient &transient : transients) {
-		if (transient.size <= TRANSIENT_BYTES ? mods_frame - transient.frame <= BLOCK_KEEP_FRAMES : !reusable(transient.frame)) {
+		if (!reusable(transient.frame) || (transient.size <= TRANSIENT_BYTES && mods_frame - transient.frame <= BLOCK_KEEP_FRAMES)) {
 			transients[kept++] = transient;
 			continue;
 		}
@@ -2970,7 +2962,16 @@ static ULONGLONG readbacks_used;
 static bool readback_not_zeroed_refused;
 static std::vector<Transfer> transfers;
 // Read without the lock by the threads handing command buffers to a queue
-static volatile bool transfers_pending;
+static std::atomic<bool> transfers_pending;
+static UINT transfer_frame;
+
+static void mark_transfers_pending()
+{
+	if (!transfers_pending.load(std::memory_order_relaxed)) {
+		transfer_frame = mods_frame;
+		transfers_pending.store(true, std::memory_order_release);
+	}
+}
 
 // Where a list of the shim can copy to for it to be read here once the list
 // has been executed
@@ -3045,7 +3046,7 @@ static bool transfer_from_gpu(ShimResource *resource, UINT64 offset, UINT64 byte
 		return false;
 	Dx12ShimList()->CopyBufferRegion(readback->resource, start, resource->resource, offset, bytes);
 	transfers.push_back({ readback->data + start, dst, (size_t)bytes, Dx12ShimPendingFence() });
-	transfers_pending = true;
+	mark_transfers_pending();
 	return true;
 }
 
@@ -3089,10 +3090,8 @@ const VkDeviceSize SHARED_BYTES = 16 << 20;
 const UINT SHARED_KEEP_FRAMES = 600;
 // A buffer the D3D12 device makes while the process uses more of the memory of
 // the GPU than it is given is one the game's device faults on reading, which
-// loses the device: the picture stops. Instead of one more then, one is given
-// out again after this many frames rather than MIRROR_KEEP_FRAMES, which the
-// game should have drawn by; failing that, the bytes go by the CPU.
-const UINT SHARED_TIGHT_FRAMES = 3;
+// loses the device. When none is free the bytes go by the CPU. Rewriting a
+// busy buffer under budget pressure races reads by the Vulkan device.
 // Room left for what the game allocates meanwhile
 const VkDeviceSize SHARED_BUDGET_MARGIN = 64 << 20;
 
@@ -3258,15 +3257,6 @@ static SharedBuffer* shared_bytes(VkDeviceSize bytes, VkDeviceSize reach, VkDevi
 	if (!found && (over_budget_frame == frame || over_budget(max(reach, SHARED_BYTES) + SHARED_BUDGET_MARGIN))) {
 		over_budget_frame = frame;
 		stats.shared_over_budget++;
-		for (SharedBuffer &shared : shared_buffers) {
-			if (shared.frame != frame && frame - shared.frame > SHARED_TIGHT_FRAMES && reach <= shared.size) {
-				shared.frame = frame;
-				shared.used = bytes;
-				*offset = 0;
-				stats.shared_tight++;
-				return &shared;
-			}
-		}
 		return NULL;
 	}
 	if (!found) {
@@ -3311,7 +3301,7 @@ static bool share_from_gpu(ShimResource *resource, UINT64 offset, UINT64 bytes, 
 		*at + ShimAlign(bytes, 4) <= shared->size ? ShimAlign(bytes, 4) : VK_WHOLE_SIZE, Dx12ShimPendingFence() });
 	*buffer = shared->buffer;
 	copies_pending = true;
-	transfers_pending = true;
+	mark_transfers_pending();
 	stats.shared++;
 	stats.shared_bytes += bytes;
 	return true;
@@ -3322,7 +3312,7 @@ static void destroy_shared_buffers(bool all)
 	size_t kept = 0;
 
 	for (const SharedBuffer &shared : shared_buffers) {
-		if (!all && mods_frame - shared.frame <= SHARED_KEEP_FRAMES) {
+		if (!all && (mods_frame - shared.frame <= SHARED_KEEP_FRAMES || !reusable(shared.frame))) {
 			shared_buffers[kept++] = shared;
 			continue;
 		}
@@ -3333,7 +3323,7 @@ static void destroy_shared_buffers(bool all)
 	shared_buffers.resize(kept);
 }
 
-static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value);
+static VkResult submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value);
 
 // What the D3D12 device copies to a shared buffer has to be there before the
 // game's command buffers read it. Waiting for that here is a wait for the GPU
@@ -3408,7 +3398,7 @@ UINT64 VkModsChainedFence()
 }
 
 // With the lock of dx12/Bridge.h held
-static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
+static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value, VkResult &result)
 {
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	UINT64 start;
@@ -3429,15 +3419,28 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 		if (semaphore) {
 			Dx12ShimSubmit(shared_shown);
 			Dx12ShimFence(value);
-			chained_value = *value;
-			copies_pending = false;
-			stats.submits_chained++;
+			if (Dx12ShimEnsureSignal(*value)) {
+				chained_value = *value;
+				copies_pending = false;
+				stats.submits_chained++;
+			} else {
+				// Never enqueue an unfulfillable GPU wait. The CPU path
+				// below retries the signal and checks the device.
+				semaphore = VK_NULL_HANDLE;
+			}
 		}
 	}
 	if (dx12_shim && (!transfers.empty() || copies_pending)) {
 		ULONGLONG waited = GetTickCount64();
 
-		Dx12ShimSubmitAndWait(shared_shown);
+		HRESULT hr = Dx12ShimSubmitAndWait(shared_shown);
+		if (FAILED(hr)) {
+			// The GPU may still be writing the readback pages. Leave both
+			// the copies and the pages pending, including their offsets.
+			Dx12EventNote("*** Cannot finish Vulkan copies: D3D12 wait failed (0x%x)", hr);
+			result = VK_ERROR_UNKNOWN;
+			return VK_NULL_HANDLE;
+		}
 		waited = GetTickCount64() - waited;
 		// A GPU that has stopped, which a lost device follows
 		if (waited >= 500)
@@ -3457,18 +3460,22 @@ static VkSemaphore finish_transfers(VkQueue queue, UINT64 *value)
 			zero_fills.push_back(copy);
 	}
 	shared_copies.clear();
-	// The fence the game's submission was chained to does not order the
-	// fills, which go to a queue before it: copies of earlier submissions to
-	// the same buffers, chained for other queues, may still be running
-	if (semaphore && !zero_fills.empty())
-		Dx12ShimSubmitAndWait();
+	// submit_uploads waits on the same semaphore before the fills, including
+	// when the discarded submission followed copies on another queue.
 	transfers.clear();
 	copies_pending = false;
 	shared_shown = false;
 	for (Readback &readback : readbacks)
 		readback.used = 0;
-	submit_uploads(queue, semaphore, semaphore ? *value : 0);
-	transfers_pending = false;
+	result = submit_uploads(queue, semaphore, semaphore ? *value : 0);
+	if (result == VK_SUCCESS) {
+		transfers_pending = false;
+	} else {
+		// The upload still owns its staging space. Retry it, including its
+		// wait for D3D12, before letting any draw read the image.
+		copies_pending = true;
+		Dx12EventNote("*** Vulkan upload failed (%d), keeping it for the next submission", result);
+	}
 
 	stats.submits_waited += !semaphore;
 	stats.submit_ticks += ticks() - start;
@@ -3485,7 +3492,7 @@ static volatile UINT64 copies_reached;
 // With the lock of dx12/Bridge.h held: for command buffers recorded before
 // another submission had finish_transfers hand the copies they read to the
 // D3D12 device. The wait of that submission does not order them.
-static VkSemaphore wait_for_earlier_copies(UINT64 needed, UINT64 *value)
+static VkSemaphore wait_for_earlier_copies(UINT64 needed, UINT64 *value, VkResult &result)
 {
 	VkSemaphore semaphore;
 	UINT64 signalled;
@@ -3496,6 +3503,11 @@ static VkSemaphore wait_for_earlier_copies(UINT64 needed, UINT64 *value)
 		Dx12ShimSubmit();
 		Dx12ShimFence(&signalled);
 	}
+	if (!Dx12ShimEnsureSignal(min(needed, signalled))) {
+		Dx12EventNote("*** Cannot signal D3D12 fence for Vulkan copies, value %llu", needed);
+		result = VK_ERROR_UNKNOWN;
+		return VK_NULL_HANDLE;
+	}
 	if (value) {
 		semaphore = shim_semaphore(Dx12ShimFence(NULL));
 		if (semaphore) {
@@ -3505,16 +3517,19 @@ static VkSemaphore wait_for_earlier_copies(UINT64 needed, UINT64 *value)
 			return semaphore;
 		}
 	}
-	if (SUCCEEDED(Dx12ShimWait(needed, L"for copies a Vulkan submission reads")) && needed > copies_reached)
+	if (FAILED(Dx12ShimWait(needed, L"for copies a Vulkan submission reads")))
+		result = VK_ERROR_UNKNOWN;
+	else if (needed <= signalled && needed > copies_reached)
 		copies_reached = needed;
 	return VK_NULL_HANDLE;
 }
 
-VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 needed)
+VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 needed, VkResult &result)
 {
 	VkSemaphore semaphore;
 	UINT64 signalled;
 
+	result = VK_SUCCESS;
 	if (!transfers_pending && needed <= copies_reached)
 		return VK_NULL_HANDLE;
 	// Frame generation submits work of its own while the game records, to
@@ -3528,10 +3543,10 @@ VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 
 	Dx12ShimLock();
 	if (needed && dx12_shim && (Dx12ShimFence(&signalled), needed <= signalled))
 		stats.submits_after_copies++;
-	semaphore = finish_transfers(queue, value);
-	if (!semaphore && needed && dx12_shim) {
+	semaphore = finish_transfers(queue, value, result);
+	if (result == VK_SUCCESS && !semaphore && needed && dx12_shim) {
 		if (!Dx12ShimFenceReached(needed))
-			semaphore = wait_for_earlier_copies(needed, value);
+			semaphore = wait_for_earlier_copies(needed, value, result);
 		else if (needed > copies_reached)
 			copies_reached = needed;
 	}
@@ -3737,17 +3752,32 @@ struct Upload {
 	bool shared;
 };
 
-struct UploadCommands {
+struct Submission {
+	VkFence fence;
+	UINT first_frame;
+	// Only our own uploads have a command buffer to give back to a pool.
 	VkCommandPool pool;
 	VkCommandBuffer cmd;
-	UINT frame;
 };
+
+static std::vector<Submission> submissions;
+static std::vector<VkFence> spare_fences;
+
+static VkResult take_fence(VkFence *fence)
+{
+	if (spare_fences.empty()) {
+		VkFenceCreateInfo info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+		return api.CreateFence(mods_device, &info, NULL, fence);
+	}
+	*fence = spare_fences.back();
+	spare_fences.pop_back();
+	return VK_SUCCESS;
+}
 
 static std::vector<ImageBlock*> image_blocks;
 static std::unordered_map<ShimResource*, ModTexture> mod_textures;
 static std::vector<RetiredTexture> retired_textures;
 static std::unordered_map<VkImage, Upload> uploads;
-static std::vector<UploadCommands> upload_commands;
 static std::unordered_map<VkQueue, uint32_t> queue_families;
 static std::unordered_map<uint32_t, VkCommandPool> upload_pools;
 
@@ -3996,24 +4026,13 @@ static void destroy_retired_textures(bool all)
 	size_t kept = 0;
 
 	for (const RetiredTexture &retired : retired_textures) {
-		if (!all && mods_frame - retired.frame < MIRROR_KEEP_FRAMES + 4) {
+		if (!all && (mods_frame - retired.frame < MIRROR_KEEP_FRAMES + 4 || !reusable(retired.frame))) {
 			retired_textures[kept++] = retired;
 			continue;
 		}
 		destroy_texture(&retired.texture);
 	}
 	retired_textures.resize(kept);
-
-	kept = 0;
-	for (const UploadCommands &commands : upload_commands) {
-		if (!all && mods_frame - commands.frame < MIRROR_KEEP_FRAMES) {
-			upload_commands[kept++] = commands;
-			continue;
-		}
-		// With the lock, as its pool is used with it
-		api.FreeCommandBuffers(mods_device, commands.pool, 1, &commands.cmd);
-	}
-	upload_commands.resize(kept);
 }
 
 static bool make_image(ModTexture *texture, const D3D12_RESOURCE_DESC *desc, VkFormat format, const SpirvBinding *slot)
@@ -4271,7 +4290,7 @@ static VkImageView show_shared(ModTexture *texture, ShimResource *resource, cons
 	}
 	copies_pending = true;
 	shared_shown = true;
-	transfers_pending = true;
+	mark_transfers_pending();
 	texture->filled = true;
 	texture->version = resource->version;
 	if (dx12_merge_checks)
@@ -4345,7 +4364,7 @@ static bool fill_image_shared(Upload &upload, ShimResource *resource, const D3D1
 		start + ShimAlign(total, 4) <= shared->size ? ShimAlign(total, 4) : VK_WHOLE_SIZE, Dx12ShimPendingFence() });
 	upload.buffer = shared->buffer;
 	copies_pending = true;
-	transfers_pending = true;
+	mark_transfers_pending();
 	stats.textures_shared++;
 	return true;
 }
@@ -4444,7 +4463,7 @@ static bool fill_image(ModTexture *texture, ShimResource *resource, const D3D12_
 	}
 
 	queue_upload(texture, std::move(upload));
-	transfers_pending = true;
+	mark_transfers_pending();
 
 	texture->version = resource->version;
 	stats.textures_bytes += bytes;
@@ -4556,7 +4575,7 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 // With the lock of dx12/Bridge.h held, by the one using the queue. semaphore,
 // at value, is signalled once the copies of the shim to shared buffers the
 // uploads read from are done; none if they were waited for here.
-static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
+static VkResult submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 {
 	VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
 	VkCommandBufferAllocateInfo cmd_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
@@ -4566,43 +4585,42 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 	const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	VkCommandBuffer cmd;
 	VkCommandPool *pool;
+	VkFence fence = VK_NULL_HANDLE;
+	VkResult result;
 
 	if ((uploads.empty() && zero_fills.empty()) || !mods_device)
-		return;
+		return VK_SUCCESS;
 
 	auto family = queue_families.find(queue);
-	if (!dx12_shim || family == queue_families.end()) {
-		// Nothing can be done for them later either: the buffers they
-		// are in are given out again
-		uploads.clear();
-		zero_fills.clear();
-		return;
-	}
+	if (!dx12_shim || family == queue_families.end())
+		return VK_ERROR_INITIALIZATION_FAILED;
 
 	pool = &upload_pools[family->second];
 	pool_info.queueFamilyIndex = family->second;
 	cmd_info.commandBufferCount = 1;
 	cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	if ((!*pool && api.CreateCommandPool(mods_device, &pool_info, NULL, pool) != VK_SUCCESS)
-	    || (cmd_info.commandPool = *pool, api.AllocateCommandBuffers(mods_device, &cmd_info, &cmd) != VK_SUCCESS)) {
-		uploads.clear();
-		zero_fills.clear();
-		return;
+	if (!*pool) {
+		VkCommandPool created;
+		result = api.CreateCommandPool(mods_device, &pool_info, NULL, &created);
+		if (result != VK_SUCCESS)
+			return result;
+		*pool = created;
 	}
-	upload_commands.push_back({ *pool, cmd, mods_frame });
-
-	if (api.BeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
-		uploads.clear();
-		zero_fills.clear();
-		return;
+	cmd_info.commandPool = *pool;
+	result = api.AllocateCommandBuffers(mods_device, &cmd_info, &cmd);
+	if (result != VK_SUCCESS)
+		return result;
+	result = api.BeginCommandBuffer(cmd, &begin);
+	if (result != VK_SUCCESS) {
+		api.FreeCommandBuffers(mods_device, *pool, 1, &cmd);
+		return result;
 	}
 	if (!zero_fills.empty()) {
 		VkMemoryBarrier barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 
 		for (const SharedCopy &fill : zero_fills)
 			api.CmdFillBuffer(cmd, fill.buffer, fill.at, fill.fill_bytes, 0);
-		zero_fills.clear();
 		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
 		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
@@ -4669,10 +4687,6 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 				0, NULL, 0, NULL, (uint32_t)barriers.size(), barriers.data());
 		}
 	}
-	uploads.clear();
-	if (api.EndCommandBuffer(cmd) != VK_SUCCESS)
-		return;
-
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers = &cmd;
 	if (semaphore) {
@@ -4683,8 +4697,23 @@ static void submit_uploads(VkQueue queue, VkSemaphore semaphore, UINT64 value)
 		submit.pWaitSemaphores = &semaphore;
 		submit.pWaitDstStageMask = &wait_stage;
 	}
-	api.QueueSubmit(queue, 1, VkGpuTimingSubmit(queue, 1, &submit, semaphore != VK_NULL_HANDLE,
-		semaphore && !Dx12ShimFenceReached(value), true), VK_NULL_HANDLE);
+	result = api.EndCommandBuffer(cmd);
+	if (result == VK_SUCCESS)
+		result = take_fence(&fence);
+	if (result == VK_SUCCESS) {
+		result = api.QueueSubmit(queue, 1, VkGpuTimingSubmit(queue, 1, &submit, semaphore != VK_NULL_HANDLE,
+			semaphore && !Dx12ShimFenceReached(value), true), fence);
+		if (result != VK_SUCCESS)
+			doom(VK_OBJECT_TYPE_FENCE, fence);
+	}
+	if (result != VK_SUCCESS) {
+		api.FreeCommandBuffers(mods_device, *pool, 1, &cmd);
+		return result;
+	}
+	submissions.push_back({ fence, transfer_frame, *pool, cmd });
+	uploads.clear();
+	zero_fills.clear();
+	return VK_SUCCESS;
 }
 
 // -----------------------------------------------------------------------------
@@ -4975,6 +5004,11 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 	if (!mods_device) {
 		VkPhysicalDeviceProperties properties;
 
+		if (!Dx12StartReleaseQueue()) {
+			Dx12ShimUnlock();
+			Dx12EventNote("*** Could not start the Vulkan release worker, mods cannot draw");
+			return;
+		}
 		api = *functions;
 		api.GetPhysicalDeviceMemoryProperties(physical_device, &memory_properties);
 		api.GetPhysicalDeviceProperties(physical_device, &properties);
@@ -4996,6 +5030,7 @@ static void forget_device_descriptors(VkDevice device);
 
 void VkModsForgetDevice(VkDevice device)
 {
+	Dx12ReleaseQueue *releases = NULL;
 	// Before the lock of dx12/Bridge.h, as VkModsRetirePipelineObject
 	AcquireSRWLockExclusive(&vk_variant_build_lock);
 	Dx12ShimLock();
@@ -5019,6 +5054,8 @@ void VkModsForgetDevice(VkDevice device)
 		// What is still to be copied would be copied to memory that goes
 		transfers.clear();
 		uploads.clear();
+		shared_copies.clear();
+		zero_fills.clear();
 		transfers_pending = false;
 		for (auto &texture : mod_textures) {
 			texture.first->mirrored = false;
@@ -5052,13 +5089,11 @@ void VkModsForgetDevice(VkDevice device)
 		reset_frame_submission();
 		mods_device = NULL;
 		mods_device_key = NULL;
+		releases = Dx12DetachReleaseQueue();
 	}
-	// Which destroys what was left above, before the device goes
 	Dx12ShimUnlock();
-	// As whatever other thread is at what it took before has to have
-	AcquireSRWLockExclusive(&doomed_gate);
-	ReleaseSRWLockExclusive(&doomed_gate);
 	ReleaseSRWLockExclusive(&vk_variant_build_lock);
+	Dx12DrainReleaseQueue(releases);
 	forget_device_descriptors(device);
 }
 
@@ -5938,6 +5973,7 @@ void VkModsCopyImage(VkImage src, VkImage dst, uint32_t count, const VkImageCopy
 // What is set on a command buffer
 
 struct CmdState {
+	VkCommandPool pool;
 	Pipeline *pipeline;
 	VkBuffer ib;
 	VkDeviceSize ib_offset;
@@ -5966,11 +6002,8 @@ struct CmdState {
 	// it is executed, which is of first_frame or later. See VkModsSubmitted.
 	UINT first_frame;
 	bool has_mods;
+	// A recording that has not yet been handed off to a submission fence.
 	bool pending;
-	// Handed to a queue again before the GPU was known to be done with it
-	bool resubmitted;
-	// Of the fence after the submission it was last in, none before that
-	UINT64 serial;
 	// In the order recorded, those of the secondaries it executes included.
 	// Made once and kept by the handle: the state is copied for every scope.
 	std::vector<IndexWrite> *index_writes;
@@ -6012,19 +6045,26 @@ static CmdState* cmd_state(VkCommandBuffer cmd)
 
 static void forget_pending(CmdState *state);
 
+void VkModsAllocatedCommands(VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds)
+{
+	for (uint32_t i = 0; i < count; i++)
+		cmd_state(cmds[i])->pool = pool;
+}
+
 void VkModsBeginCommands(VkCommandBuffer cmd)
 {
 	CmdState *state = cmd_state(cmd);
+	VkCommandPool pool = state->pool;
 	std::vector<IndexWrite> *index_writes = state->index_writes;
 
-	// Which the game may only do once the GPU is done with it. pending is
-	// only set on this thread, while it records.
+	// A recording may be discarded without ever being submitted.
 	if (state->pending) {
 		Dx12ShimLock();
 		forget_pending(state);
 		Dx12ShimUnlock();
 	}
 	*state = {};
+	state->pool = pool;
 	// What was recorded before and never submitted is not written
 	if (index_writes)
 		index_writes->clear();
@@ -6200,30 +6240,18 @@ bool VkModsFrameSubmitted(VkQueue queue, unsigned draws, bool signals, bool show
 // Nothing of the game says when a command buffer has been executed. A fence of
 // ours handed to the queue right after a submission with draws of mods does:
 // its signal waits for everything submitted to the queue before it. A command
-// buffer is pending from the first draw of it the engine is shown until the
-// fence after the last submission it was in has been signalled, or until it
-// is recorded again, which the game may only do once the GPU is done with it.
-// All with the lock of dx12/Bridge.h held.
+// buffer protects its resources while recording. Each submission then owns
+// its own interval, even if the same commands are submitted to two queues
+// that finish in the opposite order. All with the shim lock held.
 
-struct Submission {
-	VkFence fence;
-	UINT64 serial;
-	bool done;
-};
-
-// By serial
-static std::vector<Submission> submissions;
-static std::vector<VkFence> spare_fences;
+// If adding a fence failed, the next one on that queue covers the gap.
+static std::unordered_map<VkQueue, UINT> unfenced;
 static UINT64 last_serial;
 static std::vector<CmdState*> pending_cmds;
 
-static bool serial_done(UINT64 serial)
+static UINT earlier_frame(UINT a, UINT b)
 {
-	auto found = std::lower_bound(submissions.begin(), submissions.end(), serial,
-		[](const Submission &submission, UINT64 value) { return submission.serial < value; });
-
-	// One is let go of once it is done
-	return found == submissions.end() || found->serial != serial || found->done;
+	return (int)(a - b) < 0 ? a : b;
 }
 
 static void forget_pending(CmdState *state)
@@ -6237,6 +6265,30 @@ static void forget_pending(CmdState *state)
 	state->pending = false;
 }
 
+void VkModsDiscardCommands(uint32_t count, const VkCommandBuffer *cmds)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		CmdState *state = known_cmd_state(cmds[i]);
+		if (state && state->pending) {
+			Dx12ShimLock();
+			forget_pending(state);
+			Dx12ShimUnlock();
+		}
+	}
+}
+
+void VkModsDiscardPool(VkCommandPool pool)
+{
+	Dx12ShimLock();
+	std::erase_if(pending_cmds, [pool](CmdState *state) {
+		if (state->pool != pool)
+			return false;
+		state->pending = false;
+		return true;
+	});
+	Dx12ShimUnlock();
+}
+
 static void make_pending(CmdState *state, UINT first_frame)
 {
 	if (!state->has_mods || (int)(state->first_frame - first_frame) > 0)
@@ -6244,8 +6296,6 @@ static void make_pending(CmdState *state, UINT first_frame)
 	state->has_mods = true;
 	if (!state->pending) {
 		state->pending = true;
-		state->resubmitted = false;
-		state->serial = 0;
 		pending_cmds.push_back(state);
 	}
 }
@@ -6258,27 +6308,31 @@ static bool update_done_frame()
 
 	if (!mods_device)
 		return false;
-	for (Submission &submission : submissions) {
-		if (!submission.done)
-			submission.done = api.GetFenceStatus(mods_device, submission.fence) != VK_NOT_READY;
-	}
-	for (CmdState *state : pending_cmds) {
-		if (state->serial && !state->resubmitted && serial_done(state->serial)) {
-			state->pending = false;
+	if (transfers_pending)
+		oldest = earlier_frame(oldest, transfer_frame);
+	for (CmdState *state : pending_cmds)
+		oldest = earlier_frame(oldest, state->first_frame);
+	for (const auto &entry : unfenced)
+		oldest = earlier_frame(oldest, entry.second);
+	for (const Submission &submission : submissions) {
+		VkResult status = api.GetFenceStatus(mods_device, submission.fence);
+		if (status != VK_SUCCESS) {
+			static bool warned;
+			if (status != VK_NOT_READY && !warned) {
+				Dx12EventNote("*** Vulkan fence status failed (%d), retaining pending resources", status);
+				warned = true;
+			}
+			if (status == VK_ERROR_DEVICE_LOST) {
+				device_lost = true;
+				draw_path_active = false;
+			}
+			oldest = earlier_frame(oldest, submission.first_frame);
+			submissions[kept++] = submission;
 			continue;
 		}
-		pending_cmds[kept++] = state;
-		if ((int)(oldest - state->first_frame) > 0)
-			oldest = state->first_frame;
-	}
-	pending_cmds.resize(kept);
-
-	// No command buffer left goes by those that are done
-	kept = 0;
-	for (const Submission &submission : submissions) {
-		if (!submission.done)
-			submissions[kept++] = submission;
-		else if (api.ResetFences(mods_device, 1, &submission.fence) == VK_SUCCESS)
+		if (submission.cmd)
+			api.FreeCommandBuffers(mods_device, submission.pool, 1, &submission.cmd);
+		if (api.ResetFences(mods_device, 1, &submission.fence) == VK_SUCCESS)
 			spare_fences.push_back(submission.fence);
 		else
 			doom(VK_OBJECT_TYPE_FENCE, submission.fence);
@@ -6294,6 +6348,7 @@ static void destroy_fences()
 	for (const Submission &submission : submissions)
 		doom(VK_OBJECT_TYPE_FENCE, submission.fence);
 	submissions.clear();
+	unfenced.clear();
 	for (VkFence fence : spare_fences)
 		doom(VK_OBJECT_TYPE_FENCE, fence);
 	spare_fences.clear();
@@ -6306,9 +6361,7 @@ static void destroy_fences()
 void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 {
 	static thread_local std::vector<CmdState*> states;
-	VkFenceCreateInfo info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-	VkFence fence = VK_NULL_HANDLE;
-	size_t i, kept = 0;
+	size_t i;
 
 	states.clear();
 	for (i = 0; i < count; i++) {
@@ -6325,35 +6378,32 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 		Dx12ShimUnlock();
 		return;
 	}
+	UINT first = mods_frame;
 	for (CmdState *state : states) {
+		first = earlier_frame(first, state->first_frame);
 		if (state->pending)
-			states[kept++] = state;
+			forget_pending(state);
 	}
-	states.resize(kept);
-	if (states.empty()) {
-		Dx12ShimUnlock();
-		return;
+	auto gap = unfenced.find(queue);
+	if (gap != unfenced.end())
+		first = earlier_frame(first, gap->second);
+	VkFence fence;
+	VkResult result = take_fence(&fence);
+	if (result == VK_SUCCESS) {
+		result = api.QueueSubmit(queue, 0, NULL, fence);
+		if (result != VK_SUCCESS)
+			doom(VK_OBJECT_TYPE_FENCE, fence);
 	}
-
-	if (!spare_fences.empty()) {
-		fence = spare_fences.back();
-		spare_fences.pop_back();
-	} else if (api.CreateFence(mods_device, &info, NULL, &fence) != VK_SUCCESS) {
-		fence = VK_NULL_HANDLE;
-	}
-	if (!fence || api.QueueSubmit(queue, 0, NULL, fence) != VK_SUCCESS) {
-		doom(VK_OBJECT_TYPE_FENCE, fence);
-		// Left to MIRROR_KEEP_FRAMES, and to being recorded again
-		for (CmdState *state : states)
-			state->resubmitted = true;
+	if (result != VK_SUCCESS) {
 		stats.fences_failed++;
+		if (gap == unfenced.end())
+			Dx12EventNote("*** A Vulkan submission could not be fenced (%d). Keeping its resources until another fence on this queue", result);
+		unfenced[queue] = first;
 	} else {
-		submissions.push_back({ fence, ++last_serial, false });
-		for (CmdState *state : states) {
-			if (state->serial && !serial_done(state->serial))
-				state->resubmitted = true;
-			state->serial = last_serial;
-		}
+		if (gap != unfenced.end())
+			unfenced.erase(gap);
+		submissions.push_back({ fence, first });
+		last_serial++;
 	}
 	Dx12ShimUnlock();
 }
@@ -6695,7 +6745,7 @@ static void release_unused_mod_sets()
 	UINT frame = mods_frame;
 
 	for (auto i = mod_sets.begin(); i != mod_sets.end();) {
-		if (frame - i->second.used_frame <= MIRROR_KEEP_FRAMES) {
+		if (frame - i->second.used_frame <= MIRROR_KEEP_FRAMES || !reusable(i->second.used_frame)) {
 			++i;
 			continue;
 		}
@@ -10210,7 +10260,8 @@ static void release_patch_sets(VkBuffer gone)
 	UINT frame = mods_frame;
 
 	for (auto i = patch_sets.begin(); i != patch_sets.end();) {
-		if (gone ? std::get<0>(i->first) != gone : frame - i->second.used_frame <= MIRROR_KEEP_FRAMES) {
+		if (gone ? std::get<0>(i->first) != gone :
+				frame - i->second.used_frame <= MIRROR_KEEP_FRAMES || !reusable(i->second.used_frame)) {
 			++i;
 			continue;
 		}
@@ -11073,12 +11124,12 @@ static void report()
 		"had changed and went to the D3D12 device, %.2f ms per frame (read %u times by threads of their own, waited for %.2f ms per frame). Buffers of mods for the shaders of the game: %u brought over "
 		"(%llu KB), %u of them from the GPU (%u without leaving it, %llu KB), which %u submissions of the game waited %.2f ms per "
 		"frame for and %u had the GPU wait for; %u descriptor sets made, %Iu held, %llu MB of buffers for them and %llu MB shared with the D3D12 device "
-		"(%u times out of the memory budget for more, given out again early %u of them)\n",
+		"(%u times out of the memory budget for more)\n",
 		stats.views_shown, stats.views_missing, stats.compared_bytes >> 10, stats.uploaded_bytes >> 10, stats.upload_ticks * per_frame,
 		stats.refreshed_apart, stats.refresh_wait_ticks * per_frame,
 		stats.brought, stats.brought_bytes >> 10, stats.brought_from_gpu, stats.shared, stats.shared_bytes >> 10,
 		stats.submits_waited, stats.submit_ticks * per_frame, stats.submits_chained, stats.sets_made, mod_sets.size(),
-		held >> 20, held_shared >> 20, stats.shared_over_budget, stats.shared_tight);
+		held >> 20, held_shared >> 20, stats.shared_over_budget);
 	VkDumpNote("  Submissions reading copies handed to the D3D12 device before them: %u, %u of them waited for the copies\n",
 		stats.submits_after_copies, stats.submits_rewaited);
 	VkDumpNote("  Of the time in the engine, per frame: %.2f ms telling it what the game has bound, %.2f ms bringing what the mods "
@@ -11232,11 +11283,14 @@ void VkModsPresent(VkQueue queue)
 	// pictures to each, with the lock held, which the threads recording the
 	// draws then waited for in turn.
 	if (frame_ended) {
-		finish_transfers(queue, NULL);
+		VkResult result = VK_SUCCESS;
+		finish_transfers(queue, NULL, result);
 		// With no copy to them pending
-		release_idle_readbacks();
-		if (!image_reads.empty())
-			submit_image_reads(queue);
+		if (result == VK_SUCCESS) {
+			release_idle_readbacks();
+			if (!image_reads.empty())
+				submit_image_reads(queue);
+		}
 	}
 	if (frame_ended) {
 		if (frames_by_submission) {

@@ -6,7 +6,7 @@
 # with share_duplicate_resources = 0 nothing else keeps what was let go of. (With a second for both the
 # look and the time unused, what is drawn with is let go of at every look as well, and read again by
 # the next draw: the more is made and destroyed.) What the game's device had of a texture let go of is
-# destroyed some frames later, by the thread that lets go of the lock of the DLL after it has (the
+# destroyed by the release worker once its submission fences have signalled and its cache expires (the
 # line "Destroyed once the lock was let go of" of vk_perf.txt).
 # Each run is CHURN_SECONDS long (default 40) and at least 3000 frames. It has to end with the picture a
 # short run ends with, which is not that of a run without the DLL; vk_perf.txt has to count unused

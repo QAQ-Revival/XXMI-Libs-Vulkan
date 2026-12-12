@@ -155,8 +155,8 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 void VkModsForgetDevice(VkDevice device);
 // What was taken out of use with the lock of dx12/Bridge.h held and is to be
 // destroyed without it (dx12_shim_doomed), for Dx12ShimUnlock: taken with the
-// lock, NULL if there is nothing, and destroyed once the lock is let go of, by
-// the same thread
+// lock, NULL if there is nothing. The release worker owns the batch until
+// it has destroyed every object.
 struct VkModsDoomed;
 VkModsDoomed* VkModsTakeDoomed();
 void VkModsDestroyDoomed(VkModsDoomed *taken);
@@ -252,6 +252,9 @@ void VkModsMemoryFreed(VkDeviceMemory memory);
 // memory, and here while it is mapped to read what the game let go of
 SRWLOCK* VkModsMapLock(VkDeviceMemory memory);
 
+void VkModsAllocatedCommands(VkCommandPool pool, uint32_t count, const VkCommandBuffer *cmds);
+void VkModsDiscardCommands(uint32_t count, const VkCommandBuffer *cmds);
+void VkModsDiscardPool(VkCommandPool pool);
 void VkModsBeginCommands(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
@@ -293,7 +296,7 @@ void VkModsBindShaders(VkCommandBuffer cmd, uint32_t count, const VkShaderStageF
 // shown is whether any of the command buffers has draws the engine was shown,
 // see VkModsCommandsShown: no other submission is one to wait. needed is the
 // highest shim_fence VkModsCommandsShown gave for them.
-VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 needed);
+VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 needed, VkResult &result);
 // The value of the last such fence a submission was made to wait for, 0 before
 // any. From any thread, without a lock: for a note of where things stand.
 UINT64 VkModsChainedFence();

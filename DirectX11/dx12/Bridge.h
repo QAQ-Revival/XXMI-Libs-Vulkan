@@ -128,12 +128,20 @@ bool Dx12ShimLockHeld();
 // game stopped for good that way: vkFreeMemory of the memory of a texture of a
 // mod never came back from D3DKMTDestroyAllocation2, called at a present of
 // the game's device with the lock held. So with the lock, what is to go is
-// only taken out of use and left on a list, and this is set: Dx12ShimUnlock
-// then has the thread that lets go of the lock destroy it, once it has let go.
+// only taken out of use and left on a list, and this is set. A Vulkan game
+// also needs the presenting thread itself free to hand the next picture to
+// the driver, so Dx12ShimUnlock hands those batches to a single worker.
 // What vk/VkDrawPath.cpp leaves is on a list of its own (VkModsTakeDoomed),
 // the last references to objects of the D3D12 device that were kept until the
 // GPU was done with them (Dx12ShimDeferRelease) on one here.
 extern bool dx12_shim_doomed;
+
+// One worker per Vulkan device. Start and detach under the shim lock.
+// Drain after dropping the shim and variant locks, before vkDestroyDevice.
+struct Dx12ReleaseQueue;
+bool Dx12StartReleaseQueue();
+Dx12ReleaseQueue *Dx12DetachReleaseQueue();
+void Dx12DrainReleaseQueue(Dx12ReleaseQueue *queue);
 
 // What the thread that holds the lock is at where it may wait for long, and
 // since when by GetTickCount64: for the lines vk_events.txt gets once nothing
@@ -230,6 +238,8 @@ HRESULT Dx12ShimWait(UINT64 value, const wchar_t *what);
 // The fence the queue signals after what was submitted, and the last value it
 // was told to. Shared where supported, for a Vulkan device to wait for.
 ID3D12Fence* Dx12ShimFence(UINT64 *signalled);
+// Before giving another device a GPU wait, check that Signal succeeded.
+bool Dx12ShimEnsureSignal(UINT64 value);
 // Dx12ShimSubmit for a caller without the lock, which is only taken if there
 // is anything to submit: the queue proxy, before it hands lists to the queue
 void Dx12ShimFlush();
