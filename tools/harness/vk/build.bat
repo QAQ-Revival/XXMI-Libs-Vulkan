@@ -1,9 +1,6 @@
 @echo off
-rem The standalone harness also builds with the VS 2022 x64 developer prompt.
 setlocal
-set "cppstd=/std:c++23"
-if "%VSCMD_ARG_TGT_ARCH%"=="x64" if "%VCToolsVersion:~0,5%"=="14.44" set "cppstd=/std:c++latest"
-if "%cppstd%"=="/std:c++23" call "%~dp0..\common\msvc.bat" || exit /b 1
+call "%~dp0msvc.bat" || exit /b 1
 cd /d "%~dp0"
 if not exist bin mkdir bin
 if not defined VULKAN_SDK (
@@ -25,4 +22,4 @@ set "glslang=%VULKAN_SDK%\Bin\glslangValidator.exe"
 "%glslang%" -V -S vert -o bin\modular_cbsize_vs.spv modular_cbsize.vert >nul || exit /b 1
 "%glslang%" -V -S frag -o bin\uniform_ps.spv uniform.frag >nul || exit /b 1
 for %%s in (main_v2 main_v4 shadow_v2 material dither_v2) do "%glslang%" -V -S frag -o bin\rabbitfx_%%s.spv rabbitfx\%%s.frag >nul || exit /b 1
-cl /nologo %cppstd% /Zc:__cplusplus /O2 /EHsc /W3 /Zi /I..\..\..\Vulkan-Headers\include /Fe:bin\harness.exe /Fo:bin\ /Fd:bin\harness.pdb harness.cpp user32.lib
+cl /nologo %vk_cppstd% /Zc:__cplusplus /O2 /EHsc /W3 /Zi /I..\..\..\Vulkan-Headers\include /Fe:bin\harness.exe /Fo:bin\ /Fd:bin\harness.pdb harness.cpp user32.lib

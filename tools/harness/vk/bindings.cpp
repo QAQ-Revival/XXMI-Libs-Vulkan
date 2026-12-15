@@ -52,6 +52,7 @@ struct Scope {
 static Scope *scope;
 enum { TIMED_ANSWERS, TIMED_PARTS };
 static struct { unsigned textures_shown = 0; UINT64 part_ticks[TIMED_PARTS] = {}; } stats;
+static struct { UINT64 timed[TIMED_PARTS] = {}, timed_count[TIMED_PARTS] = {}; } dx12_perf;
 static struct { bool vk_dump_hashes = false, track_texture_subresources = false; } settings;
 static auto *G = &settings;
 static UINT64 fixture_ticks = 1;
@@ -171,6 +172,7 @@ struct ShimState { ShimStageState stages[DX12_STAGE_COUNT]; };
 struct ShimContext {
 	ShimState *mState;
 	bool mChanged = false;
+	bool mGraphicsChanged = false;
 	ID3D11ShaderResourceView *output = nullptr;
 	bool IsOutput(const ID3D11ShaderResourceView *view) const { return view == output; }
 	void SetShaderResources(Dx12ShaderStage, UINT, UINT, ID3D11ShaderResourceView *const *);
@@ -237,26 +239,31 @@ static void check_srv_writes(ID3D11ShaderResourceView *game_view, bool check_cha
 	context.SetShaderResources(stage, 0, 1, nullptr);
 	context.GetShaderResources(stage, 0, 1, &view);
 	require(!view, "explicit null must hide the inherited view");
-	require(!check_changes || context.mChanged, "explicitly clearing an inherited slot must mark the scope changed");
+	require(!check_changes || (context.mChanged && context.mGraphicsChanged), "clearing an inherited pixel slot must mark graphics bindings changed");
 
-	context.mChanged = false;
+	context.mChanged = context.mGraphicsChanged = false;
 	context.SetShaderResources(stage, 0, 1, nullptr);
-	require(!check_changes || !context.mChanged, "repeated explicit null must not trigger a scope reset");
+	require(!check_changes || (!context.mChanged && !context.mGraphicsChanged), "repeated explicit null must not trigger a scope reset");
 
 	view = &replacement;
 	context.SetShaderResources(stage, 0, 1, &view);
 	require(replacement.refs == 2, "new binding holds a reference");
 	require(!check_changes || context.mChanged, "a new binding must mark the scope changed");
-	context.mChanged = false;
+	context.mChanged = context.mGraphicsChanged = false;
 	context.SetShaderResources(stage, 0, 1, &view);
 	require(replacement.refs == 2, "rebinding the same view must preserve the reference count");
-	require(!check_changes || !context.mChanged, "the same view must not trigger a scope reset");
+	require(!check_changes || (!context.mChanged && !context.mGraphicsChanged), "the same view must not trigger a scope reset");
 
 	context.output = &replacement;
 	context.SetShaderResources(stage, 0, 1, &view);
 	context.GetShaderResources(stage, 0, 1, &view);
 	require(!view && replacement.refs == 1, "output conflict must still clear the binding");
 	require(!check_changes || context.mChanged, "clearing a conflicting binding must mark the scope changed");
+
+	context.mChanged = context.mGraphicsChanged = false;
+	context.SetShaderResources(DX12_STAGE_CS, 0, 1, nullptr);
+	require(!check_changes || (context.mChanged && !context.mGraphicsChanged),
+		"a compute-only change must not request a replacement graphics draw");
 }
 
 int main(int argc, char **argv)
