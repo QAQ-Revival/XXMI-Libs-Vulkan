@@ -2,6 +2,10 @@
 
 #include "ShimObjects.h"
 
+bool ShimAnalyzeElementwiseCompute(const ShimShader &shader, std::vector<UINT> &param_rows);
+HRESULT ShimCreateBuffer(const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *data, ID3D11Buffer **out,
+		bool prefer_mapped);
+
 // The D3D11 device the engine creates its objects on. There is one, and it
 // lives as long as the process.
 class ShimDevice final : public ID3D11Device1
@@ -21,10 +25,14 @@ public:
 // write that covers byte_width has a rename for it skip copying the old
 // contents.
 bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UINT64 size, bool allow_defer = true);
+class FileContents;
+bool ShimUploadFile(ShimResource *resource, const FileContents &file, size_t offset, size_t bytes);
 // Gives a buffer that only had its contents in CPU memory a resource with
 // those contents, for the GPU to write to
 bool ShimBufferToGpu(ShimResource *resource);
 bool ShimUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size);
+void ShimCopyTextureRows(BYTE *dst, SIZE_T dst_pitch, const BYTE *src, SIZE_T src_pitch, SIZE_T src_slice_pitch,
+		SIZE_T row_size, UINT rows, UINT depth);
 bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *data, UINT row_pitch, UINT slice_pitch,
 		bool allow_defer = true);
 // How subresource 0 lies in an upload, as GetCopyableFootprints says. Any of
@@ -51,9 +59,8 @@ void ShimCountResource(ShimResource *resource, int sign);
 
 bool Dx12ShimBufferDesc(const D3D11_BUFFER_DESC &buffer, D3D12_RESOURCE_DESC *desc);
 
-// Gives a shader of ours the DXIL it was compiled to as well, see
-// ShimShader::dxil_form
-void ShimSetShaderDxil(ID3D11DeviceChild *shader, const void *bytecode, size_t length);
+bool ShimSupportsShaderSpirv(const std::vector<uint32_t> &code);
+bool ShimSetShaderSpirv(ID3D11DeviceChild *shader, ID3DBlob *bytecode, std::string *errors);
 
 static inline UINT64 ShimAlign(UINT64 value, UINT64 alignment)
 {

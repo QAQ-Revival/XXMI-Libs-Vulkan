@@ -11,11 +11,13 @@
 #include <unordered_map>
 
 #include "DrawPath.h"
+#include "HashDump.h"
 #include "ResourceTracker.h"
 #include "ShimDevice.h"
 #include "util.h"
 #include "../CommandList.h"
 #include "../profiling.h"
+#include "../ShaderStats.h"
 
 // The shaders of mods are D3D11 shaders: every stage has its own registers,
 // all in space 0, and binds by slot. The root signature for a set of them
@@ -797,6 +799,7 @@ static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineK
 
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a draw of a mod, vs", key->ids[DX12_STAGE_VS]);
+		Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 		hr = dx12_shim->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
 	}
 	if (FAILED(hr)) {
@@ -968,9 +971,10 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 	list->RSSetViewports(state->viewport_count, (const D3D12_VIEWPORT*)state->viewports);
 	if (state->rasterizer && static_cast<ShimRasterizerState*>(state->rasterizer)->mDesc.ScissorEnable) {
 		// D3D11 clips everything away for a viewport without a
-		// rectangle, D3D12 leaves it undefined
+		// rectangle. An all-zero rectangle can still cover a fullscreen quad
+		// on NVIDIA. A zero width with nonzero height clips it away.
 		for (i = 0; i < state->viewport_count; i++)
-			scissors[i] = i < state->scissor_count ? state->scissors[i] : D3D12_RECT{};
+			scissors[i] = i < state->scissor_count ? state->scissors[i] : D3D12_RECT{0, 0, 0, 1};
 	} else {
 		for (i = 0; i < state->viewport_count; i++)
 			scissors[i] = no_scissor;
@@ -1060,6 +1064,7 @@ static void make_ahead(ID3DBlob *blob)
 	desc.CS.BytecodeLength = entry->bytecode.size();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a dispatch of a mod, made ahead");
+		Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 		if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline))))
 			pipeline = NULL;
 	}
@@ -1142,6 +1147,7 @@ static ID3D12PipelineState* take_made_ahead(const ShimShader *shader, ID3D12Root
 		return NULL;
 	if (!entry.made) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a dispatch of a mod, waiting for the one made ahead", shader->id);
+		ShaderStats::Timer timer(ShaderStats::draw_wait);
 		ahead_made.wait(lock, [&] { return entry.made; });
 	}
 	if (entry.pipeline)
@@ -1189,6 +1195,7 @@ bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game
 			desc.CS.pShaderBytecode = shader->bytecode.data();
 			desc.CS.BytecodeLength = shader->bytecode.size();
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a dispatch of a mod, cs", shader->id);
+			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 			if (FAILED(dx12_shim->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&entry.pipeline))))
 				Dx12LogInfo("*** Failed to create a compute pipeline state for shader %llu of a mod\n", shader->id);
 			note_made(shader, entry.signature, entry.pipeline);

@@ -1,7 +1,7 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [srv-type] [filter] [present] [rename] [rename-uav] [ref]
-# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch fold
-# move lowmip srv-type filter present rename rename-uav).
+# check.sh [test] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
+# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch draw-batch fold
+# move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
 #   reshade  test with ReShade injected before the DLL, hooking the same exports
@@ -10,6 +10,7 @@
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
+#   draw-batch  two calls with different branches and index ranges draw the original mesh
 #   fold   conditions on targets in a list of a game's draw: which meshes each
 #          form leaves hidden
 #   move   hashes carried along GPU copies, frame by frame (harness.cpp, move),
@@ -20,6 +21,8 @@
 #   filter a texture bound over the game's after SnapshotInitialTextures, with
 #          a ps-t[Filter] line, is taken back by RestoreInitialTextures: the
 #          picture has to be the one without them
+#   shape-keys  reuse independent buffer transforms and preserve dynamic parameter reads
+#   wic-cache   texture replacement, pixel recovery and shared disk budget
 #   present  with 1 and 5 presents frame generation would add (harness.cpp
 #          generated=N), [Present] is left out of them, or with bb run again
 #          leaving the variables and ini params as the frame did, also a
@@ -58,9 +61,12 @@
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
 #   srv-type  a declared pixel SRV passes the override condition in DXIL and DXBC with or without RDEF
 #   dxil-iniparams  a DXIL patch reads a 1D IniParams texture on a game draw
+#   dxil-cache  reuse, invalidate and repair cached DXIL patches across runs
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
 #   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
 #   dxil-legacy-atlas  a legacy material patch works on native DXIL, also with different added registers
+#   dxil-material  DXIL and DXBC sampler matches, unique and ambiguous material slots
+#   dxil-legacy-cutout  a legacy mask discards only with the matching IniParams value and a bound texture
 #   dxil-uav-blocked  an ordinary build must refuse a writable DXIL UAV patch
 #   dxil-uav-replace-blocked  also refuse a UAV injected only by replacement text
 #   dxil-direct-heap-blocked  refuse quoted direct descriptor-heap handles
@@ -435,6 +441,19 @@ picture() {
 	[ $status = 0 ] && echo "$out" | grep -q "^picture checksum"
 }
 
+run_draw_batch() {
+	local whole split
+	whole=$(picture run 120 "warmup=30 passes=1" whole.bmp) || { ok=0; return; }
+	cp case/draw-batch.ini run/Mods/test.ini || { ok=0; return; }
+	split=$(picture run 120 "warmup=30 passes=1" split.bmp) || ok=0
+	rm -f run/Mods/test.ini
+	if [ "$whole" = "$split" ]; then
+		echo "draw-batch: OK ($whole)"
+	else
+		echo "draw-batch: FAILED, whole [$whole], split [$split]"; ok=0
+	fi
+}
+
 compare() {
 	# compare <name> <frames> <arguments> <dump>: the picture of run against ref
 	local a b sa sb
@@ -466,7 +485,7 @@ run_root_uav() {
 
 run_srv_type() {
 	local args baseline gated expected fixture=run/Mods/srv-type.ini
-	for args in '' dxil strip-dxbc-reflection 'dxbc-5.1 strip-dxbc-reflection'; do
+	for args in '' dxil 'dxil late-pipelines' strip-dxbc-reflection 'dxbc-5.1 strip-dxbc-reflection'; do
 		sed 's/^if ps->srv_type.*$/if 0/' case/srv-type.ini > "$fixture" || { ok=0; return; }
 		baseline=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-base.bmp 2>&1) || { ok=0; echo "$baseline"; rm -f "$fixture"; return; }
 		cp case/srv-type.ini "$fixture" || { ok=0; rm -f "$fixture"; return; }
@@ -500,6 +519,51 @@ run_dxil_red_channel_patch() {
 		echo "$name: OK"
 	else
 		echo "$name: FAILED (exit $a, $b)"; ok=0
+	fi
+}
+
+run_material() {
+	local mode fixture=run/Mods/material.ini
+	for mode in original physical mapped ambiguous; do
+		case "$mode" in
+			original) : > "$fixture" ;;
+			physical) sed 's/ps-t4/ps-t0/g; s/ps-t5/ps-t1/g' case/material.ini > "$fixture" ;;
+			mapped) cp case/material.ini "$fixture" ;;
+			ambiguous) sed 's/ && ps-t4->format == 28//' case/material.ini > "$fixture" ;;
+		esac || return 1
+		(cd run && ./harness.exe "$@" late-pipelines frames=8 meshes=70 passes=1 "dump=material-$mode.bmp" >"material-$mode.log" 2>&1) ||
+			{ echo "dxil-material: FAILED (${*:-dxbc} $mode)"; rm -f "$fixture"; return 1; }
+	done
+	rm -f "$fixture"
+	if cmp -s run/material-physical.bmp run/material-mapped.bmp && cmp -s run/material-original.bmp run/material-ambiguous.bmp &&
+	    ! cmp -s run/material-original.bmp run/material-physical.bmp; then
+		echo "dxil-material: OK (${*:-dxbc})"
+	else
+		echo "dxil-material: FAILED (${*:-dxbc})"
+		return 1
+	fi
+}
+
+run_legacy_cutout() {
+	local mode fixture=run/Mods/cutout.ini
+	for mode in original skipped inactive unbound active; do
+		case "$mode" in
+			original) : > "$fixture" ;;
+			skipped) printf '[ShaderRegexSkip]\nshader_model = ps_5_0\nhandling = skip\n' > "$fixture" ;;
+			inactive) sed 's/^x37 = 123$/x37 = 124/' case/legacy-cutout.ini > "$fixture" ;;
+			unbound) sed '/^[[:space:]]*ps-t61 = /d' case/legacy-cutout.ini > "$fixture" ;;
+			active) cp case/legacy-cutout.ini "$fixture" ;;
+		esac || { ok=0; return; }
+		(cd run && ./harness.exe dxil frames=12 meshes=70 passes=1 "dump=cut-$mode.bmp" >"cut-$mode.log" 2>&1) ||
+			{ echo "dxil-legacy-cutout: FAILED ($mode)"; rm -f "$fixture"; ok=0; return; }
+	done
+	rm -f "$fixture"
+	if cmp -s run/cut-original.bmp run/cut-inactive.bmp && cmp -s run/cut-original.bmp run/cut-unbound.bmp &&
+	    cmp -s run/cut-skipped.bmp run/cut-active.bmp && ! cmp -s run/cut-original.bmp run/cut-active.bmp; then
+		echo 'dxil-legacy-cutout: OK'
+	else
+		echo 'dxil-legacy-cutout: FAILED'
+		ok=0
 	fi
 }
 
@@ -1337,7 +1401,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay refetch fold move lowmip srv-type filter present rename rename-uav}; do
+for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	reshade)
@@ -1351,11 +1415,14 @@ for what in ${@:-test decay refetch fold move lowmip srv-type filter present ren
 		fi ;;
 	decay) run_decay ;;
 	refetch) run_refetch ;;
+	draw-batch) run_draw_batch ;;
 	fold) run_fold ;;
 	move) run_move ;;
 	lowmip) run_lowmip ;;
 	filter) run_filter ;;
 	present) run_present ;;
+	shape-keys) python check_shape_keys.py run || ok=0 ;;
+	wic-cache) python check_wic_cache.py run || ok=0 ;;
 	present-gbv) run_present_gbv ;;
 	present-fg) run_present_fg $what sum ;;
 	present-fg-bb) run_present_fg $what bb ;;
@@ -1369,7 +1436,13 @@ for what in ${@:-test decay refetch fold move lowmip srv-type filter present ren
 	root-uav) run_root_uav ;;
 	srv-type) run_srv_type ;;
 	dxil-iniparams|dxil-iniparams-no-srv|dxil-typed-srvs) run_dxil_red_channel_patch "$what" ;;
+	dxil-cache) python check_dxil_cache.py run || ok=0 ;;
 	dxil-legacy-atlas) run_legacy_atlas ;;
+	dxil-legacy-cutout) run_legacy_cutout ;;
+	dxil-material)
+		run_material dxil || ok=0
+		run_material || ok=0
+		run_material dxbc-5.1 strip-dxbc-reflection || ok=0 ;;
 	dxil-failures) run_dxil_failures ;;
 	dxil-failed-group) run_dxil_failed_group ;;
 	dxil-matched-group) run_dxil_matched_group ;;

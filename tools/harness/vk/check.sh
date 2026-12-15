@@ -1,9 +1,12 @@
 #!/bin/bash
-# check.sh [tests] [postdraw] [fg] [upload] [lowmip] [filter] [d3d11] [bind2] [resetsets] [submits] [video]: the checks of the Vulkan side, in the
+# check.sh [tests] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [d3d11] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   material a displaced texture is classified, replaced and restored across command lists
+#   rounding the conditional triangle must match test_plain only when the
+#          final frame switches to upward rounding with unchanged draw inputs.
 #   postdraw replaces a skipped draw from a post command list. The picture,
 #          including a following game draw (--tail), must match test_plain.
 #          If a post draw fails after a valid pre draw, the picture must match
@@ -51,14 +54,30 @@
 #          first is submitted (--record-ahead): the pixels have to be those of
 #          2 submissions recorded one after the other and unlike those of a
 #          run without the DLL, and the second submission has to be counted as
-#          reading a copy handed to the D3D12 device before it. How often it
-#          had to wait for that copy depends on the GPU and is only printed.
+#          reading a copy handed to the D3D12 device before it (not on the
+#          native backend, which has no such copies). How often it had to
+#          wait for that copy depends on the GPU and is only printed.
+#   queues test_texture must retain the current frame's colour when a second
+#          graphics queue submits unrelated work via vkQueueSubmit or vkQueueSubmit2.
+#   native-present  [Present] back-buffer draws, dependent clears, resize and native frame counts
+#   native-overlay  the overlay's notice drawn on the native backend has to
+#          cover the same pixels as on the D3D12 one
+#   native-fg  native_present on the native backend with presents of frame
+#          generation (--generated, also from an overlay thread drawing 3
+#          times, and with Reflex markers): $frames and FRAME_NUMBER have to
+#          go up once per frame of the game, and the last picture has to be
+#          that of a run without generated presents
+#   native-draw  vertex-less draws into mod render targets, compared with D3D12
+#   native resource creation, copies, clears and staging reads in [Constants],
+#          checked against the expected values on both shim backends
 #   video  filter_leak with its texture a type = Video one (../video/case/frames.mp4,
 #          frame_number clock without loop) has to show what a DDS of the colour
 #          of the video's last frame shows, and that has to differ from the
 #          picture of a DDS of the first frame's colour
 here="$(cd "$(dirname "$0")" && pwd)"
-cd "$here/run" 2>/dev/null || { echo "no run folder: run setup.sh first"; exit 1; }
+# CHECK_DIR names another run folder, such as one setup.sh made with
+# Rendering.vk_backend=d3d12
+cd "$here/${CHECK_DIR:-run}" 2>/dev/null || { echo "no ${CHECK_DIR:-run} folder: run setup.sh first"; exit 1; }
 source "$here/ini_keys.sh"
 ok=1
 
@@ -97,6 +116,9 @@ run_tests() {
 		elif [[ "$name" = test_texwrite ]]; then
 			# The compute shader must keep writing the texture as its descriptor heap recycles.
 			args+=(--draws 64)
+		elif [[ "$name" = test_cb_copy ]]; then
+			# Switch UAVs across recording batches while earlier draws retain their copied constants.
+			args+=(--draws 64)
 		fi
 		cp "$ini" Mods/test.ini
 		ini_keys on "$ini"
@@ -107,6 +129,14 @@ run_tests() {
 			ok=0
 		fi
 		cp d3d11.dll.new d3d11.dll || { echo "tests: FAILED, cannot put the DLL of run back"; ok=0; break; }
+		if [[ "$name" = test_cb_copy ]]; then
+			# Keep both writes in one batch without later draws covering a stale read.
+			got=$(picture --pool --draws 1)
+			if [ "$got" != "$want" ]; then
+				echo "DIFF  $name single draw: ref [$want] new [$got]"
+				ok=0
+			fi
+		fi
 		got=$(picture "${args[@]}")
 		if [ "$want" = "$got" ] && echo "$got" | grep -q "^middle.*checksum.*exit 0$" &&! echo "$got" | grep -q FAILED; then
 			echo "same  $name: $got"
@@ -118,6 +148,40 @@ run_tests() {
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
 	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+run_material() {
+	local want got
+	cp ../case/tests/test_plain.ini Mods/test.ini || return 1
+	want=$(picture --pool)
+	cp ../case/tests/material.ini Mods/test.ini || return 1
+	got=$(picture --pool)
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	if [ "$got" = "$want" ] && echo "$got" | grep -q "^middle.*checksum.*exit 0$"; then
+		echo "same  material: $got"
+	else
+		echo "DIFF  material: want [$want] got [$got]"
+		return 1
+	fi
+}
+
+run_rounding() {
+	local want nearest upward
+	local args=(--pool --frames 15 --min-seconds 0)
+	cp ../case/tests/test_plain.ini Mods/test.ini || return 1
+	want=$(picture "${args[@]}")
+	cp ../case/tests/rounding.ini Mods/test.ini || return 1
+	nearest=$(picture "${args[@]}")
+	upward=$(picture "${args[@]}" --round-up-last)
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	if [ "$upward" = "$want" ] && [ "$nearest" != "$want" ] &&
+		echo "$upward" | grep -q "^middle.*checksum.*exit 0$" &&
+		echo "$nearest" | grep -q "^middle.*checksum.*exit 0$"; then
+		echo "same  rounding: $upward"
+	else
+		echo "DIFF  rounding: want [$want] nearest [$nearest] upward [$upward]"
+		return 1
+	fi
 }
 
 run_postdraw() {
@@ -394,8 +458,16 @@ run_submits() {
 		awk '{a += $1; w += $2} END {print a + 0, w + 0}')
 	after=${counts% *}
 	waited=${counts#* }
-	if [ "$want" = "$got" ] && [ "$got" != "$background" ] && echo "$got" | grep -q "^middle.*exit 0$" && [ "$after" -gt 0 ]; then
-		echo "same  submits --record-ahead: $got, read earlier copies $after times, waited for them $waited times"
+	# The native backend hands no copies to a D3D12 device: its commands go
+	# to the game's queue ahead of the submission that reads them
+	grep -q "created on the native Vulkan shim" d3d11_log.txt && after=native
+	if [ "$want" = "$got" ] && [ "$got" != "$background" ] && echo "$got" | grep -q "^middle.*exit 0$" \
+	    && { [ "$after" = native ] || [ "$after" -gt 0 ]; }; then
+		if [ "$after" = native ]; then
+			echo "same  submits --record-ahead: $got, native backend"
+		else
+			echo "same  submits --record-ahead: $got, read earlier copies $after times, waited for them $waited times"
+		fi
 	else
 		echo "DIFF  submits --record-ahead: want [$want] got [$got] without the DLL [$background], read earlier copies $after times"
 		ok=0
@@ -403,9 +475,221 @@ run_submits() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
-for what in ${@:-tests postdraw fg upload lowmip filter d3d11 bind2 resetsets submits}; do
+run_queues() {
+	local want got variant background
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	want=$(picture --pool --frames 32 --min-seconds 0)
+	background=$(picture --pool --frames 32 --min-seconds 0 --nodll)
+	if [[ "$want" != middle:*"exit 0" || "$background" != middle:*"exit 0" || "$want" = "$background" ]]; then
+		echo "queues: invalid reference [$want] without the DLL [$background]"
+		return 1
+	fi
+	for variant in --aux-queue --aux-queue2; do
+		got=$(picture --pool --frames 32 --min-seconds 0 "$variant")
+		if [ "$want" != "$got" ]; then
+			echo "DIFF queues $variant: want [$want] got [$got]"
+			ok=0
+		else
+			echo "same queues $variant: $got"
+		fi
+	done
+}
+
+run_native() {
+	local fixture=${1:-resources} group=resource-check backend dir
+	[ "$fixture" = draw ] && group=draw-check
+	for backend in d3d12 native; do
+		dir="$here/run/$group/$backend"
+		bash "$here/setup.sh" "run/$group/$backend" "$here/run/d3d11.dll" Rendering.vk_backend="$backend" Logging.log_level=debug || return 1
+		cp "$here/case/tests/native_$fixture.ini" "$dir/Mods/test.ini" || return 1
+		if [ "$fixture" = draw ]; then
+			cp "$here"/case/tests/native_draw_*.hlsl "$dir/Mods/" || return 1
+		else
+			cp "$here/case/tests/native_read.hlsl" "$dir/Mods/" || return 1
+			mkdir "$dir/Mods/셰이더" || return 1
+			cp "$here/case/tests/native_write.hlsl" "$dir/Mods/셰이더/write.hlsli" || return 1
+			printf '%s\n' '#include \' ' "write.hlsli"' > "$dir/Mods/셰이더/native_write.hlsl" || return 1
+			echo '#error Included write.hlsli from the working directory' > "$dir/write.hlsli" || return 1
+			python - "$dir/Mods" <<'PY' || return 1
+from pathlib import Path
+import struct
+import sys
+
+mods = Path(sys.argv[1])
+texture = mods / "tex_rgba.dds"
+rgba = texture.read_bytes()
+header = list(struct.unpack_from("<31I", rgba, 4))
+height, pitch = header[2], header[4]
+header[1] = (header[1] & ~0x20000) | 0x800000  # DDSD_DEPTH, one mip
+header[5], header[6] = 4, 1
+header[26], header[27] = 0x1008, 0x200000  # DDSCAPS_COMPLEX | TEXTURE, DDSCAPS2_VOLUME
+pixels = rgba[128:128 + height * pitch]
+(mods / "native_volume.dds").write_bytes(b"DDS " + struct.pack("<31I", *header) + pixels * header[5])
+# The fixture has identical colours at every level. Distinguish mip 0 from the sampled mip 1.
+texture.write_bytes(rgba[:128] + bytes(len(pixels)) + rgba[128 + len(pixels):])
+PY
+		fi
+		: > "$dir/d3d11_log.txt" || return 1
+		(cd "$dir" && timeout 115 ./harness.exe --pool --frames 2 --min-seconds 0) || return 1
+		python - "$dir/d3d11_log.txt" "$backend" "$dir/values.txt" "$fixture" <<'PY' || return 1
+import re
+import sys
+from pathlib import Path
+
+path, backend, output, fixture = sys.argv[1:]
+log = Path(path).read_text(errors="replace")
+expected = dict(typed=2.5, structured=6.5, rw_typed=7.5, rw_structured=8.5,
+                gpu_copy=2.5, cpu_round_trip=2.5, clear_uint=12.0, clear_float=13.5,
+                pair_x=11, pair_y=29, pixel=14, cb_first=10, cb_second=32,
+                dds=1, clamp=1, bound=23, unbound=0, typed_as_structured=36, file_buffer=3)
+if fixture == "draw":
+    expected = dict(top=7, bottom=1, left=7, right=8, sum=14, near=7, far=7, empty_scissor=1,
+                    texture_cb=12, linked=19, clockwise=7, counterclockwise=1, gs_source=1, gs_offset=7)
+d3d_host = "created on the D3D11 shim" in log
+native_host = "created on the native Vulkan shim" in log
+if (d3d_host, native_host) != (backend == "d3d12", backend == "native"):
+    sys.exit(f"{backend}: incorrect shim host")
+skip_gs = (fixture == "draw" and backend == "native" and
+           re.search(r"^\[VK\] Native shim features: .*geometryShader 0/0$", log, re.M))
+if skip_gs:
+    print("Skipping GS readbacks: geometryShader unsupported")
+    del expected["gs_source"], expected["gs_offset"]
+found = {}
+lines = log.splitlines()
+for i, line in enumerate(lines):
+    assignment = re.fullmatch(r"3DMigoto\s+\[Constants\] \$check_(\w+) = \$value", line)
+    if assignment:
+        name = assignment[1]
+        if skip_gs and name in ("gs_source", "gs_offset"):
+            continue
+        # The next line of 3DMigoto: other threads log in between
+        after = next((l for l in lines[i + 1:] if l.startswith("3DMigoto")), "")
+        value = re.fullmatch(r"3DMigoto\s+= ([+-]?[0-9]+\.[0-9]+)", after)
+        if not value or name not in expected or float(value[1]) != expected[name]:
+            sys.exit(f"{backend}: $check_{name} expected {expected.get(name)}, logged {after!r}")
+        found[name] = float(value[1])
+if found.keys() != expected.keys():
+    sys.exit(f"{backend}: missing assignments {sorted(expected.keys() - found.keys())}")
+for command, operation in [("clear = resourcerwtexture", "clearing UAV (float)"),
+                           ("resourcetexturecopy = copy resourcedds", "performing full copy"),
+                           ("clear = resourcecolortarget", "clearing RTV"),
+                           ("clear = resourcedepthtarget", "clearing DSV")]:
+    if fixture == "resources" and not re.search(r"^3DMigoto\s+\[Constants\] " + command + r"[^\n]*\n(?:(?!^3DMigoto\s+\[Constants\]).)*?^3DMigoto\s+" +
+                     re.escape(operation), log, re.M | re.S):
+        sys.exit(f"{backend}: {command} did not reach {operation}")
+values = "".join(f"$check_{name} = {found[name]:.6f}\n" for name in expected)
+print(backend, values, sep="\n", end="")
+Path(output).write_text(values)
+PY
+	done
+	if [ "$fixture" = draw ] && grep -Eq 'Native shim features: .*geometryShader 0/0[[:space:]]*$' "$here/run/$group/native/d3d11_log.txt"; then
+		grep -v '^\$check_gs_' "$here/run/$group/d3d12/values.txt" | cmp - "$here/run/$group/native/values.txt"
+	else
+		cmp "$here/run/$group/d3d12/values.txt" "$here/run/$group/native/values.txt"
+	fi
+}
+
+run_native_present() {
+	local backend dir mode resize
+	for backend in d3d12 native; do
+		dir="$here/run/present-check/$backend"
+		bash "$here/setup.sh" "run/present-check/$backend" "$here/run/d3d11.dll" Rendering.vk_backend="$backend" \
+			Logging.log_level=debug System.config_initialization_delay=-1 || return 1
+		cp "$here/case/tests/native_present.ini" "$dir/Mods/test.ini" || return 1
+		cp "$here"/case/tests/native_present_*.hlsl "$dir/Mods/" || return 1
+		for mode in normal resize; do
+			resize=()
+			[ "$mode" = resize ] && resize=(--resize 80)
+			(cd "$dir" && timeout 115 ./harness.exe --pool --rotate --frames 160 --min-seconds 0 "${resize[@]}" > "$mode.out" 2>&1) || return 1
+			cp "$dir/d3d11_log.txt" "$dir/$mode.log" || return 1
+			python "$here/check_present.py" "$dir" "$backend" "$mode" || return 1
+		done
+	done
+	for mode in normal resize; do
+		cmp "$here/run/present-check/d3d12/$mode.values" "$here/run/present-check/native/$mode.values" || return 1
+	done
+}
+
+run_native_overlay() {
+	local backend dir
+	for backend in d3d12 native; do
+		dir="$here/run/overlay-check/$backend"
+		bash "$here/setup.sh" "run/overlay-check/$backend" "$here/run/d3d11.dll" Rendering.vk_backend="$backend" \
+			Logging.log_level=debug Logging.show_warnings=1 System.config_initialization_delay=-1 || return 1
+		cp "$here/case/tests/native_overlay.ini" "$dir/Mods/test.ini" || return 1
+		cp "$here/case/tests/native_overlay_count.hlsl" "$dir/Mods/" || return 1
+		(cd "$dir" && timeout 115 ./harness.exe --pool --frames 8 --min-seconds 0 > overlay.out 2>&1) || return 1
+		python - "$dir/d3d11_log.txt" "$backend" "$dir/overlay.values" <<'PY' || return 1
+import re
+import sys
+from pathlib import Path
+
+path, backend, output = sys.argv[1:]
+log = Path(path).read_text(errors="replace")
+if ("created on the native Vulkan shim" in log) != (backend == "native"):
+    sys.exit(f"{backend}: incorrect shim host")
+names = ("shade", "ink", "top", "bottom", "left")
+values = {}
+for name in names:
+    found = re.findall(rf"^3DMigoto\s+\[Present\] \$check_{name} = [^\n]*\n(?:(?!3DMigoto)[^\n]*\n)*3DMigoto\s+= ([-\d.]+)$", log, re.M)
+    if not found:
+        sys.exit(f"{backend}: no value of $check_{name}")
+    values[name] = float(found[-1])
+if values["shade"] < 100 or values["ink"] < 100:
+    sys.exit(f"{backend}: no notice drawn: {values}")
+text = "".join(f"$check_{name} = {values[name]:g}\n" for name in names)
+print(backend, text, sep="\n", end="")
+Path(output).write_text(text)
+PY
+	done
+	cmp "$here/run/overlay-check/d3d12/overlay.values" "$here/run/overlay-check/native/overlay.values"
+}
+
+run_native_fg() {
+	local dir="$here/run/fg-check" variant want got
+	bash "$here/setup.sh" "run/fg-check" "$here/run/d3d11.dll" Rendering.vk_backend=native \
+		Logging.log_level=debug System.config_initialization_delay=-1 || return 1
+	cp "$here/case/tests/native_present.ini" "$dir/Mods/test.ini" || return 1
+	cp "$here"/case/tests/native_present_*.hlsl "$dir/Mods/" || return 1
+	want=$(cd "$dir" && timeout 115 ./harness.exe --pool --frames 40 --min-seconds 0 2>&1 | sed -n 's/^corner: //p')
+	[ -n "$want" ] || { echo "native-fg: no picture without generated presents"; return 1; }
+	for variant in "1" "3" "3 --overlay --overlay-draws 3 --submits 6" "1 --markers" "3 --overlay --overlay-draws 3 --submits 6 --markers"; do
+		(cd "$dir" && timeout 115 ./harness.exe --pool --frames 40 --min-seconds 0 --generated $variant > fg.out 2>&1) || {
+			echo "native-fg (--generated $variant): harness failed"; tail -3 "$dir/fg.out"; return 1; }
+		got=$(sed -n 's/^corner: //p' "$dir/fg.out")
+		python - "$dir/d3d11_log.txt" "$dir/fg.out" "$variant" <<'PY' || return 1
+import re
+import sys
+from pathlib import Path
+
+log, out, variant = Path(sys.argv[1]).read_text(errors="replace"), Path(sys.argv[2]).read_text(errors="replace"), sys.argv[3]
+frames = int(re.search(r"^frames: (\d+)$", out, re.M)[1])
+if ("--markers" in variant) != ("Frame boundaries from Reflex latency markers of the Vulkan device" in log):
+    sys.exit(f"native-fg (--generated {variant}): marker boundaries not as expected")
+for name, first in (("frames", 1), ("frame_number", 0)):
+    values = [int(float(v)) for v in re.findall(
+        rf"^3DMigoto\s+\[Present\] \$check_{name} = [^\n]*\n(?:(?!3DMigoto)[^\n]*\n)*3DMigoto\s+= ([-\d.]+)$", log, re.M)]
+    collapsed = [v for i, v in enumerate(values) if i == 0 or v != values[i - 1]]
+    if collapsed != list(range(first, first + frames)):
+        sys.exit(f"native-fg (--generated {variant}): ${name} went {collapsed[:12]}... over {frames} frames")
+# Every present runs [Present], the generated ones again for their frame; with
+# markers the boundary pass runs it as well, from the second frame on, as the
+# first marker comes before the first present makes the shim.
+presents = frames * (int(variant.split()[0]) + 1)
+runs = presents + (frames - 1 if "--markers" in variant else 0)
+if len(values) != runs:
+    sys.exit(f"native-fg (--generated {variant}): {len(values)} [Present] runs, expected {runs}")
+print(f"native-fg (--generated {variant}): {frames} frames, {len(values)} [Present] runs")
+PY
+		[ "$got" = "$want" ] || { echo "native-fg (--generated $variant): corner $got, without generated presents $want"; return 1; }
+	done
+}
+
+for what in ${@:-tests material rounding postdraw fg upload lowmip filter d3d11 bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
+	material) run_material || ok=0 ;;
+	rounding) run_rounding || ok=0 ;;
 	postdraw) run_postdraw ;;
 	fg) run_fg ;;
 	upload) run_upload ;;
@@ -415,7 +699,13 @@ for what in ${@:-tests postdraw fg upload lowmip filter d3d11 bind2 resetsets su
 	bind2) run_bind2 ;;
 	resetsets) run_resetsets ;;
 	submits) run_submits ;;
+	queues) run_queues || ok=0 ;;
 	video) run_video ;;
+	native) run_native || ok=0 ;;
+	native-draw) run_native draw || ok=0 ;;
+	native-present) run_native_present || ok=0 ;;
+	native-overlay) run_native_overlay || ok=0 ;;
+	native-fg) run_native_fg || ok=0 ;;
 	*) sed -n '2,50p' "$0"; exit 1 ;;
 	esac
 done

@@ -57,6 +57,7 @@
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
 #include "lock.h"
+#include "ShaderStats.h"
 
 #include "HackerDXGI.h"
 #include "HookedDXGI.h"
@@ -282,7 +283,7 @@ void HackerSwapChain::RunFrameActions()
 	G->gSystemTickCount = system_tick_count;
 
 	G->gFPSCounter.Update(system_tick_count);
-	ReleaseIdleReadBuffers();
+	MaintainResourceFiles(mHackerDevice->GetPassThroughOrigDevice1());
 
 	// Run the command list here, before drawing the overlay so that a
 	// custom shader on the present call won't remove the overlay. Also,
@@ -361,7 +362,7 @@ void HackerSwapChain::RunFrameActions()
 	// reload. It doesn't really matter which side we do it on at the
 	// moment, but let's do it last, because logically it makes sense to be
 	// incremented when we call the original present call:
-	G->frame_no.fetch_add(1, std::memory_order_relaxed);
+	ShaderStats::report(G->frame_no.fetch_add(1, std::memory_order_relaxed) + 1);
 	mHackerContext->ResetCallCounters();
 	// The overlay and the desktop channel bind on the context directly:
 	mHackerContext->ForgetGameBindings();

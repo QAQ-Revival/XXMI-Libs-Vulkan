@@ -1,3 +1,5 @@
+#include "VkBlockSpace.h"
+#include "../ShaderStats.h"
 #include "VkDrawPath.h"
 #include "VkTextureDHash.h"
 
@@ -5,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <deque>
 #include <map>
 #include <memory>
@@ -35,12 +38,14 @@
 #include "../dx12/ShimContext.h"
 #include "../dx12/ShimDevice.h"
 #include "../dx12/ShimObjects.h"
+#include "shim/VkShimBridge.h"
 #include "util.h"
 
 #include "../globals.h"
 #include "../HackerContext.h"
 #include "../ResourceHash.h"
 #include "../ShaderRegex.h"
+#include "../ShaderDeclarations.h"
 
 std::atomic<bool> vk_mods_active;
 
@@ -82,6 +87,8 @@ static struct {
 	unsigned mirrored, mirrored_from_gpu;
 	UINT64 mirrored_bytes;
 	unsigned constants_shown, constants_read, constants_unmapped, constants_unbound, constants_made, constants_reused;
+	// Bound to a shader of a mod as the buffer of the game itself
+	unsigned constants_direct;
 	UINT64 constants_bytes, constants_ticks;
 	unsigned views_shown, views_missing;
 	// Vertex buffers of the game the engine asked for, see VkScopeVertexBuffer,
@@ -127,6 +134,7 @@ static struct {
 	// are taken for changed
 	unsigned material_put, material_no_slot, material_pending;
 	unsigned material_stand_ins_known, material_stand_ins_unknown, material_changes;
+	unsigned direct_buffers, direct_images;
 	unsigned apart_draws, textures_shown;
 	// Draws of mods that set a vertex shader of their own and no other, which
 	// the game's is drawn with, see mod_draw_possible
@@ -201,6 +209,8 @@ static int stage_of(VkShaderStageFlagBits stage)
 
 // The vertex bindings kept track of, which are more than a mesh has streams
 const UINT MAX_VBS = 16;
+const UINT MAX_SETS = 8;
+const UINT SCOPE_SRVS = 32;
 
 // What a shader reads, by the register a D3D11 one would have it at. Vulkan
 // has none for a mod to name it by, a shader says which binding of which
@@ -209,9 +219,15 @@ const UINT MAX_VBS = 16;
 // buffers it only reads for its t0, t1 and so on likewise. That is where the
 // mods of the game this was written for expect what they look for.
 struct ShaderLayout {
+	std::shared_ptr<const std::vector<uint32_t>> code;
 	std::vector<SpirvBinding> cbs, views;
+	UINT target_count{};
+	UINT textures_by_set[MAX_SETS]{};
+	UINT texture_sets{};
 	// Which of the views the code samples, in the order it first does
 	std::vector<uint8_t> sampled;
+	std::vector<ShaderSample> samples;
+	UINT discard_count{};
 	// What the assembly of the shader would declare were it a D3D11 one,
 	// for the patterns of the ShaderRegex sections
 	std::string declarations;
@@ -242,7 +258,7 @@ struct PipelineRecipe {
 // could be made.
 //
 // Or one with the vertex or pixel shader or both as the ShaderRegex sections
-// of patch_generation patched them, which a thread of its own makes: none
+// of patch_generation patched them, which the patch worker makes: none
 // while pending.
 struct PipelineVariant {
 	UINT64 layout;
@@ -250,6 +266,7 @@ struct PipelineVariant {
 	VkPipeline pipeline;
 	// A bit for each Dx12ShaderStage that has the patched shader
 	UINT patched;
+	MaterialSlots materials;
 	bool pending;
 	UINT generation;
 };
@@ -292,9 +309,7 @@ static SRWLOCK registry_lock = SRWLOCK_INIT;
 static std::unordered_map<VkShaderModule, UINT64> shader_modules;
 // By hash, and kept: pipelines point at them
 static std::unordered_map<UINT64, ShaderLayout*> shader_layouts;
-// The SPIR-V of the vertex and pixel shaders of shader modules, by hash, for
-// the ShaderRegex sections that patch them
-static std::unordered_map<UINT64, std::shared_ptr<const std::vector<uint32_t>>> patchable_code;
+static std::unordered_map<VkPipeline, UINT64> compute_pipelines;
 static std::unordered_map<VkPipeline, Pipeline*> pipelines;
 static std::unordered_map<VkPipelineLayout, UINT64> retired_layout_epochs;
 static std::atomic<bool> has_retired_layouts;
@@ -317,7 +332,7 @@ static std::unordered_set<UINT64> wanted_hashes;
 static SRWLOCK wanted_lock = SRWLOCK_INIT;
 static unsigned seen_override_generation;
 // With hunting enabled every draw is the engine's business
-static volatile bool want_all;
+static std::atomic<bool> want_all;
 // How many of seen_shaders the ShaderRegex sections have been linked to
 static size_t linked_shaders;
 // and how many of them a section took for what they declare
@@ -332,12 +347,9 @@ static size_t matched_shaders;
 // registers that follow.
 static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 {
-	static const char *const masks[] = { "x", "xy", "xyz", "xyzw" };
-	std::string *text = &layout->declarations;
 	int stage = stage_of((VkShaderStageFlagBits)info.stage);
 	std::vector<SpirvVarying> in = info.in, out = info.out;
 	UINT samplers = 0, i;
-	char line[128];
 
 	if (stage < 0)
 		return;
@@ -345,47 +357,35 @@ static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 	std::sort(in.begin(), in.end(), by_location);
 	std::sort(out.begin(), out.end(), by_location);
 
-	_snprintf_s(line, _TRUNCATE, "%s_5_0\ndcl_globalFlags refactoringAllowed\n", dx12_stage_names[stage]);
-	*text = line;
+	ShaderDeclarations declarations(dx12_stage_names[stage]);
 	for (i = 0; i < layout->cbs.size(); i++) {
-		if (!layout->cbs[i].used)
-			continue;
-		_snprintf_s(line, _TRUNCATE, "dcl_constantbuffer CB%u[%u], %s\n", i, (layout->cbs[i].used + 15) / 16,
-			layout->cbs[i].dynamic ? "dynamicIndexed" : "immediateIndexed");
-		*text += line;
+		const auto &cb = layout->cbs[i];
+		if (cb.used)
+			declarations.constant_buffer(i, (cb.used + 15) / 16, cb.dynamic);
 	}
 	for (const SpirvBinding &binding : info.bindings) {
-		if (binding.kind != SPIRV_SAMPLER && binding.kind != SPIRV_TEXTURE_SAMPLER)
-			continue;
-		_snprintf_s(line, _TRUNCATE, "dcl_sampler s%u, mode_default\n", samplers++);
-		*text += line;
+		if (binding.kind == SPIRV_SAMPLER || binding.kind == SPIRV_TEXTURE_SAMPLER)
+			declarations.sampler(samplers++);
 	}
 	for (i = 0; i < layout->views.size(); i++) {
 		const SpirvBinding &view = layout->views[i];
-
 		if (view.kind == SPIRV_SSBO)
-			_snprintf_s(line, _TRUNCATE, "dcl_resource_structured t%u, %u\n", i, view.stride);
+			declarations.structured(i, view.stride);
 		else
-			_snprintf_s(line, _TRUNCATE, "dcl_resource_%s (float,float,float,float) t%u\n",
-				view.kind == SPIRV_TEXEL_BUFFER ? "buffer" : view.dim == 3 ? "texturecube"
-				: view.dim == 2 ? "texture3d" : view.arrayed ? "texture2darray" : "texture2d", i);
-		*text += line;
+			declarations.texture(i, view.kind == SPIRV_TEXEL_BUFFER ? "buffer" : view.dim == 3 ? "texturecube"
+				: view.dim == 2 ? "texture3d" : view.arrayed ? "texture2darray" : "texture2d");
 	}
 	if (stage == DX12_STAGE_PS)
-		*text += "dcl_input_ps_siv linear noperspective v0.xyzw, position\n";
-	for (const SpirvVarying &varying : in) {
-		_snprintf_s(line, _TRUNCATE, "dcl_input%s v%u.%s\n", stage == DX12_STAGE_PS ? "_ps linear" : "",
-			varying.location + (stage == DX12_STAGE_PS), masks[varying.components - 1]);
-		*text += line;
-	}
+		declarations.signature(false, true, 0, 15, true);
+	for (const SpirvVarying &varying : in)
+		declarations.signature(false, stage == DX12_STAGE_PS, varying.location + (stage == DX12_STAGE_PS),
+			(1u << varying.components) - 1, false);
 	if (stage == DX12_STAGE_VS)
-		*text += "dcl_output_siv o0.xyzw, position\n";
-	for (const SpirvVarying &varying : out) {
-		_snprintf_s(line, _TRUNCATE, "dcl_output o%u.%s\n", varying.location + (stage == DX12_STAGE_VS),
-			masks[varying.components - 1]);
-		*text += line;
-	}
-	*text += "dcl_temps 1\n";
+		declarations.signature(true, false, 0, 15, true);
+	for (const SpirvVarying &varying : out)
+		declarations.signature(true, false, varying.location + (stage == DX12_STAGE_VS),
+			(1u << varying.components) - 1, false);
+	layout->declarations = declarations.finish();
 }
 
 static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
@@ -396,6 +396,10 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 	int stage;
 
 	SpirvReflect(code, bytes / sizeof(uint32_t), &info);
+	stage = stage_of((VkShaderStageFlagBits)info.stage);
+	std::vector<uint8_t> slots;
+	if (stage == DX12_STAGE_PS && !info.samples.empty())
+		slots.resize(info.bindings.size(), UINT8_MAX);
 	for (const SpirvBinding &binding : info.bindings) {
 		switch (binding.kind) {
 			case SPIRV_UBO:
@@ -408,20 +412,42 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 			case SPIRV_TEXTURE:
 			case SPIRV_TEXTURE_SAMPLER:
 			case SPIRV_TEXEL_BUFFER:
+				if (!slots.empty() && layout->views.size() < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+					slots[&binding - info.bindings.data()] = static_cast<uint8_t>(layout->views.size());
 				layout->views.push_back(binding);
 				break;
 		}
 	}
-	stage = stage_of((VkShaderStageFlagBits)info.stage);
 	if (G->vk_buffers_first && stage >= 0 && stage != DX12_STAGE_PS && stage != DX12_STAGE_CS) {
 		std::stable_partition(layout->views.begin(), layout->views.end(),
 			[](const SpirvBinding &view) { return view.kind == SPIRV_SSBO; });
+	}
+	if (stage == DX12_STAGE_PS) {
+		layout->target_count = static_cast<UINT>(info.out.size());
+		for (UINT slot = 0; slot < layout->views.size() && slot < SCOPE_SRVS; ++slot) {
+			const auto &view = layout->views[slot];
+			if ((view.kind == SPIRV_TEXTURE || view.kind == SPIRV_TEXTURE_SAMPLER) && view.set < MAX_SETS) {
+				layout->textures_by_set[view.set] |= 1u << slot;
+				layout->texture_sets |= 1u << view.set;
+			}
+		}
 	}
 	for (uint32_t sampled : info.sampled) {
 		for (i = 0; i < layout->views.size() && i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++) {
 			if (layout->views[i].set == info.bindings[sampled].set && layout->views[i].binding == info.bindings[sampled].binding
 			    && layout->views[i].kind == info.bindings[sampled].kind)
 				layout->sampled.push_back((uint8_t)i);
+		}
+	}
+	layout->discard_count = info.discard_count;
+	if (!slots.empty()) {
+		for (const auto &sample : info.samples) {
+			const uint32_t index = sample.binding;
+			if (slots[index] == UINT8_MAX) {
+				layout->samples.clear();
+				break;
+			}
+			layout->samples.push_back({sample.discards, slots[index], sample.biased, -1, 0, sample.direct_outputs});
 		}
 	}
 	layout->declared = NULL;
@@ -437,6 +463,24 @@ std::string VkShaderDeclarations(const uint32_t *code, size_t bytes)
 
 	delete layout;
 	return declarations;
+}
+
+static ShaderLayout *module_layout(const VkShaderModuleCreateInfo *info)
+{
+	ShaderLayout *layout = reflect_shader(info->pCode, info->codeSize);
+	// A module can be destroyed before a reload enables hunting.
+	if (layout->stage >= 0)
+		layout->code = std::make_shared<const std::vector<uint32_t>>(info->pCode, info->pCode + info->codeSize / sizeof(uint32_t));
+	return layout;
+}
+
+std::shared_ptr<const std::vector<uint32_t>> VkShaderCode(UINT64 hash)
+{
+	AcquireSRWLockShared(&registry_lock);
+	auto found = shader_layouts.find(hash);
+	auto code = found == shader_layouts.end() ? nullptr : found->second->code;
+	ReleaseSRWLockShared(&registry_lock);
+	return code;
 }
 
 void VkModsShaderModule(VkShaderModule module, const VkShaderModuleCreateInfo *info)
@@ -456,15 +500,10 @@ void VkModsShaderModule(VkShaderModule module, const VkShaderModuleCreateInfo *i
 	if (known)
 		return;
 
-	layout = reflect_shader(info->pCode, info->codeSize);
-	std::shared_ptr<const std::vector<uint32_t>> code;
-	if (layout->stage == DX12_STAGE_VS || layout->stage == DX12_STAGE_PS)
-		code = std::make_shared<const std::vector<uint32_t>>(info->pCode, info->pCode + info->codeSize / sizeof(uint32_t));
+	layout = module_layout(info);
 	AcquireSRWLockExclusive(&registry_lock);
 	if (!shader_layouts.emplace(hash, layout).second)
 		delete layout;
-	if (code)
-		patchable_code.emplace(hash, code);
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
@@ -680,6 +719,29 @@ static bool keep_recipe(PipelineRecipe *recipe, const VkGraphicsPipelineCreateIn
 	}
 }
 
+// With registry_lock held. A stage can supply SPIR-V inline without a module.
+static UINT64 stage_hash(const VkPipelineShaderStageCreateInfo *stage)
+{
+	if (stage->module) {
+		auto module = shader_modules.find(stage->module);
+		return module == shader_modules.end() ? 0 : module->second;
+	}
+	auto code = (const VkShaderModuleCreateInfo*)find_in_chain(stage->pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+	if (!code || !code->pCode || !code->codeSize)
+		return 0;
+	UINT64 hash = fnv_64_buf(code->pCode, code->codeSize);
+	if (!shader_layouts.count(hash))
+		shader_layouts.emplace(hash, module_layout(code));
+	return hash;
+}
+
+void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInfo *info)
+{
+	AcquireSRWLockExclusive(&registry_lock);
+	compute_pipelines[pipeline] = stage_hash(&info->stage);
+	ReleaseSRWLockExclusive(&registry_lock);
+}
+
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info)
 {
 	const VkGraphicsPipelineLibraryCreateInfoEXT *library = (const VkGraphicsPipelineLibraryCreateInfoEXT*)
@@ -724,24 +786,13 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 
 	for (i = 0; has_shaders && info->pStages && i < info->stageCount; i++) {
 		const VkPipelineShaderStageCreateInfo *created = &info->pStages[i];
-		// Without a module the SPIR-V may come with the stage instead
-		const VkShaderModuleCreateInfo *code = (const VkShaderModuleCreateInfo*)
-			find_in_chain(created->pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
 
 		stage = stage_of(created->stage);
 		if (stage < 0)
 			continue;
 		entries[stage] = created->pName;
 
-		if (created->module) {
-			auto module = shader_modules.find(created->module);
-			if (module != shader_modules.end())
-				shaders[stage] = module->second;
-		} else if (code && code->pCode && code->codeSize) {
-			shaders[stage] = fnv_64_buf(code->pCode, code->codeSize);
-			if (!shader_layouts.count(shaders[stage]))
-				shader_layouts[shaders[stage]] = reflect_shader(code->pCode, code->codeSize);
-		}
+		shaders[stage] = stage_hash(created);
 
 		if (shaders[stage]) {
 			UINT *stages = &seen_stages[shaders[stage]];
@@ -840,7 +891,8 @@ void VkModsForgetPipeline(VkPipeline pipeline)
 		found->second->recipe.reset();
 		spare_pipelines.push_back(found->second);
 		pipelines.erase(found);
-	}
+	} else
+		compute_pipelines.erase(pipeline);
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
@@ -957,6 +1009,7 @@ static bool pipeline_wanted(Pipeline *pipeline)
 // Buffers, and the memory behind them
 
 struct Buffer {
+	UINT64 serial;
 	VkDeviceSize size;
 	VkBufferUsageFlags usage;
 	VkDeviceMemory memory;
@@ -1071,6 +1124,8 @@ void VkModsBufferCreated(VkBuffer buffer, const VkBufferCreateInfo *info)
 
 	forget_uploads(buffer);
 	AcquireSRWLockExclusive(&memory_lock);
+	static UINT64 serial;
+	created.serial = ++serial;
 	buffers[buffer] = created;
 	ReleaseSRWLockExclusive(&memory_lock);
 }
@@ -1459,8 +1514,6 @@ struct ConstantsSource {
 
 static std::unordered_map<ShimResource*, ConstantsSource> constants_sources;
 
-static void finish_refresh_of(const ShimResource *resource);
-
 // The references of a view, and of a resource to its views, are the only ones
 // besides this file's
 static bool held_here_alone(ShimBuffer *object, ID3D11ShaderResourceView *srv)
@@ -1482,7 +1535,7 @@ static void forget_constants(std::map<ConstantsKey, PublishedConstants>::iterato
 	ID3D11ShaderResourceView *srv = (*entry)->second.srv;
 	const ConstantsKey &key = (*entry)->first;
 
-	finish_refresh_of(&object->r);
+	VkScopeFinishRefresh(&object->r);
 	// A mod may keep it
 	object->r.shadow_pending = false;
 	auto source = constants_sources.find(&object->r);
@@ -1727,7 +1780,7 @@ void VkScopeFillShadow(ShimResource *resource, UINT64 offset, UINT64 size)
 	UINT bytes, page, start;
 	bool read = false;
 
-	finish_refresh_of(resource);
+	VkScopeFinishRefresh(resource);
 	auto found = constants_sources.find(resource);
 	if (found == constants_sources.end()) {
 		resource->shadow_pending = false;
@@ -1808,14 +1861,8 @@ static void refresh_job(void *context, size_t from, size_t to)
 	}
 }
 
-// Reading them took the thread recording the game's draws milliseconds a
-// frame. The resource only needs them by the time the submission is executed:
-// so threads of their own read the pages while the game goes on, and the
-// pages that changed are given to the resource by a list executed ahead of the
-// submission (Dx12ShimEarlyList). That is only the same as giving them to it
-// where it was asked for if nothing recorded before in the submission used the
-// resource. Until the threads are done the shadow is theirs: everything that
-// reads or writes it has finish_refresh() called first.
+// Workers retain mapped pages when a GPU copy is unavailable. D3D12 needs
+// the changed pages on its early list.
 static struct Refreshing {
 	ShimResource *resource;
 	// What it had, and the state it starts the submission in
@@ -1867,32 +1914,31 @@ static void refresh_part(void *context, size_t from, size_t to)
 	}
 }
 
-static void finish_refresh();
-
 static bool refresh_later(ShimResource *resource, ConstantsSource *source, const std::vector<bool> &read, UINT bytes, UINT pages)
 {
 	static bool tried, started;
 	size_t part, i;
 
-	if (refreshing.resource || !resource->resource || resource->touched_epoch == dx12_shim_epoch
+	if (refreshing.resource || (!resource->vk && (!resource->resource || resource->touched_epoch == dx12_shim_epoch))
 	    || bytes < COPY_THREAD_BYTES * 2 || pages < ARRAYSIZE(refresh_workers))
 		return false;
 	if (!tried) {
 		tried = true;
 		started = start_workers(refresh_workers, ARRAYSIZE(refresh_workers));
-		Dx12ShimBeforeSubmit(finish_refresh);
+		Dx12ShimBeforeSubmit(VkScopeFinishRefresh);
 	}
-	if (!started || !Dx12ShimEarlyList())
+	if (!started)
 		return false;
 
-	// The early list would have the refresh land before older writes the
-	// resource was given while it could not be made resident
-	if (!resource->deferred_writes.empty() || !Dx12ShimUseResource(resource))
-		return false;
+	if (!resource->vk) {
+		// An early upload must not precede older deferred writes.
+		if (!Dx12ShimEarlyList() || !resource->deferred_writes.empty() || !Dx12ShimUseResource(resource))
+			return false;
+		refreshing.target = resource->resource;
+		refreshing.target->AddRef();
+		refreshing.state = resource->state;
+	}
 	refreshing.resource = resource;
-	refreshing.target = resource->resource;
-	refreshing.target->AddRef();
-	refreshing.state = resource->state;
 	refreshing.key = source->key;
 	refreshing.bytes = bytes;
 	refreshing.pages = pages;
@@ -1908,12 +1954,12 @@ static bool refresh_later(ShimResource *resource, ConstantsSource *source, const
 		refresh_workers[i].to = i + 1 == ARRAYSIZE(refresh_workers) ? pages : (i + 1) * part;
 		SetEvent(refresh_workers[i].start);
 	}
-	// Has whoever reads it come by finish_refresh, see ShimReadShadow
+	// ShimReadShadow must wait for the workers.
 	resource->shadow_pending = true;
 	return true;
 }
 
-static void finish_refresh()
+void VkScopeFinishRefresh()
 {
 	ShimResource *resource = refreshing.resource;
 	ConstantsSource *source;
@@ -1936,6 +1982,8 @@ static void finish_refresh()
 	resource->shadow_pending = false;
 	if (start_ticks)
 		stats.refresh_wait_ticks += ticks() - start_ticks;
+	if (!refreshing.target)
+		return;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_REFRESH_UPLOAD);
 
 	list = Dx12ShimEarlyList();
@@ -1985,15 +2033,10 @@ static void finish_refresh()
 }
 
 // For what may use the shadow of the resource
-static void finish_refresh_of(const ShimResource *resource)
-{
-	if (resource == refreshing.resource)
-		finish_refresh();
-}
-
 void VkScopeFinishRefresh(const ShimResource *resource)
 {
-	finish_refresh_of(resource);
+	if (resource == refreshing.resource)
+		VkScopeFinishRefresh();
 }
 
 static bool upload_published_shadow(ShimResource *resource, ConstantsSource *source, UINT64 offset, UINT64 size_bytes, bool prefetch)
@@ -2021,6 +2064,19 @@ static bool upload_published_shadow(ShimResource *resource, ConstantsSource *sou
 	if (partial && left)
 		left = (UINT)std::count(read->begin() + first_block, read->begin() + end_block, false);
 	const UINT unread_blocks = left;
+	if (prefetch && resource->vk && !partial && left == pages && bytes >= COPY_THREAD_BYTES * 2) {
+		VkBuffer buffer;
+		VkDeviceSize at, range;
+		if (VkModsGameBuffer(resource, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &buffer, &at, &range)
+				&& range == bytes && VkShimRetainBuffer(resource, buffer, at)) {
+			// The GPU copy supersedes any page comparisons with the old CPU shadow.
+			source->stale.clear();
+			resource->upload_pending = false;
+			resource->shadow_pending = false;
+			spike.add_bytes(bytes);
+			return true;
+		}
+	}
 	// What was read of constants is in blocks of 256 bytes: here a page is
 	// read once all of its blocks are, and the rest of it is compared
 	if (blocks_per_page > 1 && left) {
@@ -2111,8 +2167,11 @@ static bool upload_published_shadow(ShimResource *resource, ConstantsSource *sou
 
 bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size)
 {
-	if (resource == refreshing.resource)
-		return true;
+	if (resource == refreshing.resource) {
+		if (refreshing.target)
+			return true;
+		VkScopeFinishRefresh();
+	}
 	if (!resource->upload_pending)
 		return true;
 	auto found = constants_sources.find(resource);
@@ -2123,6 +2182,36 @@ bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size)
 	resource->upload_pending = !ShimWriteBuffer(resource, 0, resource->shadow.data(),
 			min((UINT64)resource->shadow.size(), resource->desc.Width));
 	return !resource->upload_pending;
+}
+
+static bool published_this_frame(const ConstantsKey &key)
+{
+	auto entry = published_constants.find(key);
+	return entry != published_constants.end() && entry->second.shown && entry->second.used_frame == mods_frame;
+}
+
+UINT64 VkModsGameBuffer(ShimResource *resource, VkBufferUsageFlags usage, VkBuffer *buffer, VkDeviceSize *offset, VkDeviceSize *bytes)
+{
+	auto source = constants_sources.find(resource);
+	if (source == constants_sources.end())
+		return 0;
+	const ConstantsKey &key = source->second.key;
+	// The shader reads the buffer when it runs, in the frame it was published
+	// for. Read in a later one, as by a mod that kept it, it has to have what
+	// the game had then, from the retained copy.
+	if (!published_this_frame(key))
+		return 0;
+	AcquireSRWLockShared(&memory_lock);
+	auto info = buffers.find(std::get<0>(key));
+	const UINT64 serial = info != buffers.end() && (info->second.usage & usage) == usage ? info->second.serial : 0;
+	ReleaseSRWLockShared(&memory_lock);
+	if (!serial)
+		return 0;
+	*buffer = std::get<0>(key);
+	*offset = std::get<1>(key);
+	*bytes = std::get<2>(key);
+	stats.constants_direct++;
+	return serial;
 }
 
 std::shared_ptr<VkBufferBinding> VkScopeRetainBuffer(ID3D11Resource *resource)
@@ -2210,7 +2299,7 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 			desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 			desc.StructureByteStride = stride;
 		}
-		if (FAILED(dx12_shim->shim_device->CreateBuffer(&desc, NULL, &created)))
+		if (FAILED(ShimCreateBuffer(&desc, NULL, &created, stride && bytes >= COPY_THREAD_BYTES * 2)))
 			return NULL;
 		object = static_cast<ShimBuffer*>(created);
 		if (stride && stride != VERTICES_KEY) {
@@ -2237,11 +2326,13 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 	// Other contents than the frame before, as far as anyone knows
 	{
 		Profiling::Spike::SelfTime source_time(Profiling::Spike::CL_PUBLISH_SOURCE);
-		finish_refresh_of(&object->r);
+		VkScopeFinishRefresh(&object->r);
 		ConstantsSource *source = &constants_sources[&object->r];
 		const UINT block = stride ? SHADOW_PAGE : 256;
 		source->pages.assign((bytes + block - 1) / block, false);
 		source->pages_left = (UINT)source->pages.size();
+		if (object->r.vk && stride)
+			object->r.readback_pending = false;
 		object->r.shadow_pending = true;
 		object->r.upload_pending = !object->r.cpu_only;
 		object->r.version++;
@@ -2514,6 +2605,22 @@ static bool over_budget(VkDeviceSize more)
 	return false;
 }
 
+bool VkModsLocalMemory(UINT64 *usage, UINT64 *limit)
+{
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+	VkPhysicalDeviceMemoryProperties2 properties;
+	if (!memory_budget(&properties, &budget))
+		return false;
+	*usage = *limit = 0;
+	for (uint32_t i = 0; i < properties.memoryProperties.memoryHeapCount; ++i) {
+		if (properties.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+			*usage += budget.heapUsage[i];
+			*limit += budget.heapBudget[i];
+		}
+	}
+	return *limit != 0;
+}
+
 // With vk_dump_hashes: how much of the memory of the GPU the process uses, of
 // what it is given, as VK_EXT_memory_budget tells it
 static void note_memory(const char *when)
@@ -2531,61 +2638,6 @@ static void note_memory(const char *when)
 			budget.heapBudget[heap] >> 20);
 	}
 }
-
-// The space of a block of memory, given out and taken back in any order: the
-// first free range it fits in, and what is taken back joins those next to it
-struct BlockSpace {
-	// By offset, none of them touching another
-	std::map<VkDeviceSize, VkDeviceSize> free;
-	VkDeviceSize taken;
-
-	void init(VkDeviceSize size)
-	{
-		free.clear();
-		free[0] = size;
-		taken = 0;
-	}
-
-	bool take(VkDeviceSize bytes, VkDeviceSize alignment, VkDeviceSize *offset)
-	{
-		for (auto range = free.begin(); range != free.end(); ++range) {
-			VkDeviceSize first = range->first, end = range->first + range->second;
-			VkDeviceSize start = (first + alignment - 1) / alignment * alignment;
-
-			if (start + bytes > end)
-				continue;
-			free.erase(range);
-			if (start > first)
-				free[first] = start - first;
-			if (start + bytes < end)
-				free[start + bytes] = end - start - bytes;
-			taken += bytes;
-			*offset = start;
-			return true;
-		}
-		return false;
-	}
-
-	void give_back(VkDeviceSize offset, VkDeviceSize bytes)
-	{
-		auto next = free.lower_bound(offset);
-
-		taken -= bytes;
-		if (next != free.end() && offset + bytes == next->first) {
-			bytes += next->second;
-			next = free.erase(next);
-		}
-		if (next != free.begin()) {
-			auto previous = std::prev(next);
-
-			if (previous->first + previous->second == offset) {
-				previous->second += bytes;
-				return;
-			}
-		}
-		free.emplace_hint(next, offset, bytes);
-	}
-};
 
 // A device only allows so many allocations, and rounds each up
 const VkDeviceSize MIRROR_BLOCK_BYTES = 32 << 20;
@@ -2605,6 +2657,7 @@ struct MirrorBlock {
 
 struct Mirror {
 	VkBuffer buffer;
+	VkShimResourceState *native;
 	MirrorBlock *block;
 	// The part of the block the buffer has
 	VkDeviceSize block_offset, block_bytes;
@@ -2628,6 +2681,7 @@ struct RetiredMirror {
 	MirrorBlock *block;
 	VkDeviceSize block_offset, block_bytes;
 	UINT frame;
+	VkShimResourceState *native;
 };
 
 // Frames before this one have no outstanding recordings or GPU submissions.
@@ -2724,7 +2778,7 @@ static void unplace(MirrorBlock *block, VkDeviceSize offset, VkDeviceSize bytes)
 static void retire_mirror(const Mirror *mirror)
 {
 	if (!mirror->shared)
-		retired_mirrors.push_back({ mirror->buffer, mirror->block, mirror->block_offset, mirror->block_bytes, mods_frame });
+		retired_mirrors.push_back({ mirror->buffer, mirror->block, mirror->block_offset, mirror->block_bytes, mods_frame, mirror->native });
 }
 
 static void destroy_retired_mirrors(bool all)
@@ -2736,8 +2790,12 @@ static void destroy_retired_mirrors(bool all)
 			retired_mirrors[kept++] = retired;
 			continue;
 		}
-		doom(VK_OBJECT_TYPE_BUFFER, retired.buffer);
-		unplace(retired.block, retired.block_offset, retired.block_bytes);
+		if (retired.native)
+			VkShimReleaseResource(retired.native);
+		else {
+			doom(VK_OBJECT_TYPE_BUFFER, retired.buffer);
+			unplace(retired.block, retired.block_offset, retired.block_bytes);
+		}
 	}
 	retired_mirrors.resize(kept);
 }
@@ -2745,7 +2803,7 @@ static void destroy_retired_mirrors(bool all)
 // NULL if what the buffer holds is not known here
 static const BYTE* buffer_contents(const ShimResource *resource)
 {
-	finish_refresh_of(resource);
+	VkScopeFinishRefresh(resource);
 	if (resource->shadow.empty() || resource->readback_pending || resource->readback_lost)
 		return NULL;
 	if (!resource->cpu_only && resource->shadow_version != resource->version)
@@ -2768,7 +2826,7 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 	VkDeviceSize offset;
 	Mirror mirror = {};
 
-	if (!data && (!resource->resource || resource->cpu_only))
+	if (!data && ((ShimNative() ? !resource->vk : !resource->resource) || resource->cpu_only))
 		return NULL;
 
 	auto found = mirrors.find(resource);
@@ -2785,7 +2843,15 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 	}
 
 	info.size = data ? min((size_t)buffer->mDesc.ByteWidth, resource->shadow.size()) : buffer->mDesc.ByteWidth;
-	if (!data && share_from_gpu(resource, 0, info.size, info.size, &mirror.buffer, &mirror.offset)) {
+	if (ShimNative() && (mirror.native = VkShimAcquireFileBuffer(mods_device, resource, &mirror.buffer))) {
+		mirror.size = info.size;
+		mirror.version = resource->version;
+		mirror.used = mods_frame;
+		resource->mirrored = true;
+		stats.direct_buffers++;
+		return &(mirrors[resource] = mirror);
+	}
+	if (!data && !ShimNative() && share_from_gpu(resource, 0, info.size, info.size, &mirror.buffer, &mirror.offset)) {
 		mirror.size = info.size;
 		mirror.version = resource->version;
 		mirror.shared = true;
@@ -2800,7 +2866,7 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 		return &(mirrors[resource] = mirror);
 	}
 
-	info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+	info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	if (api.CreateBuffer(mods_device, &info, NULL, &mirror.buffer) != VK_SUCCESS)
 		return NULL;
@@ -2819,7 +2885,8 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 	if (data) {
 		memcpy(mirror.block->data + offset, data, (size_t)info.size);
 	} else {
-		if (!transfer_from_gpu(resource, 0, info.size, mirror.block->data + offset)) {
+		if (ShimNative() ? !VkShimCopyOut(resource, 0, info.size, mirror.buffer, 0)
+		    : !transfer_from_gpu(resource, 0, info.size, mirror.block->data + offset)) {
 			unplace(mirror.block, mirror.block_offset, mirror.block_bytes);
 			doom(VK_OBJECT_TYPE_BUFFER, mirror.buffer);
 			return NULL;
@@ -2873,7 +2940,8 @@ static Transient* new_transient(VkDeviceSize size)
 	Mirror placed = {};
 
 	info.size = max(size, TRANSIENT_BYTES);
-	info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+		| VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	if (api.CreateBuffer(mods_device, &info, NULL, &transient.buffer) != VK_SUCCESS)
 		return NULL;
@@ -3591,6 +3659,10 @@ VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 
 	UINT64 signalled;
 
 	result = VK_SUCCESS;
+	if (ShimNative()) {
+		VkShimBeforeSubmit(queue, needed);
+		return VK_NULL_HANDLE;
+	}
 	if (!transfers_pending && needed <= copies_reached)
 		return VK_NULL_HANDLE;
 	// Frame generation submits work of its own while the game records, to
@@ -3642,9 +3714,9 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 	const BYTE *data;
 	BYTE *dst;
 
-	// The game's own, or a part of it: that is where it is already
+	// A retained SRV can outlive both the draw and its entry in constants_sources.
 	auto source = constants_sources.find(resource);
-	if (source != constants_sources.end()) {
+	if (source != constants_sources.end() && (!std::get<3>(source->second.key) || published_this_frame(source->second.key))) {
 		const ConstantsKey &game = source->second.key;
 
 		if (offset >= std::get<2>(game))
@@ -3654,6 +3726,8 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 		buffer->range = min(bytes, std::get<2>(game) - offset);
 		return true;
 	}
+	if (!ShimUploadShadow(resource, offset, bytes))
+		return false;
 
 	auto found = brought.find(key);
 	if (found != brought.end() && found->second.version == resource->version) {
@@ -3670,7 +3744,7 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 	data = buffer_contents(resource);
 	if (data && offset + bytes > resource->shadow.size())
 		data = NULL;
-	if (!data && ((copy_source && share_from_gpu(copy_source, offset, bytes, reach, &buffer->buffer, &buffer->offset))
+	if (!data && !ShimNative() && ((copy_source && share_from_gpu(copy_source, offset, bytes, reach, &buffer->buffer, &buffer->offset))
 			|| share_from_gpu(resource, offset, bytes, reach, &buffer->buffer, &buffer->offset))) {
 		stats.brought_from_gpu++;
 		fence = Dx12ShimPendingFence();
@@ -3682,7 +3756,8 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 		if (data) {
 			memcpy(dst, data + offset, (size_t)bytes);
 		} else {
-			if (!transfer_from_gpu(resource, offset, bytes, dst))
+			if (ShimNative() ? !VkShimCopyOut(resource, offset, bytes, buffer->buffer, buffer->offset)
+			    : !transfer_from_gpu(resource, offset, bytes, dst))
 				return false;
 			stats.brought_from_gpu++;
 		}
@@ -3774,6 +3849,8 @@ struct ModTexture {
 	VkImage image;
 	VkImageView view;
 	VkImageViewType view_type;
+	VkShimResourceState *native;
+	VkFormat format;
 	ImageBlock *block;
 	VkDeviceSize block_offset, block_bytes;
 	// ShimResource::version of the contents
@@ -4011,6 +4088,12 @@ static void note_no_resource(const ShimView *view, UINT reg)
 
 static void destroy_texture(const ModTexture *texture)
 {
+	if (texture->native) {
+		if (texture->view)
+			api.DestroyImageView(mods_device, texture->view, NULL);
+		VkShimReleaseResource(texture->native);
+		return;
+	}
 	doom(VK_OBJECT_TYPE_IMAGE_VIEW, texture->view);
 	doom(VK_OBJECT_TYPE_IMAGE, texture->image);
 	if (texture->shared_memory) {
@@ -4555,12 +4638,12 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 	ShimResource *resource = view->resource;
 	D3D12_RESOURCE_DESC desc;
 	ModTexture *texture;
-	VkFormat format;
+	VkFormat format = vk_texture_format(view->format);
 	VkImageView shown;
 	UINT64 copied;
 	bool make = false;
 
-	if (!resource->resource) {
+	if (ShimNative() ? !resource->vk : !resource->resource) {
 		if (resource->foreign) {
 			textures_of_game++;
 			return VK_NULL_HANDLE;
@@ -4575,7 +4658,17 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 		texture_frame = mods_frame;
 		texture_frame_bytes = 0;
 	}
+
+	const bool direct = ShimNative() && resource->read_only_file && format && slot->dim == 1 && !slot->arrayed
+		&& resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && resource->desc.SampleDesc.Count == 1
+		&& resource->desc.DepthOrArraySize == 1 && !view->range.mip && view->range.mips == resource->desc.MipLevels;
 	auto found = mod_textures.find(resource);
+	if (found != mod_textures.end() && found->second.native && (!direct || found->second.version != resource->version
+			|| resource->write_pending || found->second.format != format)) {
+		retired_textures.push_back({ found->second, mods_frame });
+		mod_textures.erase(found);
+		found = mod_textures.end();
+	}
 	if (found != mod_textures.end()) {
 		texture = &found->second;
 		if (!texture->view)
@@ -4604,7 +4697,7 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 	} else {
 		// A reload can expose several GB at once. Do not allocate the whole
 		// second set of images before this frame can even start filling them.
-		if (!VkModsShareTextures() && texture_frame_bytes >= TEXTURE_BYTES_PER_FRAME)
+		if (!ShimNative() && !VkModsShareTextures() && texture_frame_bytes >= TEXTURE_BYTES_PER_FRAME)
 			return texture_missed(TEXTURE_MISSED_NOT_FILLED);
 		texture = &mod_textures[resource];
 		resource->mirrored = true;
@@ -4612,8 +4705,7 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 	}
 
 	if (make) {
-		desc = resource->resource->GetDesc();
-		format = vk_texture_format(view->format);
+		desc = ShimNative() ? resource->desc : resource->resource->GetDesc();
 		if (!format)
 			format = vk_texture_format(desc.Format);
 
@@ -4623,7 +4715,14 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 			note_no_image(&desc, view, "it is not a 2D texture of one sample in a format the game's device has");
 			return texture_missed(TEXTURE_MISSED_NO_IMAGE);
 		}
-		if (!texture->unshared && make_shared_image(texture, resource, &desc, format, slot)) {
+		if (direct && (texture->native = VkShimAcquireFileImage(mods_device, resource, format, &texture->view))) {
+			texture->version = resource->version;
+			texture->format = format;
+			texture->filled = true;
+			stats.direct_images++;
+			return texture->view;
+		}
+		if (!ShimNative() && !texture->unshared && make_shared_image(texture, resource, &desc, format, slot)) {
 			shown = show_shared(texture, resource, &desc);
 			return shown ? shown : texture_missed(TEXTURE_MISSED_NOT_READY);
 		}
@@ -4640,6 +4739,13 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot,
 	// The rest of what a mod has just had loaded is there some frames
 	// later, rather than all of it after one frame that takes that long
 	copied = stats.textures_bytes;
+	if (ShimNative()) {
+		if (!VkShimCopyImageOut(resource, texture->image, texture->filled))
+			return texture->filled ? texture->view : VK_NULL_HANDLE;
+		texture->filled = true;
+		texture->version = resource->version;
+		return texture->view;
+	}
 	desc = resource->resource->GetDesc();
 	if (texture_frame_bytes >= TEXTURE_BYTES_PER_FRAME || !fill_image(texture, resource, &desc))
 		return texture->filled ? texture->view : texture_missed(TEXTURE_MISSED_NOT_FILLED);
@@ -5116,7 +5222,9 @@ void VkModsForgetDevice(VkDevice device)
 		forget_patching();
 		for (auto &mirror : mirrors) {
 			mirror.first->mirrored = false;
-			if (!mirror.second.shared)
+			if (mirror.second.native)
+				VkShimReleaseResource(mirror.second.native);
+			else if (!mirror.second.shared)
 				doom(VK_OBJECT_TYPE_BUFFER, mirror.second.buffer);
 		}
 		mirrors.clear();
@@ -5179,9 +5287,6 @@ void VkModsForgetDevice(VkDevice device)
 // -----------------------------------------------------------------------------
 // Descriptor sets: the buffers the game has at the bindings its shaders read
 
-// How many sets of a command buffer are kept track of, and how many of the
-// offsets each is bound with
-const UINT MAX_SETS = 8;
 const UINT MAX_DYNAMIC = 16;
 const UINT MAX_BINDINGS = 256;
 
@@ -6054,6 +6159,7 @@ void VkModsCopyImage(VkImage src, VkImage dst, uint32_t count, const VkImageCopy
 struct CmdState {
 	VkCommandPool pool;
 	Pipeline *pipeline;
+	VkPipeline compute_pipeline;
 	VkBuffer ib;
 	VkDeviceSize ib_offset;
 	VkIndexType index_type;
@@ -6074,8 +6180,7 @@ struct CmdState {
 	// engine
 	unsigned shown;
 	unsigned draws;
-	// The D3D12 fence value of the copies to shared buffers its draws read,
-	// 0 for none
+	// Highest native submission or D3D12 copy fence its draws depend on.
 	UINT64 shim_fence;
 	// From the first such draw on, what mods were given may be read when
 	// it is executed, which is of first_frame or later. See VkModsSubmitted.
@@ -6520,6 +6625,10 @@ void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkP
 {
 	Pipeline *entry = NULL;
 
+	if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+		cmd_state(cmd)->compute_pipeline = pipeline;
+		return;
+	}
 	if (bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS)
 		return;
 
@@ -6530,6 +6639,24 @@ void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkP
 	ReleaseSRWLockShared(&registry_lock);
 
 	cmd_state(cmd)->pipeline = entry;
+}
+
+bool VkSkipDispatch(VkCommandBuffer cmd)
+{
+	if (!want_all)
+		return false;
+	VkPipeline pipeline = cmd_state(cmd)->compute_pipeline;
+	AcquireSRWLockShared(&registry_lock);
+	auto found = compute_pipelines.find(pipeline);
+	UINT64 hash = found == compute_pipelines.end() ? 0 : found->second;
+	ReleaseSRWLockShared(&registry_lock);
+	if (!hash)
+		return false;
+	CriticalSectionGuard(&G->mCriticalSection);
+	if (G->hunting != HUNTING_MODE_ENABLED)
+		return false;
+	G->mVisitedComputeShaders.insert(hash);
+	return hash == G->mSelectedComputeShader && G->marking_mode == MarkingMode::SKIP;
 }
 
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets)
@@ -6650,10 +6777,10 @@ void VkModsBindShaders(VkCommandBuffer cmd, uint32_t count, const VkShaderStageF
 	uint32_t i;
 
 	for (i = 0; stages && i < count; i++) {
-		if (stages[i] & VK_MODS_GRAPHICS_STAGES) {
+		if (stages[i] & VK_SHADER_STAGE_COMPUTE_BIT)
+			cmd_state(cmd)->compute_pipeline = VK_NULL_HANDLE;
+		if (stages[i] & VK_MODS_GRAPHICS_STAGES)
 			cmd_state(cmd)->pipeline = NULL;
-			return;
-		}
 	}
 }
 
@@ -6995,6 +7122,7 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 	}
 
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_PIPELINE, L"vkCreateGraphicsPipelines");
+	ShaderStats::Timer timer(ShaderStats::driver);
 	if (api.CreateGraphicsPipelines(mods_device, VK_NULL_HANDLE, 1, &info, NULL, &variant) != VK_SUCCESS)
 		return VK_NULL_HANDLE;
 	return variant;
@@ -7505,8 +7633,6 @@ static bool draw_is_boring(Pipeline *pipeline, const CmdState *state, bool index
 // -----------------------------------------------------------------------------
 // The engine, for a draw of the game
 
-const UINT SCOPE_SRVS = 32;
-
 struct Scope {
 	VkCommandBuffer cmd;
 	CmdState state;
@@ -7545,6 +7671,7 @@ struct Scope {
 	// The same of the buffers at the first t registers
 	UINT srvs_asked[DX12_STAGE_COUNT];
 	ID3D11ShaderResourceView *srvs[DX12_STAGE_COUNT][SCOPE_SRVS];
+	MaterialMaps material_maps;
 	UINT original_formats_asked;
 	DXGI_FORMAT original_formats[SCOPE_SRVS];
 	GameImage *original_images[SCOPE_SRVS];
@@ -7568,8 +7695,7 @@ struct Scope {
 	int material_roles[3];
 };
 
-// A draw of a mod, with the bindings that are not to be the game's
-struct ModDraw {
+struct ModDrawBatch {
 	UINT vbs_set;
 	VkBuffer vbs[MAX_VBS];
 	VkDeviceSize vb_offsets[MAX_VBS];
@@ -7581,8 +7707,7 @@ struct ModDraw {
 	VkDeviceSize ib_bytes;
 	VkIndexType index_type;
 	bool indexed;
-	UINT count, instances, start, start_instance;
-	INT base_vertex;
+	UINT draw_count;
 	// Descriptor sets, and the offsets each is bound with: as many as the
 	// game's in its place
 	UINT sets_set;
@@ -7605,6 +7730,7 @@ struct ModDraw {
 // When the original draw is skipped, pre and post commands can each supply
 // part of the replacement. Keep them together so a failed part leaves the
 // original mesh visible.
+static std::vector<ModDrawBatch> mod_batches;
 static std::vector<ModDraw> mod_draws;
 
 // Where the GPU was when the game's device was lost (VkModsDeviceLost), with
@@ -7869,6 +7995,24 @@ ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot)
 	return scope->cbs[stage][slot];
 }
 
+bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes)
+{
+	const auto *shader = scope ? scope->state.pipeline->layouts[DX12_STAGE_PS] : nullptr;
+	if (!shader || slot >= shader->cbs.size())
+		return false;
+	const auto &block = shader->cbs[slot];
+	SetBuffer bound;
+	if (block.bytes < bytes || offset > block.bytes - bytes || bound_buffer(&block, &bound) ||
+	    bound.range < offset + bytes || bound.offset > UINT64_MAX - (offset + bytes))
+		return false;
+	AcquireSRWLockShared(&memory_lock);
+	const BYTE *mapped = mapped_bytes(bound.buffer, bound.offset + offset, bytes);
+	if (mapped)
+		memcpy(data, mapped, bytes);
+	ReleaseSRWLockShared(&memory_lock);
+	return mapped != nullptr;
+}
+
 // A storage buffer larger than this is not shown: all of it is read every
 // frame a shader of a mod is given it
 const VkDeviceSize VIEW_MAX_BYTES = 64 << 20;
@@ -8063,6 +8207,14 @@ static GameImage* original_texture(VkImageView bound)
 	return remembered->image;
 }
 
+MaterialMaps *VkScopeMaterialMaps(const ShaderBindings &bindings)
+{
+	if (!scope || G->track_texture_subresources || scope->state.pipeline->layouts[DX12_STAGE_PS] == nullptr ||
+	    scope->state.pipeline->layouts[DX12_STAGE_PS]->declared != &bindings)
+		return nullptr;
+	return &scope->material_maps;
+}
+
 DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 {
 	if (!scope || slot >= SCOPE_SRVS)
@@ -8101,50 +8253,58 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 	return format;
 }
 
-void VkScopePrefetchShaderResources(int stage, UINT slots)
+void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only)
 {
 	if (!scope || stage != DX12_STAGE_PS)
 		return;
+	if (formats_only)
+		slots &= ~scope->original_formats_asked;
 	slots &= ~scope->srvs_asked[stage];
 	if (!slots || !(slots & (slots - 1)))
 		return;
 	const ShaderLayout *shader = scope->state.pipeline->layouts[stage];
 	if (!shader)
 		return;
-	unsigned long slot;
-	UINT textures = 0;
-	for (UINT pending = slots; _BitScanForward(&slot, pending); pending &= pending - 1) {
-		if (slot >= shader->views.size())
-			continue;
-		const SpirvBinding &view = shader->views[slot];
-		if ((view.kind == SPIRV_TEXTURE || view.kind == SPIRV_TEXTURE_SAMPLER)
-		    && view.set < MAX_SETS && scope->state.sets[view.set])
-			textures |= 1u << slot;
+	unsigned long slot, set;
+	UINT textures = 0, sets = 0;
+	for (UINT pending = shader->texture_sets; _BitScanForward(&set, pending); pending &= pending - 1) {
+		const UINT mask = shader->textures_by_set[set] & slots;
+		if (mask && scope->state.sets[set]) {
+			textures |= mask;
+			sets |= 1u << set;
+		}
 	}
 	if (!textures || !(textures & (textures - 1)))
 		return;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_SRV_LOOKUP);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_VK_SRV);
 	Timed timed(TIMED_ANSWERS);
-	const DescriptorSet *sets[MAX_SETS] = {};
-	UINT found_sets = 0;
 	VkImageView images[SCOPE_SRVS] = {};
 
 	const bool track_views = G->track_texture_subresources;
 	const UINT known = track_views ? 0 : textures & scope->original_formats_asked;
 	if (textures != known) {
 		AcquireSRWLockShared(&descriptor_lock);
-		for (UINT pending = textures & ~known; _BitScanForward(&slot, pending); pending &= pending - 1) {
-			const SpirvBinding &view = shader->views[slot];
-			if (!(found_sets & (1u << view.set))) {
-				sets[view.set] = find_set(scope->state.sets[view.set]);
-				found_sets |= 1u << view.set;
-			}
-			images[slot] = bound_image(sets[view.set], view.binding);
+		for (; _BitScanForward(&set, sets); sets &= sets - 1) {
+			UINT pending = shader->textures_by_set[set] & textures & ~known;
+			if (!pending)
+				continue;
+			const auto *bound = find_set(scope->state.sets[set]);
+			for (; _BitScanForward(&slot, pending); pending &= pending - 1)
+				images[slot] = bound_image(bound, shader->views[slot].binding);
 		}
 		ReleaseSRWLockShared(&descriptor_lock);
 	}
 
+	if (formats_only) {
+		for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
+			auto *image = original_texture(images[slot]);
+			scope->original_images[slot] = image;
+			scope->original_formats[slot] = image ? image->format->dxgi : DXGI_FORMAT_UNKNOWN;
+		}
+		scope->original_formats_asked |= textures;
+		return;
+	}
 	UINT published = 0;
 	for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
 		scope->srvs[stage][slot] = (known & (1u << slot))
@@ -8259,16 +8419,16 @@ const ShaderBindings* VkScopeShaderBindings(int stage)
 
 	declared = new ShaderBindings();
 	for (i = 0; i < shader->cbs.size() && i < declared->constant_buffers.size(); i++) {
-		// A D3D11 shader declares the constant buffers its code reads, up to the
-		// register it reads, and not the rest of the block. One it reads
-		// nothing of is undeclared, as declare_as_d3d11 has it; the others keep
-		// their numbers among the blocks.
-		if (!shader->cbs[i].used)
+		// A mesh uses the extent read by the vertex shader. Pixel material
+		// selectors also need the layout of declared but unused blocks.
+		const auto &block = shader->cbs[i];
+		const auto bytes = stage == DX12_STAGE_PS && (!block.used || block.used > block.bytes) ? block.bytes : block.used;
+		if (!bytes)
 			continue;
-		declared->constant_buffers[i].type = shader->cbs[i].dynamic
+		declared->constant_buffers[i].type = block.dynamic
 			? ShaderConstantBufferType::DYNAMIC_INDEXED : ShaderConstantBufferType::IMMEDIATE_INDEXED;
-		// In vectors of four
-		declared->constant_buffers[i].size = (shader->cbs[i].used + 15) / 16;
+		declared->constant_buffers[i].size = (bytes + 15) / 16;
+		declared->constant_buffers[i].set = block.set;
 		declared->constant_buffer_slots.include((uint32_t)i);
 	}
 	for (i = 0; i < shader->views.size() && i < declared->resources.size(); i++) {
@@ -8280,7 +8440,11 @@ const ShaderBindings* VkScopeShaderBindings(int stage)
 		declared->resources[i].set = view->set;
 		declared->resource_slots.include((uint32_t)i);
 	}
+	declared->target_count = shader->target_count;
 	declared->sampled = shader->sampled;
+	declared->index_texture_ranges();
+	declared->samples = shader->samples;
+	declared->discard_count = shader->discard_count;
 	shader->declared = declared;
 	return declared;
 }
@@ -8642,7 +8806,7 @@ ID3D11Buffer* VkScopeVertexBuffer(UINT slot, UINT *stride)
 	return published;
 }
 
-static void bind_vbs(const ModDraw *draw)
+static void bind_vbs(const ModDrawBatch *draw)
 {
 	const CmdState &game = scope->state;
 	UINT changed = 0;
@@ -8725,7 +8889,7 @@ static void restore_bindings()
 
 // For the report: what the first few draws of mods with other vertex bindings
 // than those before found bound, and what became of each binding
-static void note_mod_bindings(const ModDraw *draw, Mirror *const *replaced)
+static void note_mod_bindings(const ModDrawBatch *draw, Mirror *const *replaced)
 {
 	static std::unordered_set<std::string> noted;
 	const CmdState *game = &scope->state;
@@ -8760,7 +8924,7 @@ static void note_mod_bindings(const ModDraw *draw, Mirror *const *replaced)
 // The vertex and index buffers the mod has set, in place of the game's. The
 // pipeline stays the game's: a buffer is read the way the game's in its place
 // would be.
-static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
+static bool bind_for_mod(const ShimState *mod, ModDrawBatch *draw)
 {
 	const CmdState *game = &scope->state;
 	const Pipeline *pipeline = game->pipeline;
@@ -8768,7 +8932,7 @@ static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
 	Mirror *replaced[MAX_VBS] = {};
 	// What stands for a vertex buffer of the game the mod set
 	Mirror own[MAX_VBS];
-	UINT64 vertices = UINT64_MAX, indices;
+	UINT64 vertices = UINT64_MAX;
 	UINT strides[MAX_VBS];
 	VkDeviceSize size;
 	Mirror *mirror;
@@ -8904,22 +9068,26 @@ static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
 	draw->ib_offset = mirror->offset + mod->ib_offset;
 	draw->ib_bytes = mirror->size - mod->ib_offset;
 	draw->index_type = mod->ib_format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+	return true;
+}
+
+static void limit_indices(ModDraw &draw, const ModDrawBatch &batch)
+{
 	// D3D11 reads an index past the end as 0, Vulkan leaves it to the GPU to
 	// read what is there, if anything. In a triangle list those zeros only
 	// make triangles without area, so drawing the indices there are is what
 	// D3D11 shows. Mods exported with a larger count than their buffer holds
 	// rely on that.
-	indices = draw->ib_bytes / (mod->ib_format == DXGI_FORMAT_R16_UINT ? 2 : 4);
-	if ((UINT64)draw->start + draw->count > indices) {
+	const auto indices = batch.ib_bytes / (batch.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4);
+	if ((UINT64)draw.start + draw.count > indices) {
 		static bool noted;
 
-		draw->count = draw->start < indices ? (UINT)(indices - draw->start) : 0;
+		draw.count = draw.start < indices ? (UINT)(indices - draw.start) : 0;
 		if (G->vk_dump_hashes && !noted) {
 			noted = true;
 			VkDumpNote("Mods: a draw of a mod reads indices past the end of its index buffer; it is drawn as far as there are indices\n");
 		}
 	}
-	return true;
 }
 
 static bool record_mod_draws()
@@ -8932,52 +9100,58 @@ static bool record_mod_draws()
 	Timed timed(TIMED_RECORDING);
 	unsigned long slot;
 
-	for (const ModDraw &draw : mod_draws) {
-		bind_pipeline(draw.pipeline ? draw.pipeline : game->pipeline->handle);
-		bind_vbs(&draw);
-		if (draw.ib_set)
-			bind_ib(draw.ib, draw.ib_offset, draw.index_type);
-		else if (draw.indexed)
+	size_t first = 0;
+	for (const ModDrawBatch &batch : mod_batches) {
+		bind_pipeline(batch.pipeline ? batch.pipeline : game->pipeline->handle);
+		bind_vbs(&batch);
+		if (batch.ib_set)
+			bind_ib(batch.ib, batch.ib_offset, batch.index_type);
+		else if (batch.indexed)
 			bind_ib(game->ib, game->ib_offset, game->index_type);
-		for (UINT sets = draw.sets_set | scope->sets_changed; _BitScanForward(&slot, sets); sets &= sets - 1) {
-			if (draw.sets_set & 1u << slot)
-				bind_set(slot, draw.sets[slot], draw.dynamic[slot]);
+		for (UINT sets = batch.sets_set | scope->sets_changed; _BitScanForward(&slot, sets); sets &= sets - 1) {
+			if (batch.sets_set & 1u << slot)
+				bind_set(slot, batch.sets[slot], batch.dynamic[slot]);
 			else
 				bind_set(slot, game->sets[slot], game->dynamic[slot]);
 		}
 		// After those: binding one of the game's with the game's layout
 		// takes it away again
-		if (draw.patch_set) {
-			api.CmdBindDescriptorSets(scope->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.patch_layout, draw.patch_slot, 1,
-				&draw.patch_set, draw.patch_dynamic, &draw.patch_offset);
+		if (batch.patch_set) {
+			api.CmdBindDescriptorSets(scope->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, batch.patch_layout, batch.patch_slot, 1,
+				&batch.patch_set, batch.patch_dynamic, &batch.patch_offset);
 		}
 
-		if (set_checkpoint) {
-			Checkpoint *point = checkpoint(scope->cmd, "a draw of a mod");
+		const size_t end = first + batch.draw_count;
+		for (size_t i = first; i < end; ++i) {
+			const auto &draw = mod_draws[i];
+			if (set_checkpoint) {
+				Checkpoint *point = checkpoint(scope->cmd, "a draw of a mod");
 
-			point->game_count = scope->count;
-			point->game_first = scope->first;
-			point->game_base_vertex = scope->vertex_offset;
-			point->draw = (UINT)(&draw - mod_draws.data());
-			point->draws = (UINT)mod_draws.size();
-			point->count = draw.count;
-			point->start = draw.start;
-			point->instances = draw.instances;
-			point->base_vertex = draw.base_vertex;
-			if (draw.indexed) {
-				point->ib = draw.ib_set ? draw.ib : game->ib;
-				point->ib_offset = draw.ib_set ? draw.ib_offset : game->ib_offset;
-				point->ib_bytes = draw.ib_set ? draw.ib_bytes : 0;
-				point->index_bits = (draw.ib_set ? draw.index_type : game->index_type) == VK_INDEX_TYPE_UINT16 ? 16 : 32;
+				point->game_count = scope->count;
+				point->game_first = scope->first;
+				point->game_base_vertex = scope->vertex_offset;
+				point->draw = (UINT)i;
+				point->draws = (UINT)mod_draws.size();
+				point->count = draw.count;
+				point->start = draw.start;
+				point->instances = draw.instances;
+				point->base_vertex = draw.base_vertex;
+				if (batch.indexed) {
+					point->ib = batch.ib_set ? batch.ib : game->ib;
+					point->ib_offset = batch.ib_set ? batch.ib_offset : game->ib_offset;
+					point->ib_bytes = batch.ib_set ? batch.ib_bytes : 0;
+					point->index_bits = (batch.ib_set ? batch.index_type : game->index_type) == VK_INDEX_TYPE_UINT16 ? 16 : 32;
+				}
+				point->vb0 = batch.vbs_set & 1 ? batch.vbs[0] : game->vbs[0];
+				point->vb0_offset = batch.vbs_set & 1 ? batch.vb_offsets[0] : game->vb_offsets[0];
+				set_checkpoint(scope->cmd, point);
 			}
-			point->vb0 = draw.vbs_set & 1 ? draw.vbs[0] : game->vbs[0];
-			point->vb0_offset = draw.vbs_set & 1 ? draw.vb_offsets[0] : game->vb_offsets[0];
-			set_checkpoint(scope->cmd, point);
+			if (batch.indexed)
+				api.CmdDrawIndexed(scope->cmd, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
+			else
+				api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
 		}
-		if (draw.indexed)
-			api.CmdDrawIndexed(scope->cmd, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
-		else
-			api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
+		first = end;
 	}
 	restore_bindings();
 	return true;
@@ -9428,7 +9602,7 @@ static bool game_constants_again(const ShimStageState *state, int stage, unsigne
 // vertices name by their place in that. Drawn with the game's instead, such a
 // mesh is anywhere, and vertices that are not numbers stay in what the game
 // keeps from frame to frame. A texture that is missing only looks wrong.
-static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *count)
+static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *count, UINT draws)
 {
 	const ID3D11ShaderResourceView *ini_params = dx12_shim->hacker_device->mIniResourceView;
 	const CmdState *game = &scope->state;
@@ -9518,7 +9692,7 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 						note_mod_texture(i, shader, view, replaced[*count].view != VK_NULL_HANDLE);
 					if (!replaced[*count].view)
 						continue;
-					stats.textures_set++;
+					stats.textures_set += draws;
 					replaced[(*count)++].slot = &shader->views[i];
 					continue;
 				}
@@ -9560,7 +9734,7 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 
 // The descriptor sets the draw of a mod is made with, where they are not the
 // game's as the game has them bound
-static bool replace_buffers(const ShimState *mod, ModDraw *draw)
+static bool replace_buffers(const ShimState *mod, ModDrawBatch *draw)
 {
 	const CmdState *game = &scope->state;
 	Replaced replaced[MAX_REPLACED] = {};
@@ -9570,7 +9744,7 @@ static bool replace_buffers(const ShimState *mod, ModDraw *draw)
 	UINT i, count = 0, set;
 	GameSet tracked;
 
-	if (!collect_replaced(mod, replaced, &count))
+	if (!collect_replaced(mod, replaced, &count, draw->draw_count))
 		return false;
 
 	descriptors.clear();
@@ -9673,18 +9847,18 @@ enum PatchState {
 };
 
 struct PatchedShader {
-	volatile LONG state;
+	MaterialSlots materials;
+	std::atomic<LONG> state;
 	// Written before the state is
 	SpirvPatched patched;
 	// If it came from the cache, which is patched again when no pipeline can
 	// be made of it
-	std::unique_ptr<SpirvPatchCacheKey> cached;
+	std::unique_ptr<SpirvPatchCache> cached;
 };
 
-// Of the ShaderRegex sections as they are, which what is made for older ones
-// is told apart by; never 0. With the lock of dx12/Bridge.h held, as is
-// patching.
-static volatile UINT patch_generation = 1;
+// Reload replaces the regex groups before the shim retires their variants.
+// Shader jobs check both the configuration and this device's patch generation.
+static std::atomic<UINT> patch_generation = 1;
 // The stages a shader can be patched for
 static const int patch_stages[] = { DX12_STAGE_VS, DX12_STAGE_PS };
 
@@ -9694,9 +9868,8 @@ static struct {
 	// the stages of the sections that declare each
 	std::vector<SpirvDeclaration> declarations;
 	std::vector<VkShaderStageFlags> declaration_stages;
-	// By Dx12ShaderStage: the t registers of the textures the sections for
-	// it declare, and whether one of them declares none, which makes every
-	// draw of a mod want it
+	// Material slots are selected by the command that owns the binding.
+	// Other ShaderRegex sections trigger on any view at a declared slot.
 	UINT textures[DX12_STAGE_COUNT][D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT / 32];
 	bool always[DX12_STAGE_COUNT];
 	bool ini_params;
@@ -9711,7 +9884,13 @@ static VkSampler patch_sampler;
 
 static bool patch_texture_register(int stage, UINT i)
 {
-	return patching.any && i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && (patching.textures[stage][i / 32] & 1u << (i % 32));
+	const auto flag = stage == DX12_STAGE_PS ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+	for (size_t n = 0; n < patching.declarations.size(); ++n) {
+		const auto &declaration = patching.declarations[n];
+		if (declaration.kind == SpirvDeclarationKind::TEXTURE2D && declaration.reg == i && (patching.declaration_stages[n] & flag))
+			return true;
+	}
+	return false;
 }
 
 // By the hash of the game's shader, for patch_generation
@@ -9723,15 +9902,21 @@ struct PatchedShaderKey {
 	int stage;
 	std::string entry;
 
-	bool operator==(const PatchedShaderKey &other) const { return hash == other.hash && stage == other.stage && entry == other.entry; }
+	MaterialSlots materials;
+	bool operator==(const PatchedShaderKey &) const = default;
 };
 struct PatchedShaderKeyHash {
-	size_t operator()(const PatchedShaderKey &key) const { return (size_t)key.hash ^ (size_t)key.stage << 1 ^ std::hash<std::string>()(key.entry); }
+	size_t operator()(const PatchedShaderKey &key) const {
+		return std::hash<uint64_t>()(key.hash ^ key.materials.words[0] ^ std::rotl(key.materials.words[1], 29))
+			^ (size_t)key.stage << 1 ^ std::hash<std::string>()(key.entry);
+	}
 };
 static std::unordered_map<PatchedShaderKey, std::shared_ptr<PatchedShader>, PatchedShaderKeyHash> patched_shaders;
 
 struct PatchJob {
+	LONGLONG queued;
 	UINT generation;
+	unsigned config;
 	// Of the shader, or for a pipeline that of a patched shader of it
 	UINT64 hash;
 	int stage;
@@ -9757,8 +9942,8 @@ struct PatchJob {
 };
 
 static std::deque<PatchJob> patch_jobs;
-static HANDLE patch_wake;
-static bool patch_thread_started;
+static unsigned patch_config;
+static bool patch_worker_running;
 // For the report, from either thread
 static volatile LONG shaders_patched, shaders_unmatched, shaders_unpatched, shaders_cached, patch_pipelines_made, patch_pipelines_failed;
 static volatile LONG64 patch_ticks;
@@ -9794,47 +9979,53 @@ static void patch_shader_job(PatchJob &job)
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
 	std::string why, groups;
-	SpirvPatchCacheKey key;
-	bool keep = SpirvPatchCacheEnabled(), cached = false;
+	std::unique_ptr<SpirvPatchCache> cache;
+	bool cached = false, dump;
 	UINT64 start = ticks();
 
 	{
 		ShaderRegexConfigRead config;
 
 		// The sections it was for are gone, and so is whoever waited
-		if (job.generation != patch_generation)
+		if (job.generation != patch_generation || job.config != custom_shaders_generation.load())
 			return;
-		if (keep) {
+		dump = G->vk_dump_hashes;
+		if (SpirvPatchCacheEnabled()) {
+			SpirvPatchCacheKey key;
 			key.shader = job.hash;
+			key.source_size = uint32_t(job.code->size() * sizeof(uint32_t));
 			key.code = SpirvPatchCacheHash(job.code->data(), job.code->size() * sizeof(uint32_t));
 			key.stage = job.stage;
 			key.entry = job.entry;
-			key.groups = SpirvPatchGroupsKey(dx12_stage_names[job.stage], &job.declarations);
+			key.groups = SpirvPatchGroupsKey(dx12_stage_names[job.stage], &job.declarations, job.shader->materials);
 			key.declarations = SpirvPatchCacheHash(job.declarations.data(), job.declarations.size());
 			key.ini_params = job.ini_params;
 			// Cached shaders omit the text needed for vk_dump_hashes.
-			keep = key.groups != 0;
-			cached = keep && !G->vk_dump_hashes && SpirvPatchCacheLoad(key, &outcome, &patched, &groups);
+			if (key.groups) {
+				cache = std::make_unique<SpirvPatchCache>(std::move(key));
+				if (!dump)
+					cached = cache->load(&outcome, &patched, &groups);
+			}
 		}
 		if (!cached) {
+			ShaderStats::Timer timer(ShaderStats::patch);
 			outcome = SpirvPatchShader(job.code->data(), job.code->size(), dx12_stage_names[job.stage],
-				job.entry.empty() ? NULL : job.entry.c_str(), &job.declarations, job.ini_params,
-				G->vk_dump_hashes, &patched, &why);
+				job.entry.empty() ? NULL : job.entry.c_str(), &job.declarations, job.shader->materials, job.ini_params,
+				dump, &patched, &why);
 			for (const ShaderRegexGroup *group : patched.groups)
 				groups += (groups.empty() ? "[" : ", [") + std::string(group->ini_section.begin(), group->ini_section.end()) + "]";
 			// Gone with the sections
 			patched.groups.clear();
 		}
 	}
-	if (G->vk_dump_hashes)
+	if (dump)
 		write_patched_text(job.hash, job.stage, patched);
-	patched.before.clear();
-	patched.after.clear();
-	if (keep && !cached)
-		SpirvPatchCacheSave(key, outcome, patched, groups);
+	patched.before = std::string();
+	patched.after = std::string();
 	if (cached) {
+		ShaderStats::disk_hits.add();
 		InterlockedIncrement(&shaders_cached);
-		job.shader->cached = std::make_unique<SpirvPatchCacheKey>(std::move(key));
+		job.shader->cached = std::move(cache);
 	}
 	InterlockedAdd64(&patch_ticks, ticks() - start);
 
@@ -9853,9 +10044,10 @@ static void patch_shader_job(PatchJob &job)
 			break;
 	}
 	job.shader->patched = std::move(patched);
-	MemoryBarrier();
 	job.shader->state = outcome == SpirvPatchOutcome::PATCHED ? PATCH_READY
 		: outcome == SpirvPatchOutcome::NO_MATCH ? PATCH_NO_MATCH : PATCH_FAILED;
+	if (cache && outcome != SpirvPatchOutcome::FAILED)
+		cache->file.save_async(cache->encode(outcome, job.shader->patched, groups));
 }
 
 static void patch_pipeline_job(PatchJob &job)
@@ -9871,7 +10063,12 @@ static void patch_pipeline_job(PatchJob &job)
 	AcquireSRWLockShared(&registry_lock);
 	alive = vk_mods_active && job.pipeline->recipe == job.recipe && job.generation == patch_generation;
 	ReleaseSRWLockShared(&registry_lock);
-	for (i = 0; alive && ready && i < ARRAYSIZE(shaders); i++) {
+	// The shader jobs precede their variant on the same FIFO. A non-match
+	// leaves the actual stage combination for the next draw to select.
+	for (auto shader : shaders)
+		if (*shader && (*shader)->state != PATCH_READY)
+			retry = true;
+	for (i = 0; alive && !retry && ready && i < ARRAYSIZE(shaders); i++) {
 		VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
 		std::vector<uint32_t> code;
 
@@ -9884,7 +10081,7 @@ static void patch_pipeline_job(PatchJob &job)
 		if (!ready)
 			modules[i] = VK_NULL_HANDLE;
 	}
-	if (alive && ready) {
+	if (alive && !retry && ready) {
 		made = make_variant(job.recipe.get(), job.has_elements ? &job.elements : NULL, job.vertex_input ? job.strides : NULL,
 			modules[0], modules[1], job.layout);
 	}
@@ -9897,24 +10094,25 @@ static void patch_pipeline_job(PatchJob &job)
 		return;
 	}
 	InterlockedAdd64(&patch_ticks, ticks() - start);
-	InterlockedIncrement(made ? &patch_pipelines_made : &patch_pipelines_failed);
-	if (!made)
+	if (!retry)
+		InterlockedIncrement(made ? &patch_pipelines_made : &patch_pipelines_failed);
+	if (!made && !retry)
 		VkDumpNote("*** ShaderRegex: no pipeline could be made with the patched %s shader %016llx\n",
 			job.vertex ? "vertex" : "pixel", job.hash);
 
 	// What was kept may not be what patching makes now: the shaders are
 	// patched again, and the next draw that wants them makes this again
-	if (!made) {
+	if (!made && !retry) {
 		for (const std::shared_ptr<PatchedShader> *shader : shaders) {
-			const SpirvPatchCacheKey *cached = *shader ? (*shader)->cached.get() : NULL;
+			const SpirvPatchCache *cached = *shader ? (*shader)->cached.get() : NULL;
 
 			if (!cached)
 				continue;
 			VkDumpNote("*** ShaderRegex: the %s shader %016llx is patched again for what is kept in the cache\n",
-				cached->stage == DX12_STAGE_VS ? "vertex" : "pixel", cached->shader);
-			SpirvPatchCacheDrop(*cached);
+				cached->key.stage == DX12_STAGE_VS ? "vertex" : "pixel", cached->key.shader);
+			cached->drop();
 			AcquireSRWLockExclusive(&patch_lock);
-			auto found = patched_shaders.find({ cached->shader, cached->stage, cached->entry });
+			auto found = patched_shaders.find({ cached->key.shader, cached->key.stage, cached->key.entry, (*shader)->materials });
 			if (found != patched_shaders.end() && found->second == *shader)
 				patched_shaders.erase(found);
 			ReleaseSRWLockExclusive(&patch_lock);
@@ -9927,7 +10125,8 @@ static void patch_pipeline_job(PatchJob &job)
 		auto &variants = job.pipeline->variants;
 
 		for (auto variant = variants.begin(); variant != variants.end(); variant++) {
-			if (variant->patched == job.patched && variant->pending && variant->generation == job.generation && variant->layout == job.layout_id
+			if (variant->patched == job.patched && variant->materials == (job.fragment ? job.fragment->materials : MaterialSlots{})
+			    && variant->pending && variant->generation == job.generation && variant->layout == job.layout_id
 			    && !memcmp(variant->strides, job.strides, sizeof(variant->strides))) {
 				if (retry) {
 					variants.erase(variant);
@@ -9948,23 +10147,20 @@ static void patch_pipeline_job(PatchJob &job)
 	ReleaseSRWLockShared(&vk_variant_build_lock);
 }
 
-static DWORD WINAPI patch_thread(void *param)
+static void CALLBACK patch_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 {
+	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
 	for (;;) {
-		PatchJob job;
-		bool found;
-
 		AcquireSRWLockExclusive(&patch_lock);
-		found = !patch_jobs.empty();
-		if (found) {
-			job = std::move(patch_jobs.front());
-			patch_jobs.pop_front();
+		if (patch_jobs.empty()) {
+			patch_worker_running = false;
+			ReleaseSRWLockExclusive(&patch_lock);
+			return;
 		}
+		PatchJob job = std::move(patch_jobs.front());
+		patch_jobs.pop_front();
 		ReleaseSRWLockExclusive(&patch_lock);
-		if (!found) {
-			WaitForSingleObject(patch_wake, INFINITE);
-			continue;
-		}
+		ShaderStats::queue_wait.elapsed(job.queued);
 		if (job.pipeline)
 			patch_pipeline_job(job);
 		else
@@ -9973,28 +10169,27 @@ static DWORD WINAPI patch_thread(void *param)
 }
 
 // With patch_lock held
-static void queue_patch_job(PatchJob &&job)
+static bool queue_patch_job(PatchJob &&job)
 {
-	if (!patch_thread_started) {
-		patch_wake = CreateEvent(NULL, FALSE, FALSE, NULL);
-		HANDLE thread = patch_wake ? CreateThread(NULL, 0, patch_thread, NULL, 0, NULL) : NULL;
-		if (!thread) {
-			VkDumpNote("*** ShaderRegex: no thread could be started to patch shaders on\n");
-			return;
+	if (job.generation != patch_generation)
+		return false;
+	if (!patch_worker_running) {
+		if (!ShaderCache::submit_worker(patch_worker)) {
+			ShaderStats::submit_failed.add();
+			return false;
 		}
-		CloseHandle(thread);
-		patch_thread_started = true;
+		patch_worker_running = true;
 	}
+	job.queued = ShaderStats::now();
 	patch_jobs.push_back(std::move(job));
-	SetEvent(patch_wake);
+	return true;
 }
 
 // The game's shader as patched, and its state. Asked for the first time it is
 // started on.
-static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout)
+static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout, MaterialSlots materials)
 {
-	PatchedShaderKey key = { hash, stage, entry };
-	std::shared_ptr<const std::vector<uint32_t>> code;
+	PatchedShaderKey key = { hash, stage, entry, materials };
 	std::shared_ptr<PatchedShader> shader;
 
 	AcquireSRWLockShared(&patch_lock);
@@ -10002,34 +10197,37 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 	if (found != patched_shaders.end())
 		shader = found->second;
 	ReleaseSRWLockShared(&patch_lock);
-	if (shader)
+	if (shader) {
+		if (ShaderStats::enabled.load(std::memory_order_relaxed) && (shader->state == PATCH_READY || shader->state == PATCH_NO_MATCH))
+			ShaderStats::memory_hits.add();
 		return shader;
-
-	AcquireSRWLockShared(&registry_lock);
-	auto kept = patchable_code.find(hash);
-	if (kept != patchable_code.end())
-		code = kept->second;
-	ReleaseSRWLockShared(&registry_lock);
+	}
 
 	shader = std::make_shared<PatchedShader>();
-	// One whose code came with the pipeline, not in a module
-	shader->state = code ? PATCH_PENDING : PATCH_FAILED;
+	shader->materials = materials;
+	shader->state = layout->code ? PATCH_PENDING : PATCH_FAILED;
 	AcquireSRWLockExclusive(&patch_lock);
-	auto placed = patched_shaders.emplace(key, shader);
-	if (placed.second && code) {
+	auto [item, inserted] = patched_shaders.emplace(key, shader);
+	if (!inserted)
+		shader = item->second;
+	else if (layout->code) {
 		PatchJob job = {};
 
 		job.generation = patch_generation;
+		job.config = patch_config;
 		job.hash = hash;
 		job.stage = stage;
 		job.shader = shader;
-		job.code = code;
+		job.code = layout->code;
 		job.entry = entry;
 		job.declarations = layout->declarations;
 		job.ini_params = patching.ini_param_count;
-		queue_patch_job(std::move(job));
+		if (!queue_patch_job(std::move(job))) {
+			shader->state = PATCH_FAILED;
+			InterlockedIncrement(&shaders_unpatched);
+			patched_shaders.erase(item);
+		}
 	}
-	shader = placed.first->second;
 	ReleaseSRWLockExclusive(&patch_lock);
 	return shader;
 }
@@ -10171,7 +10369,7 @@ static bool extended_layout(VkPipelineLayout game, VkPipelineLayout *layout, uin
 
 // The pipeline of the draw with the patched shaders, those of the stages in
 // that mask, none while it is being made or if it could not be
-static VkPipeline patched_variant(Pipeline *pipeline, const ModDraw *draw, const std::shared_ptr<PatchedShader> *shaders,
+static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, const std::shared_ptr<PatchedShader> *shaders,
 		UINT patched, VkPipelineLayout layout, uint32_t set, bool *pending)
 {
 	UINT64 layout_id = draw->input_layout ? draw->input_layout->mId : 0;
@@ -10181,9 +10379,10 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDraw *draw, const
 	bool found = false;
 	PatchJob job = {};
 
+	const auto materials = (patched & 1u << DX12_STAGE_PS) ? shaders[DX12_STAGE_PS]->materials : MaterialSlots{};
 	*pending = false;
 	auto matches = [&](const PipelineVariant &variant) {
-		return variant.patched == patched && variant.generation == generation && variant.layout == layout_id
+		return variant.patched == patched && variant.materials == materials && variant.generation == generation && variant.layout == layout_id
 			&& !memcmp(variant.strides, draw->strides, sizeof(variant.strides));
 	};
 
@@ -10214,6 +10413,7 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDraw *draw, const
 		placeholder.layout = layout_id;
 		memcpy(placeholder.strides, draw->strides, sizeof(placeholder.strides));
 		placeholder.patched = patched;
+		placeholder.materials = materials;
 		placeholder.pending = true;
 		placeholder.generation = generation;
 		pipeline->variants.push_back(placeholder);
@@ -10242,15 +10442,25 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDraw *draw, const
 	job.layout = layout;
 	job.set = set;
 	AcquireSRWLockExclusive(&patch_lock);
-	queue_patch_job(std::move(job));
+	*pending = queue_patch_job(std::move(job));
 	ReleaseSRWLockExclusive(&patch_lock);
-	*pending = true;
+	if (!*pending) {
+		AcquireSRWLockExclusive(&registry_lock);
+		if (pipeline->recipe == recipe)
+			std::erase_if(pipeline->variants, matches);
+		ReleaseSRWLockExclusive(&registry_lock);
+		InterlockedIncrement(&patch_pipelines_failed);
+	}
 	return VK_NULL_HANDLE;
 }
 
-// Sets of the patched shaders' layout, by the buffer the IniParams are in and
-// the textures in the order of the declarations, as for mod_sets
-typedef std::tuple<VkBuffer, std::vector<VkImageView>> PatchSetKey;
+using PatchSetKey = std::pair<VkBuffer, std::vector<std::pair<uint32_t, VkImageView>>>;
+static PatchSetKey patch_bindings;
+static struct {
+	UINT frame;
+	VkDeviceSize offset;
+	std::vector<BYTE> values;
+} patch_params;
 
 struct PatchSet {
 	VkDescriptorSet set;
@@ -10261,22 +10471,17 @@ static std::map<PatchSetKey, PatchSet> patch_sets;
 static std::vector<VkDescriptorSet> spare_patch_sets;
 static std::vector<VkDescriptorPool> patch_pools;
 
-static VkDescriptorSet patch_set(VkBuffer ini_buffer, VkDeviceSize ini_bytes, const std::vector<VkImageView> &images)
+static VkDescriptorSet patch_set(VkDeviceSize ini_bytes)
 {
 	VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorSetAllocateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 	VkDescriptorSetLayout layouts[SETS_PER_POOL];
 	VkDescriptorSet sets[SETS_PER_POOL];
-	std::vector<VkWriteDescriptorSet> writes;
-	std::vector<VkDescriptorImageInfo> image_infos;
-	VkDescriptorBufferInfo buffer_info = { ini_buffer, 0, ini_bytes };
-	PatchSetKey key(ini_buffer, images);
 	VkDescriptorPool pool;
 	VkDescriptorSet set;
-	size_t texture = 0;
 	UINT i;
 
-	auto found = patch_sets.find(key);
+	auto found = patch_sets.find(patch_bindings);
 	if (found != patch_sets.end()) {
 		found->second.used_frame = mods_frame;
 		return found->second.set;
@@ -10301,34 +10506,34 @@ static VkDescriptorSet patch_set(VkBuffer ini_buffer, VkDeviceSize ini_bytes, co
 	set = spare_patch_sets.back();
 	spare_patch_sets.pop_back();
 
-	// Pointed at by the writes
+	const auto &[buffer, images] = patch_bindings;
+	VkDescriptorBufferInfo buffer_info = { buffer, 0, ini_bytes };
+	std::vector<VkWriteDescriptorSet> writes;
+	std::vector<VkDescriptorImageInfo> image_infos;
+	writes.reserve(images.size() + patching.ini_params);
 	image_infos.reserve(images.size());
-	for (const SpirvDeclaration &declaration : patching.declarations) {
-		VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-
+	if (patching.ini_params) {
+		auto &write = writes.emplace_back();
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		write.dstSet = set;
-		write.dstBinding = SpirvPatchBinding(declaration);
+		write.dstBinding = SpirvPatchBinding({ SpirvDeclarationKind::INI_PARAMS, 0 });
 		write.descriptorCount = 1;
-		if (declaration.kind == SpirvDeclarationKind::INI_PARAMS) {
-			write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-			write.pBufferInfo = &buffer_info;
-		} else if (declaration.kind == SpirvDeclarationKind::TEXTURE2D) {
-			VkImageView view = images[texture++];
-
-			// One no shader reads stays as it is without
-			if (!view && !null_descriptor)
-				continue;
-			image_infos.push_back({ VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL });
-			write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-			write.pImageInfo = &image_infos.back();
-		} else {
-			continue;
-		}
-		writes.push_back(write);
+		write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		write.pBufferInfo = &buffer_info;
+	}
+	for (const auto &[binding, view] : images) {
+		image_infos.push_back({ VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL });
+		auto &write = writes.emplace_back();
+		write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write.dstSet = set;
+		write.dstBinding = binding;
+		write.descriptorCount = 1;
+		write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		write.pImageInfo = &image_infos.back();
 	}
 	api.UpdateDescriptorSets(mods_device, (uint32_t)writes.size(), writes.data(), 0, NULL);
 
-	patch_sets[key] = { set, mods_frame };
+	patch_sets.emplace(patch_bindings, PatchSet{ set, mods_frame });
 	return set;
 }
 
@@ -10376,6 +10581,8 @@ static void retire_patching()
 
 	patch_pools.clear();
 	patch_sets.clear();
+	patch_bindings = {};
+	patch_params = {};
 	spare_patch_sets.clear();
 	patching.set_layout = VK_NULL_HANDLE;
 	patching.pool_sizes.clear();
@@ -10384,8 +10591,9 @@ static void retire_patching()
 	AcquireSRWLockExclusive(&patch_lock);
 	patched_shaders.clear();
 	patch_jobs.clear();
+	UINT next = patch_generation + 1;
+	patch_generation = next ? next : 1;
 	ReleaseSRWLockExclusive(&patch_lock);
-	patch_generation = patch_generation + 1 ? patch_generation + 1 : 1;
 }
 
 static void destroy_retired_objects(bool all)
@@ -10484,7 +10692,7 @@ static void patching_reloaded()
 			if (declaration.kind == SpirvDeclarationKind::TEXTURE2D) {
 				textures = true;
 				for (int stage : patch_stages) {
-					if (stages & 1 << stage)
+					if (!group.spirv_material_slot && (stages & 1 << stage))
 						patching.textures[stage][declaration.reg / 32] |= 1u << (declaration.reg % 32);
 				}
 			}
@@ -10519,13 +10727,14 @@ static void patching_reloaded()
 			"shaders: none are patched\n", patching.ini_param_count);
 		patching.any = false;
 	}
+	patch_config = custom_shaders_generation.load();
 }
 
 // The draw with the game's vertex and pixel shaders as the ShaderRegex
 // sections patch them, where the mod has set a texture for one of the stage
 // or a section for it declares none, once they are ready. As it was
 // otherwise.
-static void patch_for_mod(const ShimState *mod, ModDraw *draw)
+static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 {
 	static const SpirvBinding texture_slot = { 0, 0, SPIRV_TEXTURE, 0, 0, true, 1, false };
 	static const int supplying_stages[] = { DX12_STAGE_PS, DX12_STAGE_VS };
@@ -10533,11 +10742,9 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 	const CmdState *game = &scope->state;
 	Pipeline *pipeline = game->pipeline;
 	std::shared_ptr<PatchedShader> patched[DX12_STAGE_COUNT];
-	std::vector<VkImageView> images;
 	VkPipelineLayout layout;
 	VkPipeline made;
-	VkBuffer ini_buffer = VK_NULL_HANDLE;
-	VkDeviceSize ini_offset = 0, ini_bytes = 0;
+	VkDeviceSize ini_bytes = 0;
 	uint32_t set;
 	bool counted = false, shader_pending = false, pending;
 	UINT stages = 0, word;
@@ -10546,11 +10753,12 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 		return;
 	for (int stage : patch_stages) {
 		const ShimStageState *state = &mod->stages[stage];
-		bool by_texture = false;
 		LONG ready;
 
 		if (!pipeline->shaders[stage] || !pipeline->layouts[stage])
 			continue;
+		const auto materials = stage == DX12_STAGE_PS ? ActiveMaterialSlots(*state) : MaterialSlots{};
+		bool by_texture = materials.any();
 		for (word = 0; word < ARRAYSIZE(patching.textures[stage]) && !by_texture; word++) {
 			unsigned long slot;
 
@@ -10560,10 +10768,10 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 		if (!by_texture && !patching.always[stage])
 			continue;
 
-		patched[stage] = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage]);
+		patched[stage] = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage], materials);
 		ready = patched[stage]->state;
 		shader_pending |= ready == PATCH_PENDING;
-		if (ready == PATCH_READY)
+		if (ready == PATCH_READY || ready == PATCH_PENDING)
 			stages |= 1u << stage;
 		// Every draw wants a stage a section declares no texture for: of
 		// those only the draws with a shader it patches count
@@ -10571,95 +10779,101 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 	}
 	if (!counted)
 		return;
-	stats.patch_wanted++;
+	stats.patch_wanted += draw->draw_count;
 	if (shader_pending) {
-		stats.patch_shader_pending++;
+		if (G->shader_precompile_limit && patch_set_layout() && extended_layout(pipeline->pipeline_layout, &layout, &set))
+			patched_variant(pipeline, draw, patched, stages, layout, set, &pending);
+		ShaderStats::pending_draws.add(draw->draw_count);
+		stats.patch_shader_pending += draw->draw_count;
 		return;
 	}
 	if (!stages) {
-		stats.patch_impossible++;
+		stats.patch_impossible += draw->draw_count;
 		return;
 	}
-	MemoryBarrier();
 
-	// What the patched shaders are given, for all the declarations of the
-	// set: a texture as the mod has it for the stage of the shader that
-	// reads it, the pixel shader's if both do
-	for (const SpirvDeclaration &declaration : patching.declarations) {
-		const ShaderLayout *shader;
-		const ShimStageState *state;
-		ShimView *view;
-		VkImageView image = VK_NULL_HANDLE;
-		int from = -1;
-
-		if (declaration.kind != SpirvDeclarationKind::TEXTURE2D)
+	// The pixel shader supplies shared bindings. Unused declarations in the
+	// common set layout need neither a descriptor nor a cache key entry.
+	auto &[ini_buffer, images] = patch_bindings;
+	images.clear();
+	std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> supplied;
+	bool reads_params = false;
+	for (int stage : supplying_stages) {
+		if (!(stages & 1u << stage))
 			continue;
-		for (int stage : supplying_stages) {
-			if (from < 0 && (stages & 1u << stage) && std::any_of(patched[stage]->patched.declarations.begin(),
-					patched[stage]->patched.declarations.end(), [&](const SpirvDeclaration &other) {
-						return other.kind == declaration.kind && other.reg == declaration.reg; }))
-				from = stage;
+		const auto &state = mod->stages[stage];
+		for (const auto &declaration : patched[stage]->patched.declarations) {
+			reads_params |= declaration.kind == SpirvDeclarationKind::INI_PARAMS;
+			const auto slot = declaration.reg;
+			if (declaration.kind != SpirvDeclarationKind::TEXTURE2D || supplied[slot])
+				continue;
+			supplied.set(slot);
+			if (slot < pipeline->layouts[stage]->views.size()) {
+				stats.patch_impossible += draw->draw_count;
+				return;
+			}
+			auto *view = (state.srv_mask[slot / 32] & 1u << (slot % 32)) && state.srvs[slot] != ini_params
+				? ShimViewOf(state.srvs[slot]) : nullptr;
+			auto image = view ? bring_texture(view, &texture_slot, slot) : VK_NULL_HANDLE;
+			if (view && !image) {
+				stats.patch_texture_pending += draw->draw_count;
+				return;
+			}
+			if (!image && !null_descriptor) {
+				stats.patch_impossible += draw->draw_count;
+				return;
+			}
+			images.emplace_back(SpirvPatchBinding(declaration), image);
 		}
-		if (from < 0) {
-			images.push_back(VK_NULL_HANDLE);
-			continue;
-		}
-		shader = pipeline->layouts[from];
-		state = &mod->stages[from];
-		// The game's shader has one of its own there
-		if (declaration.reg < shader->views.size()) {
-			stats.patch_impossible++;
-			return;
-		}
-		view = (state->srv_mask[declaration.reg / 32] & 1u << (declaration.reg % 32)) && state->srvs[declaration.reg] != ini_params
-			? ShimViewOf(state->srvs[declaration.reg]) : NULL;
-		if (view)
-			image = bring_texture(view, &texture_slot, declaration.reg);
-		if (view && !image) {
-			stats.patch_texture_pending++;
-			return;
-		}
-		if (!image && !null_descriptor) {
-			stats.patch_impossible++;
-			return;
-		}
-		images.push_back(image);
 	}
 
 	if (!patch_set_layout() || !extended_layout(pipeline->pipeline_layout, &layout, &set)) {
-		stats.patch_impossible++;
+		stats.patch_impossible += draw->draw_count;
 		return;
 	}
 	made = patched_variant(pipeline, draw, patched, stages, layout, set, &pending);
 	if (!made) {
-		(pending ? stats.patch_pipeline_pending : stats.patch_impossible)++;
+		if (pending)
+			ShaderStats::pending_draws.add(draw->draw_count);
+		(pending ? stats.patch_pipeline_pending : stats.patch_impossible) += draw->draw_count;
 		return;
 	}
 
 	if (patching.ini_params) {
-		BYTE *data;
-		size_t have = min(G->iniParams.size(), (size_t)patching.ini_param_count) * sizeof(DirectX::XMFLOAT4);
-
 		ini_bytes = patching.ini_param_count * sizeof(DirectX::XMFLOAT4);
-		data = transient_bytes(ini_bytes, ini_bytes, &ini_buffer, &ini_offset);
-		if (!data || ini_offset > UINT32_MAX) {
-			stats.patch_impossible++;
-			return;
+		const size_t have = min(G->iniParams.size(), (size_t)patching.ini_param_count) * sizeof(DirectX::XMFLOAT4);
+		// Compare ordinary CPU memory, never the write-combined transient mapping.
+		if (!ini_buffer || patch_params.frame != mods_frame || (reads_params &&
+		    (patch_params.values.size() != have || (have && memcmp(patch_params.values.data(), G->iniParams.data(), have))))) {
+			VkBuffer buffer;
+			VkDeviceSize offset;
+			auto *data = transient_bytes(ini_bytes, ini_bytes, &buffer, &offset);
+			if (!data || offset > UINT32_MAX) {
+				stats.patch_impossible += draw->draw_count;
+				return;
+			}
+			patch_params.values.resize(have);
+			if (have) {
+				memcpy(patch_params.values.data(), G->iniParams.data(), have);
+				memcpy(data, patch_params.values.data(), have);
+			}
+			memset(data + have, 0, (size_t)ini_bytes - have);
+			ini_buffer = buffer;
+			patch_params.frame = mods_frame;
+			patch_params.offset = offset;
 		}
-		memcpy(data, G->iniParams.data(), have);
-		memset(data + have, 0, (size_t)ini_bytes - have);
 	}
-	draw->patch_set = patch_set(ini_buffer, ini_bytes, images);
+	draw->patch_set = patch_set(ini_bytes);
 	if (!draw->patch_set) {
-		stats.patch_impossible++;
+		stats.patch_impossible += draw->draw_count;
 		return;
 	}
 	draw->pipeline = made;
 	draw->patch_slot = set;
-	draw->patch_offset = (uint32_t)ini_offset;
+	draw->patch_offset = (uint32_t)patch_params.offset;
 	draw->patch_dynamic = patching.ini_params;
 	draw->patch_layout = layout;
-	stats.patch_drawn++;
+	stats.patch_drawn += draw->draw_count;
 }
 
 // Whether a draw of a mod made with what the mod has bound now would be other
@@ -10745,23 +10959,20 @@ static void note_bound_draw(bool made)
 		made ? "" : ", and could not be: the game's is drawn", place.empty() ? "-" : clipped(place, 300).c_str());
 }
 
-void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
+void VkScopeDraw(bool indexed, std::span<const ModDraw> draws)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_BINDINGS);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_VK_MOD_BINDINGS);
 	const ShimState *mod = dx12_shim->shim_context->mState;
 	Timed timed(TIMED_MOD_DRAWS);
-	ModDraw draw = {};
-
-	stats.mod_draws++;
-	// Nothing of this is the game's: what it writes to a buffer of the
-	// mod's, which is all it can reach, is made on the D3D12 device as a
-	// dispatch of the mod's is
+	stats.mod_draws += (UINT)draws.size();
 	if (mod->stages[DX12_STAGE_VS].shader && mod->stages[DX12_STAGE_PS].shader) {
-		if (dx12_shim->shim_context->DrawApart(indexed, count, instances, start, base_vertex, start_instance))
-			stats.apart_draws++;
-		else
-			mod_draw_failed("the mod draws with shaders of its own, which need a target of the game or could not be put together");
+		for (const auto &draw : draws) {
+			if (dx12_shim->shim_context->DrawApart(indexed, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance))
+				stats.apart_draws++;
+			else
+				mod_draw_failed("the mod draws with shaders of its own, which need a target of the game or could not be put together");
+		}
 		return;
 	}
 	// D3D11 reads every index as 0 without an index buffer, which draws
@@ -10777,16 +10988,18 @@ void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_
 		return;
 	}
 
-	draw.indexed = indexed;
-	draw.count = count;
-	draw.instances = instances;
-	draw.start = start;
-	draw.base_vertex = base_vertex;
-	draw.start_instance = start_instance;
-	if (mod_draw_possible(mod) && bind_for_mod(mod, &draw) && replace_buffers(mod, &draw)) {
-		patch_for_mod(mod, &draw);
-		mod_draws.push_back(draw);
+	auto &batch = mod_batches.emplace_back();
+	batch.indexed = indexed;
+	batch.draw_count = (UINT)draws.size();
+	if (!mod_draw_possible(mod) || !bind_for_mod(mod, &batch) || !replace_buffers(mod, &batch)) {
+		mod_batches.pop_back();
+		return;
 	}
+	patch_for_mod(mod, &batch);
+	auto first = mod_draws.insert(mod_draws.end(), draws.begin(), draws.end());
+	if (batch.ib_bytes)
+		for (; first != mod_draws.end(); ++first)
+			limit_indices(*first, batch);
 }
 
 // With vk_dump_hashes, for the report: the region of a vertex buffer a mod
@@ -10986,6 +11199,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	opened.mod_draws_failed = 0;
 	memset(opened.cbs_asked, 0, sizeof(opened.cbs_asked));
 	memset(opened.srvs_asked, 0, sizeof(opened.srvs_asked));
+	opened.material_maps = {};
 	opened.original_formats_asked = 0;
 	opened.srv_missing = false;
 	opened.vbs_asked = 0;
@@ -10994,6 +11208,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	opened.vertex_offset = vertex_offset;
 	opened.ib_hash = 0;
 	opened.material_known = false;
+	mod_batches.clear();
 	mod_draws.clear();
 	scope = &opened;
 	Dx12OpenForeignScope();
@@ -11021,7 +11236,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	    && !opened.mod_draws_failed && mod_binds_for_game_draw(dx12_shim->shim_context->mState)) {
 		const size_t drawn = mod_draws.size();
 
-		VkScopeDraw(indexed, count, instances, first, indexed ? vertex_offset : 0, first_instance);
+		const ModDraw bound{count, instances, first, indexed ? vertex_offset : 0, first_instance};
+		VkScopeDraw(indexed, {&bound, 1});
 		if (!opened.mod_draws_failed && mod_draws.size() > drawn) {
 			c.call_info.skip = true;
 			stats.bound_draws++;
@@ -11045,6 +11261,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	bool recorded_pre_draws = false;
 	if (game_drawn) {
 		recorded_pre_draws = record_mod_draws();
+		mod_batches.clear();
 		mod_draws.clear();
 		draw_game();
 	}
@@ -11053,6 +11270,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
 	dx12_perf.after_draw_ticks += __rdtsc() - perf_before;
 	const bool recorded_remaining_draws = record_mod_draws();
+	if ((recorded_pre_draws || recorded_remaining_draws) && ShimNative())
+		reads_shim(VkShimDrawValue());
 	if (!game_drawn && opened.mod_draws_failed)
 		draw_game();
 	const bool idle_draw = game_drawn && stats.mod_draws == mod_draws_before;
@@ -11102,23 +11321,14 @@ static void link_shader_regex()
 		return;
 
 	for (const SeenShader &shader : found) {
-		// Nothing of what a section matches a D3D12 shader by is known,
-		// which leaves the sections that take every shader of a stage
-		Dx12ShaderInfo info = {};
 		ShaderLayout *layout = NULL;
-
-		info.hash = shader.hash;
-		info.stage = (Dx12ShaderStage)shader.stage;
-		link_shader_regex_groups_dx12(&info);
-
-		// and those with patterns that what the shader declares is enough for
 		AcquireSRWLockShared(&registry_lock);
 		auto known = shader_layouts.find(shader.hash);
 		if (known != shader_layouts.end())
 			layout = known->second;
 		ReleaseSRWLockShared(&registry_lock);
-		if (layout && !layout->declarations.empty()
-		    && link_shader_regex_groups_declared(dx12_stage_names[shader.stage], shader.hash, &layout->declarations))
+		if (link_shader_regex_groups(dx12_stage_names[shader.stage], shader.hash,
+			    layout ? &layout->declarations : nullptr).classified)
 			matched_shaders++;
 	}
 }
@@ -11167,18 +11377,24 @@ static void report()
 	UINT64 held = 0, held_shared = 0;
 	LARGE_INTEGER frequency;
 	double per_frame, per_draw;
+	const bool native = ShimNative();
+	char dx12_frame_text[32] = "";
 
 	QueryPerformanceFrequency(&frequency);
 	per_frame = 1000.0 / frequency.QuadPart / 300;
 	per_draw = stats.draws ? 1000000.0 / frequency.QuadPart / stats.draws : 0;
+	if (!native)
+		sprintf_s(dx12_frame_text, " (D3D12 frame %u)", dx12_frame);
 
 	// A note is cut off past a thousand characters
-	VkDumpNote("Mods, frame %u (D3D12 frame %u), since the last of these lines: the engine saw %u draws and skipped %u, mods drew %u times "
+	if (stats.direct_buffers || stats.direct_images)
+		VkDumpNote("  Native file allocations used directly: %u buffers, %u images\n", stats.direct_buffers, stats.direct_images);
+	VkDumpNote("Mods, frame %u%s, since the last of these lines: the engine saw %u draws and skipped %u, mods drew %u times "
 		"of which %u could not be made, %u buffers of mods copied (%llu KB, %u from the GPU), %Iu held; "
 		"index regions hashed %u, found as they were %u, by the copy that uploaded them %u, not mapped %u; per frame the draws took %.2f ms "
 		"waiting for the lock and %.2f ms in the engine, %.2f us a draw; %Iu shaders linked to ShaderRegex (%Iu by what they declare), "
 		"%Iu ShaderOverride hashes, %Iu buffers published\n",
-		vk_frame, dx12_frame, stats.draws, stats.skipped, stats.mod_draws, stats.mod_draws_failed, stats.mirrored,
+		vk_frame, dx12_frame_text, stats.draws, stats.skipped, stats.mod_draws, stats.mod_draws_failed, stats.mirrored,
 		stats.mirrored_bytes >> 10, stats.mirrored_from_gpu, mirrors.size(), stats.regions_hashed, stats.regions_checked,
 		stats.regions_uploaded, stats.regions_unmapped, stats.wait_ticks * per_frame, stats.engine_ticks * per_frame,
 		stats.engine_ticks * per_draw, linked_shaders, matched_shaders, G->mShaderOverrideMap.size(), published.size());
@@ -11198,10 +11414,10 @@ static void report()
 		InterlockedExchange64(&upload_ticks, 0) * per_frame, (int)uploads_mapped_here.done, (long long)(uploads_mapped_here.bytes >> 20),
 		uploads_mapped_here.ticks * 1000.0 / frequency.QuadPart, uploads_mapped_here.longest * 1000.0 / frequency.QuadPart,
 		(int)uploads_mapped_here.refused);
-	VkDumpNote("  Constant buffers of the game: shown %u times, read %u times (%llu KB, %.2f ms per frame), not mapped %u, no buffer seen set at the "
+	VkDumpNote("  Constant buffers of the game: shown %u times, read %u times (%llu KB, %.2f ms per frame), bound as the game's buffer %u times, not mapped %u, no buffer seen set at the "
 		"binding %u; %Iu held, %u made, %u from %Iu sizes kept for reuse. Descriptor sets: %u allocated, buffers written %u times by vkUpdateDescriptorSets and %u times "
 		"by a template; %u layouts of sets the game destroyed kept since the start\n",
-		stats.constants_shown, stats.constants_read, stats.constants_bytes >> 10, stats.constants_ticks * per_frame, stats.constants_unmapped,
+		stats.constants_shown, stats.constants_read, stats.constants_bytes >> 10, stats.constants_ticks * per_frame, stats.constants_direct, stats.constants_unmapped,
 		stats.constants_unbound, published_constants.size(), stats.constants_made, stats.constants_reused, constants_pool.size(), sets_allocated, sets_written, sets_written_by_template,
 		(unsigned)set_layouts_kept);
 	for (const Transient &transient : transients)
@@ -11209,11 +11425,12 @@ static void report()
 	for (const SharedBuffer &shared : shared_buffers)
 		held_shared += shared.size;
 	VkDumpNote("  Storage buffers of the game: shown %u times, not shown %u; %llu KB looked at for the shaders of mods, of which %llu KB "
-		"had changed and went to the D3D12 device, %.2f ms per frame (read %u times by threads of their own, waited for %.2f ms per frame). Buffers of mods for the shaders of the game: %u brought over "
+		"had changed and went to %s, %.2f ms per frame (read %u times by threads of their own, waited for %.2f ms per frame). Buffers of mods for the shaders of the game: %u brought over "
 		"(%llu KB), %u of them from the GPU (%u without leaving it, %llu KB), which %u submissions of the game waited %.2f ms per "
 		"frame for and %u had the GPU wait for; %u descriptor sets made, %Iu held, %llu MB of buffers for them and %llu MB shared with the D3D12 device "
 		"(%u times out of the memory budget for more)\n",
-		stats.views_shown, stats.views_missing, stats.compared_bytes >> 10, stats.uploaded_bytes >> 10, stats.upload_ticks * per_frame,
+		stats.views_shown, stats.views_missing, stats.compared_bytes >> 10, stats.uploaded_bytes >> 10,
+		native ? "the native Vulkan shim" : "the D3D12 device", stats.upload_ticks * per_frame,
 		stats.refreshed_apart, stats.refresh_wait_ticks * per_frame,
 		stats.brought, stats.brought_bytes >> 10, stats.brought_from_gpu, stats.shared, stats.shared_bytes >> 10,
 		stats.submits_waited, stats.submit_ticks * per_frame, stats.submits_chained, stats.sets_made, mod_sets.size(),
@@ -11276,7 +11493,8 @@ static void report()
 		"%u other submissions while something was yet to be brought for the draws\n",
 		stats.presents, stats.presents_apart, stats.frame_submits, stats.frames_counted, stats.frames_unpresented,
 		G->frame_no.load(std::memory_order_relaxed),
-		frames_by_submission ? "counted by the submissions" : "counted by the presents of the D3D12 device",
+		frames_by_submission ? "counted by the submissions"
+			: native ? "counted by the presents of the game" : "counted by the presents of the D3D12 device",
 		stats.overlay_submits, (unsigned)InterlockedExchange(&submits_apart, 0));
 	VkDumpNote("  What mods were given: the GPU was done with it %.1f frames after on average, by the fences after %llu submissions "
 		"(%u could not be followed); %Iu command buffers pending\n",
@@ -11354,10 +11572,11 @@ void VkModsPresent(VkQueue queue)
 
 	if (!engine_reported) {
 		engine_reported = true;
-		VkDumpNote("Vulkan detected: the draws of the game are shown to the engine of the D3D12 device that presents its frames\n");
+		VkDumpNote(ShimNative() ? "Vulkan detected: the draws of the game are shown to the engine of the native Vulkan shim\n"
+			: "Vulkan detected: the draws of the game are shown to the engine of the D3D12 device that presents its frames\n");
 	}
 
-	if (!device_removed_reported && FAILED(removed = dx12_shim->device->GetDeviceRemovedReason())) {
+	if (!ShimNative() && !device_removed_reported && FAILED(removed = dx12_shim->device->GetDeviceRemovedReason())) {
 		device_removed_reported = true;
 		VkDumpNote("*** Frame %u: the D3D12 device that presents the frames has been removed, reason 0x%x. "
 			"Nothing new is shown from here on.\n", vk_frame, removed);
@@ -11403,6 +11622,7 @@ void VkModsPresent(VkQueue queue)
 
 	draw_path_active = !device_lost && (all || (!dx12_mods_disabled && G->fix_enabled && !wanted_hashes.empty()));
 
+	ShaderStats::report(vk_frame);
 	if (G->vk_dump_hashes && !(vk_frame % 300))
 		report();
 
@@ -11690,7 +11910,7 @@ void VkModsDeviceLost(VkQueue queue)
 	Dx12ShimLock();
 	VkDumpNote("*** Frame %u (FRAME_NUMBER %u): the game's Vulkan device has been lost, which a call on queue %p returned. "
 		"Nothing is drawn for mods from here on.\n", vk_frame, G->frame_no.load(std::memory_order_relaxed), queue);
-	if (dx12_shim) {
+	if (dx12_shim && !ShimNative()) {
 		UINT64 signalled;
 		ID3D12Fence *fence = Dx12ShimFence(&signalled);
 
@@ -11722,6 +11942,6 @@ void VkModsDeviceLost(VkQueue queue)
 
 	// Without the lock, which the game's other threads still take. dx12_shim
 	// does not go away once made.
-	if (dx12_shim)
+	if (dx12_shim && !ShimNative())
 		note_dred();
 }

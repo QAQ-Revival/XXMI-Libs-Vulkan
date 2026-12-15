@@ -125,6 +125,7 @@ void Dx12DrawPathFrameEnded();
 // After the configuration was read again, which threw away what was worked
 // out for the game's shaders
 void Dx12DrawPathConfigReloaded();
+void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild *owner);
 // After command lists were run outside of a draw and of the above, with the
 // lock still held: they may have assigned to what the draws not stopped for
 // go by
@@ -138,10 +139,6 @@ void Dx12ToggleMods();
 // A list of ours failed to close: mods stay off until the game restarts, as
 // what failed would fail again
 void Dx12ModsFaulted(HRESULT hr);
-
-// What marking a shader does while hunting: writes the shader as the game
-// gave it to ShaderFixes, for dxc or a disassembler to take from there
-void Dx12DumpMarkedShader(UINT64 hash, const char *type);
 
 // The engine's half of a scope, for a draw that is not on a D3D12 list: of a
 // Vulkan game (vk/VkDrawPath), which answers what the functions below are
@@ -165,15 +162,15 @@ bool Dx12FilterOnlyChecks(const Dx12DrawFilter *filter, Dx12DrawFilter *worked_o
 // and what they return is not referenced.
 bool Dx12InDrawScope();
 Dx12GraphicsCommandList *Dx12DHashCommandList();
+bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 
-// Four bytes of the game's constant buffer at the register, read on the CPU
+// A range of the game's constant buffer at the register, read on the CPU
 // while the call is recorded. False unless the buffer is in upload memory, the
 // bytes lie within the size the shader declares for it, and `bound` (what the
 // shim context has at the slot) is null or the buffer published for it.
-bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, UINT *bits);
+bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, void *data, UINT bytes);
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
-std::span<const ShaderResourceType> Dx12ScopeShaderResourceTypes(wchar_t shader_type);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
 Dx12GraphicsCommandList* Dx12ScopePostSkinList(const ShimResource *resource = nullptr);
 bool Dx12ScopePostSkinReady();
@@ -217,12 +214,22 @@ public:
 };
 ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot);
 ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT slot);
+DXGI_FORMAT Dx12ScopePixelFormat(UINT slot);
+bool Dx12MaterialDescriptorsCurrent(UINT slots);
 ID3D11Resource* Dx12ScopePixelResource(UINT slot);
 ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(UINT slot);
 // For a compute shader of a mod that writes what the game has at the
 // register: a view of a buffer of ours that stands in for the game's. NULL if
 // there is nothing a mod could write.
 ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot);
+struct ModDraw {
+	UINT count, instances, start;
+	INT base_vertex;
+	UINT start_instance;
+};
+
+bool Dx12CanBatchDraws();
+void Dx12ScopeDrawBatch(bool indexed, std::span<const ModDraw> draws);
 void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance);
 void Dx12ScopeUnsupported(const char *what);
 // For a ps-s0 = ... line of a mod, which only does something on D3D11 so far

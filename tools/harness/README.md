@@ -5,6 +5,40 @@ does, without a game. Each folder builds its own program, makes a run folder
 with the DLL to test, and has a check script that exits with 1 when a check
 fails.
 
+For memory comparisons, set `Logging.log_level=info` and
+`Logging.resource_memory_stats=1` before startup. Compare the same scene and
+frame numbers. Local usage and budget are process estimates from DXGI or
+Vulkan. Private commit and working set include the host. File, copy pool and
+generated payloads count live resource objects created while tracking was
+enabled, once per allocation even when several names share it. These sizes
+exclude alignment, driver overhead and backend mirrors. They do not measure
+residency and should not be added to process totals.
+
+To exercise pressure recovery, use an isolated run with a file buffer of
+at least 1 MiB, a stride dividing its length and a single command such as
+`cs-t0 = copy ResourceInput`. Unbind it after use. Read a known value
+through the slot with `store` before and after the idle interval. On D3D11
+and native Vulkan, lower `Rendering.resource_evict_budget_percent` below
+the observed usage ratio and set `Rendering.resource_evict_idle_seconds=1`.
+Allow multiple 60-frame checks after the idle interval for the background
+read and release. The cumulative suspended bytes should rise once, then
+restored bytes should rise on reuse. Test with an unchanged file and with
+the test copy removed after suspension. A file changed before suspension
+must keep its GPU allocation. A driver can retain freed storage.
+
+For the short cache lifetime case, use `resource_cache_mb=-1` and
+`resource_cache_seconds=1` at 30 FPS. Load the file once, then leave
+the slot unbound. The next 60-frame check is about two seconds after
+the background read starts. Even if its cached bytes are already a
+second old, the idle buffer should still be released and restored on reuse.
+
+Compare with a resident run (`resource_evict_budget_percent=0`) and first
+loads with `prefetch_resource_files` off and on. Record the first affected
+frame separately from steady-state time. The OS can cache all file reads.
+On D3D12 use `dx12_evict_budget_percent` and `dx12_evict_idle_seconds`
+instead, and check residency failures in the D3D12 report. Keep stress
+settings in the test directory.
+
 The harness windows are hidden by default. Set `XH_VISIBLE=1` to show them,
 for example `XH_VISIBLE=1 bash tools/harness/dx12/check.sh`. Rendering, GPU
 copies and presents still run with a hidden window. The `skin` stall
@@ -12,7 +46,87 @@ diagnostic shows its window because it checks foreground-window behavior.
 Rebuild each harness and copy the new executable into existing run folders
 to apply this behavior there; the DLL does not need rebuilding.
 
+## Shader cache compatibility
+
+The default `[Rendering] shader_cache_policy = 1` shares compatible disk entries
+across DLL builds. Set it to `0` to isolate entries by DLL build. Both policies
+keep the existing enable flags, integrity checks and size limits. The first run
+after switching from older keys populates new entries as shaders are used.
+If strict mode cannot identify the DLL, it disables shader disk caching and
+retries identification on the next configuration reload.
+
+The build runs [generate-shader-compatibility.ps1](../generate-shader-compatibility.ps1)
+before compiling the DLL. Each domain hashes its listed sources with normalized
+line endings. In shared files the paired `ShaderCache begin` and `ShaderCache end`
+directives delimit the tracked implementation. Keep these inputs up to date when
+moving code. For a change to an untracked dependency or compiler setting that
+can affect output, extend the input list or bump the affected domain revision.
+Missing sources and broken boundaries fail the build. Runtime tool identities
+use the contents of the loaded module files and are computed once on first use.
+
+D3D11 stores match indices relative to the ordered candidates for the original
+shader model. Changing only commands or `filter_index` relinks the current
+commands without changing the disk key. A signature assembly revision change
+only rebuilds entries containing patched bytecode. The shared DXBC assembler
+also checks instructions during disassembly, so changes there invalidate analysis.
+In compatible mode the regex input omits the build number and time. Exports
+retain diagnostic information. Use strict mode for patterns matching that metadata.
+
+To check an update, run two builds with different version metadata against
+the same isolated cache and compare frame traces and file modification times.
+Repeat with strict mode and confirm the second build creates separate entries.
+The shader statistics distinguish unavailable files, invalid file contents and
+DXBC assembly revision mismatches. An unavailable file can mean a new shader,
+a changed key, eviction or an I/O error.
+
 ## Timing
+
+To profile shader work on D3D11, D3D12 or Vulkan, set `shader_cache_stats = 1`
+and `log_level = info` in `[Logging]`. The log gives cumulative counts and CPU
+times through frame 4 and every 300 frames. Patch time includes nested compiler
+operations. Queue wait measures the delay before a patch worker starts a job.
+Pending draws include D3D11 dispatches. Keep `export_fixed = 0` on D3D11 and
+`vk_dump_hashes = 0` on Vulkan when measuring reuse. Both options regenerate
+assembly text and bypass patch cache reads.
+Use a fresh process for each disk-cache measurement. Compile totals include
+FXC, DXIL, SPIR-V, the SPIR-V capability probe and input signature recompiles.
+Include reads and contended compiler lock waits can overlap those timings or
+preprocessing. First use times CustomShader object setup, including any
+synchronous compilation. Draw wait covers explicit waits for prepared shader
+or pipeline results. Driver time includes D3D11 shader creation and D3D12
+and Vulkan pipeline creation. These are cumulative CPU intervals across
+threads and should not be summed to estimate frame times.
+
+Compare the default `[Rendering] shader_precompile_limit = 32` with zero
+in separate processes. The limit applies to distinct CustomShader stages
+per configuration load and to queued D3D12 ShaderRegex pipelines. CustomShader
+preparation requires `cache_shaders = 1`, `recursive_include = 1` and a
+nonzero memory budget. The worker prioritises previously used DXC stages,
+then follows references from both halves of `[Present]`. A conditional
+reference can go unused. Preparation measures background requests. Prepared
+hits count completed results reused by a consumer before eviction. Pipeline
+preparation measures successful D3D12 variant creation on the worker.
+Zero also defers Vulkan variant scheduling until the stage patches are ready.
+For D3D11, compare `shader_regex_background = 0` and `2` separately.
+
+The six managed subdirectories of `cache_directory\Shaders\v2` share
+`[Rendering] shader_cache_size_mb` (512 MiB by default). A writer reserves
+space in `xxmi-usage` before replacing a file. Reservations can overestimate
+space until the next capacity check, which recounts the files and removes
+the oldest managed entries if necessary. A contended or unwritable directory
+can skip a write. D3D11, D3D12 and Vulkan queue both patch and CustomShader
+writes in the background. Queued CustomShader bytecode is available before
+publication. Reusing a retained compilation retries a failed write. Writes
+still pending at process exit may be lost. Previous formats are ignored and
+left in place.
+
+`shader_cache_memory_mb` (128 MiB by default) limits retained CustomShader
+sources, includes, diagnostics and bytecode across reloads. Set it to zero
+to measure disk reuse without this layer. Reported byte counts exclude
+allocator overhead, live shader and pipeline objects, and file system cache.
+The queue peak counts buffered payloads including the active write, with a
+64 MiB limit and at most 4096 paths. Merged and dropped counts are requests.
+Evictions count files.
 
 The `cpu/dx11`, `dx12` and `vk` harnesses run their frame thread on logical
 processor 4 at high priority and keep their other threads, including the
@@ -133,6 +247,9 @@ the settings that harness needs. To change more settings, append
   load when it puts a hook for each export on that one function.
 - `check.sh ref`: compares the pictures of `run` and `ref` with the mod in
   `case/Mods` and with `test.ini`.
+- `check.sh dxil-cache` compares rendered frames across processes, including
+  cache reuse, corrupted files, edited patterns, match-only commands, PSO
+  rejection with identical bytecode and failed cache writes.
 - `check.sh dxil-legacy-atlas` checks that a legacy atlas patch changes the
   output of a native DXIL shader with both the original and relocated resource
   registers. Set `DXC` to the Windows SDK's `dxc.exe` if it is outside PATH.
@@ -155,6 +272,22 @@ machines, for example `CHECK_SECONDS=2 bash check.sh`. The harness accepts
 `--frames N` to replace its normal duration limit and `--min-seconds N`
 to require a minimum duration as well. Timing and profiling runs retain
 their existing duration defaults.
+
+`run` and `ref` use the default `vk_backend` of their DLL: `native`, or
+`d3d12` for a DLL without the setting. To run the checks on the D3D12
+backend, make another folder and name it in `CHECK_DIR`:
+
+```
+bash setup.sh run-d3d12 "" Rendering.vk_backend=d3d12
+CHECK_DIR=run-d3d12 bash check.sh tests fg filter submits upload lowmip bind2
+```
+
+The `native*` checks make folders for both backends themselves.
+
+For a live reload, build `cpu/dx11/build.bat` for the desktop client, then run
+`bash setup.sh reload ../../../x64/Release/d3d11.dll Desktop.channel=1 Rendering.vk_backend=native`
+and `python check_reload.py reload` from `tools/harness/vk`. The same pipeline
+must draw the compute shader's output after replacing the plain override.
 
 - `check.sh tests`: draws every `case/tests/test_*.ini` and `bench_*.ini`
   with `run` and with `ref`. The pixels and the picture checksum have to match.
@@ -208,10 +341,12 @@ timings and byte counts with hash dumping and general logging disabled. It
 also switches a namespaced mod variable ON/OFF/ON to check summary boundaries,
 checks that the `spike_log_command_detail` self times add up to the command list
 execution, then disables spike logging to check that no log is created. Prepare an isolated
-folder with `vk/setup.sh` first; the check restores its ini files.
+folder with `vk/setup.sh` first; the check keeps the folder's `vk_backend` and
+restores its ini files.
 After both custom bindings are cleared, metadata-only draws compare no shadow pages.
 The spike check also runs the two overlapping SRVs without the intervening CBV,
-checks the picture at frame 100, and expects 8192 compared bytes per frame. The
+checks the picture at frame 100, and expects 8192 compared bytes per frame on the
+d3d12 backend and none on the native backend, which binds the game's buffer. The
 `vkQueueSubmit` timing sums the elapsed time inside the scene's submit calls per frame
 and reports the median after the first 30 frames.
 

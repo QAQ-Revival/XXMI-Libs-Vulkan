@@ -4,10 +4,19 @@ An actively maintained fork of [SpectrumQT/XXMI-Libs-Package](https://github.com
 
 This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan modding paths, extended INI scripting features (such as video textures, sampler states, and DXIL/SPIR-V `ShaderRegex`), hot-path performance optimizations, a reworked hooking layer, and an optional IPC channel for desktop integration.
 
+## Installation
+
+**Nahida Desktop is optional.** You can use this fork with [XXMI Launcher](https://github.com/SpectrumQT/XXMI-Launcher) and keep your existing mods and game settings.
+
+* **XXMI Launcher users** — Follow the [manual installation guide](docs/INSTALLATION.md) to choose files from the [latest release](https://github.com/myparsleycat/XXMI-Libs-Package-Forked/releases/latest), verify the loaded DLL, or restore the original runtime.
+* **Nahida Desktop users** — Install and update the runtime through Nahida Desktop.
+* **RabbitFX users** — Extract the matching [material profile](docs/INSTALLATION.md#rabbitfx-material-profiles) from the DLL release into your importer's `Mods` folder.
+* **Launcher developers** — See [Runtime Dependencies](docs/runtime-dependencies.md) for automated installation.
+
 ## What's New in This Fork
 
 ### Rendering & Multi-API Support
-* **Experimental DirectX 12 and Vulkan support**: Enabled by default via `[Rendering] extended_rendering = 1` in [`Dependencies/d3dx.ini`](Dependencies/d3dx.ini). The rendering API is detected automatically while D3D11 games retain their native path (set `extended_rendering = 0` and restart the game for D3D11-only mode). Vulkan currently requires a driver presentation path through a D3D12 swap chain.
+* **Experimental DirectX 12 and Vulkan support**: Enabled by default via `[Rendering] extended_rendering = 1` in [`Dependencies/d3dx.ini`](Dependencies/d3dx.ini). The rendering API is detected automatically while D3D11 games retain their native path (set `extended_rendering = 0` and restart the game for D3D11-only mode). Vulkan defaults to the native backend. Only the D3D12 backend requires the driver to present through a D3D12 swap chain.
 * **DXIL & SPIR-V `ShaderRegex`**: Patch Direct3D 12 DXIL shaders via [`DxilPattern`](docs/ini-language-extensions/dxil-shader-regex/README.md) and Vulkan SPIR-V vertex/pixel shaders via [`SpirvPattern`](docs/ini-language-extensions/spirv-shader-regex/README.md) (with on-disk caching via `vk_cache_patched_shaders`).
 * **Cross-API texture dHash filtering**: Perceptual texture hash matching works across D3D11, D3D12, and Vulkan ([Texture Filtering](docs/ini-language-extensions/filters/texture-filtering.md)).
 * **Frame Generation & Smooth Motion compatibility**: Improved handling for frame-generated presents, NVIDIA Smooth Motion, and optional multithreaded D3D11 device creation (`force_multithreaded_device`).
@@ -15,6 +24,7 @@ This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan mo
 
 ### Extended INI Language
 See [Extended INI Language](docs/ini-language-extensions/README.md) for the complete reference. Notable additions in this fork include:
+* [Native materials](docs/ini-language-extensions/materials/README.md) support draw-scoped texture binding, emission, cutout, color adjustment and per-mod RabbitFX texture overrides.
 * **Video textures (`type = Video`)**: Hardware-accelerated Media Foundation video playback directly into a `Texture2D` across D3D11, D3D12, and Vulkan ([Video Textures](docs/ini-language-extensions/resources/video-textures.md)).
 * **Sampler states (`type = SamplerState`)**: Declare custom sampler states as INI resources and bind them to `<stage>-s<slot>` ([Sampler States](docs/ini-language-extensions/resources/sampler-states.md)).
 * **Shader draw scope & shader resources**: Fine-grained control over shader draw callbacks and custom shader bindings ([Shader Draw Scope](docs/ini-language-extensions/command-lists/shader-draw-scope.md)).
@@ -51,7 +61,8 @@ Each release publishes `d3d11.dll`, the injector `3dmloader.dll`, `d3dcompiler_4
 
 | Library | Used for |
 | --- | --- |
-| `dxcompiler.dll`, `dxil.dll` | Compiling and signing mod HLSL shaders to DXIL on D3D12 games whose shaders use DXIL |
+| `dxcompiler.dll` | Compiling mod HLSL shaders to DXIL for D3D12 or SPIR-V for native Vulkan |
+| `dxil.dll` | Signing DXIL shaders for D3D12 |
 | `SPIRV-Tools-shared.dll` | Disassembling, assembling, and validating SPIR-V shaders for Vulkan `ShaderRegex` |
 
 If an optional library is absent, only its corresponding feature is disabled and noted in the log. Release assets are published with GitHub build provenance attestations. See [Runtime Dependencies](docs/runtime-dependencies.md) for launcher integration and release packaging details.
@@ -86,6 +97,7 @@ Regression tests, synthetic D3D11/D3D12/Vulkan harnesses, CPU benchmarks, and de
 
 | Document | Description |
 | --- | --- |
+| [Installation](docs/INSTALLATION.md) | Manual installation with XXMI Launcher, updates, troubleshooting, and rollback |
 | [Extended INI Language](docs/ini-language-extensions/README.md) | Commands, expressions, filters, pools, video textures, sampler states, and DXIL/SPIR-V `ShaderRegex` |
 | [Runtime Dependencies](docs/runtime-dependencies.md) | Sidecar DLL manifest schema, launcher installation rules, and release asset packaging |
 | [Desktop Channel Protocol](docs/desktop-channel.md) | Named-pipe IPC protocol v1 for Nahida Desktop (INI variables and D3D11 overlay) |

@@ -2,19 +2,22 @@
 from contextlib import contextmanager
 import ctypes
 import msvcrt
+import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 from threading import Timer
+from time import monotonic, sleep
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
 
-def configure(directory, shader, *, recursive=True, disk=False):
+def configure(directory, shader, *, recursive=True, disk=False, memory=128, policy=1):
     (directory / "d3dx.ini").write_text(f"""[Logging]
 log_level = info
 [System]
@@ -23,7 +26,10 @@ config_initialization_delay = -1
 [Hunting]
 reload_config = no_modifiers VK_F10
 [Rendering]
+cache_directory = ShaderCache
 cache_shaders = {int(disk)}
+shader_cache_policy = {policy}
+shader_cache_memory_mb = {memory}
 recursive_include = {int(recursive)}
 [CustomShaderReload]
 ps = {shader}
@@ -196,27 +202,72 @@ def check_volume_guid_include(directory):
 
 
 def check_disk_cache(directory):
+    folder = directory / "ShaderCache" / "Shaders" / "v2" / "Compiled" / "DXBC"
+
+    def wait_for_publication(expected=None, *, exclude=None):
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            for path in folder.glob("*.bin"):
+                if path != exclude and path.is_file() and (expected is None or path.read_bytes() == expected):
+                    return path
+            sleep(0.01)
+        raise AssertionError("the compiled shader was not published with the expected contents")
+
     configure(directory, "disk.hlsl", disk=True)
     (directory / "disk.hlsl").write_text('#include "disk-leaf.hlsl"\nfloat4 main(): SV_Target { return COLOR; }')
     leaf = directory / "disk-leaf.hlsl"
-    leaf.write_text("#define COLOR 1\n")
+    leaf.write_text("#define COLOR 1".ljust(len("#error disk_include_changed")) + "\n")
     with harness(directory) as reload:
-        binary, = directory.glob("disk.ps_5_0.*.bin")
-        binary.unlink()
-        binary.mkdir()  # A directory at the cache path makes the write fail.
         reload()
+        binary = wait_for_publication()
+    first, = reload_logs(directory)
+    assert "Reused compiled custom shader:" in first, "a disk write discarded the in-memory result"
+    assert list(folder.glob("*.bin")) == [binary]
+    cached_bytes = binary.read_bytes()
+    binary.write_bytes(cached_bytes[:-1] + bytes([cached_bytes[-1] ^ 1]))
+    with harness(directory) as reload:
+        assert wait_for_publication(cached_bytes) == binary, "a damaged shader was not rebuilt"
+        binary.unlink()
+    binary.mkdir()
+    with harness(directory) as reload:
         reload()
         binary.rmdir()
         reload()
-        assert binary.is_file(), "F10 did not retry saving the disk cache"
+        assert wait_for_publication(cached_bytes) == binary, "F10 did not retry saving the disk cache"
+    retry, _ = reload_logs(directory)
+    assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
+    configure(directory, "disk.hlsl", disk=True, memory=0)
+    with harness(directory) as reload:
         reload()
+    uncached, = reload_logs(directory)
+    assert "Loaded cached shader:" in uncached, "zero memory budget must preserve disk reuse on F10"
+    with harness(directory) as reload:
+        configure(directory, "disk.hlsl", disk=True, memory=0, policy=0)
+        with read_handle(directory / "d3d11.dll", share=0):
+            reload()
+            reload()
+            assert list(folder.glob("*.bin")) == [binary], "strict mode wrote a cache without identifying the DLL"
+        reload()
+        wait_for_publication(exclude=binary)
+        reload()
+    locked, retry, restored, warm = reload_logs(directory)
+    assert all("Loaded cached shader:" not in section for section in (locked, retry, restored)), \
+        "strict mode reused a cache without identifying the DLL"
+    assert "Loaded cached shader:" in warm, "strict mode did not recover after unlocking the DLL"
+    configure(directory, "disk.hlsl", disk=True)
+    os.utime(binary, (1000000000, 1000000000))
+    with harness(directory) as reload:
+        reload()
+        assert binary.stat().st_mtime == 1000000000, "a disk hit rewrote a valid shader"
+        stamp = leaf.stat().st_mtime_ns
         leaf.write_text("#error disk_include_changed\n")
+        os.utime(leaf, ns=(stamp, stamp))
         reload()
         configure(directory, "disk.hlsl", disk=False)
         reload()
-    _, retry, _, cached, changed, disabled = reload_logs(directory)
-    assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
-    assert "Loaded cached shader:" in cached, "an unchanged shader missed the disk cache"
+    assert "Loaded cached shader:" in (directory / "d3d11_log.txt").read_text(errors="replace").split("Reloading d3dx.ini...")[0]
+    cached, changed, disabled = reload_logs(directory)
+    assert "Reused compiled custom shader:" in cached, "a disk hit was not reused in memory"
     assert "disk_include_changed" in changed, "F10 accepted stale bytecode after a disk-cached include changed"
     assert "disk_include_changed" in disabled and "Loaded cached shader:" not in disabled, \
         "F10 read an existing cache with cache_shaders disabled"
@@ -231,6 +282,361 @@ def check_disk_cache_preprocessor_warning(directory):
     reused, = reload_logs(directory)
     assert "Reused compiled custom shader:" in reused, \
         "F10 recompiled a shader whose preprocessing warned while cache_shaders was enabled"
+
+
+def check_regex_cache(directory):
+    cache = directory / "RegexCache"
+    ini = directory / "d3dx.ini"
+
+    def render(enabled, background=0, model="ps_5_0", *, export=False, color="1.0, 0.0", deep=False,
+               extra="", command="", policy=1, replace_header="[ShaderRegexProbe.Pattern.Replace]"):
+        instruction = f"mov o0.xyzw, l({color}, 0.0, 1.0)"
+        # Grow the intermediate text past the output buffer and exhaust the default JIT stack.
+        patterns = f"""[ShaderRegexA]
+shader_model = {model}
+[ShaderRegexA.Pattern]
+^ret$
+[ShaderRegexA.Pattern.Replace]
+{'x' * 256}ret
+[ShaderRegexB]
+shader_model = {model}
+[ShaderRegexB.Pattern]
+^(?<prefix>x+)ret$
+[ShaderRegexB.Pattern.Replace]
+{'${prefix}' * 24}ret
+""" if deep else ""
+        ini.write_text(f"""[System]
+config_initialization_delay = -1
+[Rendering]
+override_directory = ShaderFixes
+cache_directory = RegexCache
+cache_shaders = {int(enabled)}
+export_fixed = {int(export)}
+shader_regex_background = {background}
+shader_cache_policy = {policy}
+{extra}{patterns}[ShaderRegexProbe]
+shader_model = {model}
+{command}
+[ShaderRegexProbe.Pattern]
+{"^(?<part>x|y)+ret$" if deep else "^ret$"}
+{replace_header}
+{instruction}\\nret
+""")
+        subprocess.run([directory / "harness.exe", "warp", "check", "chars=0", "frames=8",
+                        "warmup=2", "scenery=5", "ui=1", "materials=2"], cwd=directory,
+                       check=True, stdout=subprocess.DEVNULL, timeout=60)
+        if export:
+            exports = list(cache.glob("*_regex.txt"))
+            assert exports and all(instruction.encode() in path.read_bytes().splitlines() for path in exports), \
+                "exported assembly does not match the active patch"
+        return (directory / "frames.txt").read_bytes()
+
+    baseline = render(False, model="ps_4_0")
+    expected = render(True, export=True)
+    assert expected != baseline, "probe did not change the pixel shaders"
+    entries = list(cache.rglob("*.bin"))
+    assert entries, "missing ShaderRegex patch"
+    originals = {entry: entry.read_bytes() for entry in entries}
+    for entry, data in originals.items():
+        entry.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    assert render(False) == expected, "disabled cache read a damaged patch"
+    assert all(entry.read_bytes() != data for entry, data in originals.items()), "disabled cache wrote files"
+    assert render(True) == expected, "corrupt patch changed the draw trace"
+    assert all(entry.read_bytes() == data for entry, data in originals.items()), "damaged entries not repaired"
+    for entry in entries:
+        entry.write_bytes(b"")
+    assert render(True, 2) == expected, "background recovery changed the draw trace"
+    assert all(entry.read_bytes() == data for entry, data in originals.items()), "background writes lost a patch"
+    for entry in entries:
+        os.utime(entry, (1000000000, 1000000000))
+    assert render(True, 2) == expected, "cached background patch changed the draw trace"
+    assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "valid patches were rewritten"
+    unrelated = "[ShaderRegexA]\nshader_model = cs_5_0\nhandling = skip\n"
+    assert render(True, extra=unrelated) == expected, "cached patch linked the wrong group's commands"
+    assert set(cache.rglob("*.bin")) == set(entries), "unrelated model invalidated ShaderRegex entries"
+    skipped = render(False, command="handling = skip")
+    assert skipped != expected, "skip command did not affect the probe"
+    assert render(True, 2, extra=unrelated, command="handling = skip") == skipped, "stale cached commands"
+    assert set(cache.rglob("*.bin")) == set(entries), "command-only change invalidated the patch"
+    assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "matching entries were rebuilt"
+    assert render(True, policy=0) == expected
+    assert set(cache.rglob("*.bin")) != set(entries), "strict and compatible entries overlapped"
+    # The same text without brackets is part of the pattern, which can no longer match.
+    assert render(True, replace_header="ShaderRegexProbe.Pattern.Replace") == baseline, \
+        "a pattern line was mistaken for a replacement section in the disk cache"
+    version = ("[ShaderRegexA]\nshader_model = ps_5_0\nhandling = skip\n"
+               "[ShaderRegexA.Pattern]\nusing 3Dmigoto v\n")
+    assert render(False, extra=version, policy=0) == skipped, "strict mode lost version-dependent patterns"
+    assert render(False, extra=version) == expected, "compatible analysis exposed build metadata"
+    green = render(True, color="0.0, 1.0")
+    assert green != expected, "changed replacement reused a stale patch"
+    assert render(True, export=True, color="0.0, 1.0") == green
+    assert render(True, 2, export=True) == expected
+    assert render(False, deep=True) == expected, "deep regex lost the replacement"
+
+
+def check_command_list_redirect(directory):
+    ini = directory / "d3dx.ini"
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+
+    def configure_redirect(digit):
+        ini.write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+[CommandListDefault]
+$result = $result * 10 + 1
+post $result = $result * 10 + 2
+[CommandListOther]
+$result = $result * 10 + {digit}
+post $result = $result * 10 + 4
+[Present]
+$result = 0
+pre CommandListDefault = ref CommandListOther
+pre run = CommandListDefault
+pre CommandListDefault = null
+pre run = CommandListDefault
+""")
+
+    configure_redirect(3)
+    with harness(directory) as reload:
+        configure_redirect(5)
+        reload()
+        assert "$result = 3412" in settings.read_text().splitlines(), "run lost the redirected or restored pre/post commands"
+        reload()
+        assert "$result = 5412" in settings.read_text().splitlines(), "F10 kept the previous command list"
+
+
+def check_command_dependencies(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $mode = 0
+global $digit = 0
+[CommandListAppend]
+if $mode == 0
+    if x0 === -0.0
+        $digit = 2
+    else
+        $digit = 1
+    endif
+else if $mode == 1
+    $digit = 3
+else
+    $digit = 4
+endif
+y0 = ($digit + 1) * 2
+$result = $result * 10 + y0 / 2
+[Present]
+$result = 0
+$mode = 0
+x0 = 0
+run = CommandListAppend
+y0 = 0
+run = CommandListAppend
+x0 = -0.0
+run = CommandListAppend
+$mode = 1
+run = CommandListAppend
+$mode = 2
+run = CommandListAppend
+""")
+    with harness(directory) as reload:
+        reload()
+        assert "$result = 22345" in settings.read_text().splitlines(), "a repeated run lost a write or used stale inputs"
+
+
+def check_command_paths(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    tests = "".join(f"if x{i} == 1\n    $sum = $sum + {i + 1}\nendif\n" for i in range(19))
+    (directory / "d3dx.ini").write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $sum = 0
+[CommandListPick]
+$sum = 0
+if (y0 + 1) * 2 == 4
+    $sum = time
+endif
+{tests}if $sum == 35
+    $sum = 8
+endif
+$result = $result * 100 + $sum
+[Present]
+$result = 0
+y0 = 0
+x0 = 0
+x18 = 0
+x15 = 1
+run = CommandListPick
+x18 = 1
+run = CommandListPick
+x18 = 0
+run = CommandListPick
+x0 = 1
+run = CommandListPick
+""")
+    with harness(directory) as reload:
+        reload()
+        assert "$result = 16081617" in settings.read_text().splitlines(), "a cached path missed a changed input or a dependent write"
+
+
+def check_reference_bindings(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+
+    def configure_buffers(data):
+        (directory / "d3dx.ini").write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $sizes = 0
+[ResourceA]
+type = Buffer
+bind_flags = shader_resource
+format = R32_UINT
+data = 7
+[ResourceB]
+type = Buffer
+bind_flags = shader_resource
+format = R32_UINT
+data = {data}
+[ResourceAlias]
+[CommandListBind]
+ps-t63 = ref ResourceAlias
+ps-t64 = ref ResourceA
+vs-t127 = ref ResourceAlias
+$sizes = $sizes * 10 + ps-t63->size / 4
+$sizes = $sizes * 10 + vs-t127->size / 4
+[Present]
+$sizes = 0
+pre ResourceAlias = ref ResourceA
+pre run = CommandListBind
+pre ResourceAlias = ref ResourceB
+pre run = CommandListBind
+post $result = $sizes * 10 + ps-t64->size / 4
+post $result = $result * 10 + vs-t127->size / 4
+""")
+
+    configure_buffers("8 9")
+    with harness(directory) as reload:
+        configure_buffers("8 9 10")
+        reload()
+        assert "$result = 112212" in settings.read_text().splitlines(), "a batch or single bind lost a view across Present"
+        reload()
+        assert "$result = 113313" in settings.read_text().splitlines(), "F10 kept the old resource binding"
+
+
+def check_resource_cache_reload(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Rendering]
+resource_cache_mb = 8
+[ResourceFirst]
+type = Buffer
+stride = 16
+filename = input.buf
+[ResourceSecond]
+type = Buffer
+stride = 16
+filename = input.buf
+[ResourceFile]
+type = Buffer
+format = R32_FLOAT
+bind_flags = shader_resource
+filename = input.buf
+[Constants]
+global $probe = 0
+global persist $result = 0
+global persist $distinct = 0
+[Present]
+pre cs-t9 = copy ResourceFirst
+pre cs-t10 = copy ResourceSecond
+pre $distinct = @cs-t9 && @cs-t10 && @cs-t9 != @cs-t10
+pre store = $probe, ResourceFile, 0
+pre $result = $probe
+""")
+    source = directory / "input.buf"
+    source.write_bytes(struct.pack("<f", 123) + bytes((1 << 20) - 4))
+    stamp = source.stat()
+    with harness(directory) as reload:
+        reload()
+        reload()
+        assert "$result = 123" in settings.read_text().splitlines()
+        assert "$distinct = 1" in settings.read_text().splitlines(), "two file copies need independent buffers"
+        with source.open("r+b") as handle:
+            handle.write(struct.pack("<f", 456))
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        # The first F10 saves the old frame. The next saves the new binding.
+        reload()
+        reload()
+        assert "$result = 456" in settings.read_text().splitlines(), "F10 reused stale file bytes"
+
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+[Rendering]
+shader_regex_background = 0
+[ResourceFile]
+type = Buffer
+stride = 16
+filename = input.buf
+[ShaderRegexConcurrent]
+shader_model = ps_5_0
+cs-t9 = copy ResourceFile
+[ShaderRegexConcurrent.Pattern]
+^ret$
+""")
+    with source.open("r+b") as file:
+        file.truncate(16 << 20)
+    subprocess.run([directory / "harness.exe", "warp", "concurrent-bind", "materials=1"],
+                   cwd=directory, check=True, timeout=60)
+
+
+@contextmanager
+def read_handle(path, share):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    reader = kernel.CreateFileW(str(path), 0x80000000, share, None, 3, 0x80, None)
+    if reader == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        kernel.CloseHandle(reader)
 
 
 def check_locked_user_config(directory):
@@ -251,22 +657,10 @@ global persist $probe = 0
     settings.write_text("[Constants]\n$probe = 1\n")
 
     # A reader allows the reload to read stale settings but blocks replacing the file.
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateFileW.argtypes = [
-        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
-        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
-    ]
-    kernel.CreateFileW.restype = ctypes.c_void_p
-    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
     with harness(directory) as reload:
         ini.write_text(config)
-        reader = kernel.CreateFileW(str(settings), 0x80000000, 0x3, None, 3, 0x80, None)
-        if reader == ctypes.c_void_p(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
+        with read_handle(settings, share=0x3):
             reload()
-        finally:
-            kernel.CloseHandle(reader)
         reload()
     assert len(reload_logs(directory)) == 2, "F10 was canceled because the persistent settings could not be saved"
     assert "$probe = 9" in settings.read_text(), "F10 lost the pending value after the failed save"
@@ -288,5 +682,11 @@ if __name__ == "__main__":
         check_volume_guid_include(directory)
         check_disk_cache(directory)
         check_disk_cache_preprocessor_warning(directory)
+        check_regex_cache(directory)
+        check_command_list_redirect(directory)
+        check_command_dependencies(directory)
+        check_command_paths(directory)
+        check_reference_bindings(directory)
+        check_resource_cache_reload(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

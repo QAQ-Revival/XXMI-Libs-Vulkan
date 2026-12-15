@@ -29,6 +29,8 @@
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
+    <ClCompile Include="Material.cpp" />
+    <ClCompile Include="RabbitFX.cpp" />
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
@@ -90,11 +92,14 @@
     <ClCompile Include="dx12\MergeCheck.cpp" />
     <ClCompile Include="dx12\DrawPath.cpp" />
     <ClCompile Include="dx12\Dxc.cpp" />
+    <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
+    <ClCompile Include="dx12\DxilPatchCache.cpp" />
     <ClCompile Include="dx12\DxilAtlas.cpp" />
     <ClCompile Include="dx12\DxilMetadata.cpp" />
     <ClCompile Include="dx12\LatencyMarkers.cpp" />
     <ClCompile Include="dx12\PresentPass.cpp" />
+    <ClCompile Include="dx12\FrameDriver.cpp" />
     <ClCompile Include="dx12\ShimContext.cpp" />
     <ClCompile Include="dx12\ShimDevice.cpp" />
     <ClCompile Include="dx12\ShimObjects.cpp" />
@@ -104,6 +109,14 @@
     <ClCompile Include="vk\SpirvPatch.cpp" />
     <ClCompile Include="vk\SpirvPatchCache.cpp" />
     <ClCompile Include="vk\SpirvTools.cpp" />
+    <ClCompile Include="vk\shim\VkShimShader.cpp" />
+    <ClCompile Include="vk\shim\VkShimBridge.cpp" />
+    <ClCompile Include="vk\shim\VkShimRecorder.cpp" />
+    <ClCompile Include="vk\shim\VkShimResources.cpp" />
+    <ClCompile Include="vk\shim\VkShimCommands.cpp" />
+    <ClCompile Include="vk\shim\VkShimCompute.cpp" />
+    <ClCompile Include="vk\shim\VkShimGraphics.cpp" />
+    <ClCompile Include="vk\shim\VkShimPresent.cpp" />
     <ClCompile Include="vk\VkDrawPath.cpp" />
     <ClCompile Include="vk\VkTextureDHash.cpp">
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -131,6 +144,8 @@
     <ClCompile Include="BindHazards.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
     <ClCompile Include="ResourceLoading.cpp" />
+    <ClCompile Include="ShaderCache.cpp" />
+    <ClCompile Include="ShaderCompiler.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -142,6 +157,7 @@
     <ClInclude Include="..\shader.h" />
     <ClInclude Include="..\ThirdPartyLibs\CRC32C\crc32c.h" />
     <ClInclude Include="..\ThirdPartyLibs\WindowsSDK\um\d3d11TokenizedProgramFormat.hpp" />
+    <ClInclude Include="..\LongPath.h" />
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
@@ -175,10 +191,13 @@
     <ClInclude Include="dx12\MergeCheck.h" />
     <ClInclude Include="dx12\DrawPath.h" />
     <ClInclude Include="dx12\Dxc.h" />
+    <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />
+    <ClInclude Include="dx12\DxilPatchCache.h" />
     <ClInclude Include="dx12\DxilAtlas.h" />
     <ClInclude Include="dx12\DxilMetadata.h" />
     <ClInclude Include="dx12\PresentPass.h" />
+    <ClInclude Include="dx12\FrameDriver.h" />
     <ClInclude Include="dx12\FrameBoundary.h" />
     <ClInclude Include="dx12\PresentTimeline.h" />
     <ClInclude Include="dx12\ShimContext.h" />
@@ -190,6 +209,10 @@
     <ClInclude Include="vk\SpirvPatch.h" />
     <ClInclude Include="vk\SpirvPatchCache.h" />
     <ClInclude Include="vk\SpirvTools.h" />
+    <ClInclude Include="vk\shim\VkShimShader.h" />
+    <ClInclude Include="vk\shim\VkShimBridge.h" />
+    <ClInclude Include="vk\shim\VkShimInternal.h" />
+    <ClInclude Include="vk\VkBlockSpace.h" />
     <ClInclude Include="vk\VkCommon.h" />
     <ClInclude Include="vk\VkDrawPath.h" />
     <ClInclude Include="vk\VkDump.h" />
@@ -212,10 +235,12 @@
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniText.h" />
     <ClInclude Include="IniHandler.h" />
+    <ClInclude Include="IniSections.h" />
     <ClInclude Include="Input.h" />
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
+    <ClInclude Include="CommandSimd.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="GpuWatch.h" />
     <ClInclude Include="profiling.h" />
@@ -223,6 +248,9 @@
     <ClInclude Include="BindHazards.h" />
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ResourceLoading.h" />
+    <ClInclude Include="ShaderStats.h" />
+    <ClInclude Include="ShaderCache.h" />
+    <ClInclude Include="ShaderDeclarations.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="..\vkeys.h" />
   </ItemGroup>
@@ -465,6 +493,7 @@
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
   <Target Name="GenerateVersionHeader" BeforeTargets="PrepareForBuild">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\generate-shader-compatibility.ps1&quot;" />
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\generate-version.ps1&quot; -VersionFile &quot;$(SolutionDir)version.h&quot; -OutputFile &quot;$(SolutionDir)version.generated.h&quot;" />
   </Target>
 </Project>

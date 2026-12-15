@@ -1,4 +1,6 @@
 #include "HashDump.h"
+#include "../ShaderCache.h"
+#include "../ShaderStats.h"
 
 #include <share.h>
 #include <string>
@@ -22,6 +24,41 @@ enum {
 };
 static std::atomic<unsigned> hash_collection{ COLLECT_STARTUP };
 static std::atomic<bool> sample_requested{ false };
+
+Dx12ShaderStats dx12_shader_stats;
+
+Dx12ShaderTimer::Dx12ShaderTimer(Dx12ShaderTiming &timing) : timing(timing)
+{
+	if (hash_collection.load(std::memory_order_relaxed) || ShaderStats::enabled.load(std::memory_order_relaxed))
+		QueryPerformanceCounter(&start);
+}
+
+Dx12ShaderTimer::~Dx12ShaderTimer()
+{
+	if (!active())
+		return;
+	LARGE_INTEGER end;
+	QueryPerformanceCounter(&end);
+	timing.ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
+	timing.count.fetch_add(1, std::memory_order_relaxed);
+	if (&timing == &dx12_shader_stats.pipeline && ShaderStats::enabled.load(std::memory_order_relaxed))
+		ShaderStats::driver.record(end.QuadPart - start.QuadPart);
+}
+
+static void report_shader_times()
+{
+	LARGE_INTEGER frequency;
+	QueryPerformanceFrequency(&frequency);
+	const auto &s = dx12_shader_stats;
+	const auto &writer = ShaderCache::background[size_t(ShaderCache::Kind::DX12)];
+	auto ms = [&](const auto &time) { return time.ticks.load() * 1000.0 / frequency.QuadPart; };
+	const UINT64 reads = s.cache_load.count.load(), hits = s.hits.load();
+	Dx12DumpNote("Shader totals: hash %llu (%.3f ms), reflection %llu (%.3f ms), DXIL processing %.3f ms, patch %llu (%.3f ms), "
+		"cache hits %llu/%llu (%.1f%%), load and check %.3f ms, background writes %llu succeeded, %llu failed (%.3f ms), mod PSO %llu (%.3f ms)\n",
+		s.hash.count.load(), ms(s.hash), s.reflection.count.load(), ms(s.reflection), ms(s.processing), s.patch.count.load(), ms(s.patch),
+		hits, reads, reads ? 100.0 * hits / reads : 0.0, ms(s.cache_load), writer.writes.load(), writer.failures.load(), ms(writer),
+		s.pipeline.count.load(), ms(s.pipeline));
+}
 
 // The format a texture hash is reported with where only one fits
 const Dx12FormatRule DEFAULT_FORMAT_RULE = DX12_FORMAT_BC_TYPELESS;
@@ -443,6 +480,8 @@ void Dx12DumpDraw(Dx12GraphicsCommandList *list, const char *type, UINT count, U
 
 void Dx12DumpFramePresented()
 {
+	if (dx12_frame == 4 && dumping_hashes())
+		report_shader_times();
 	if (!dx12_dump_draws.load(std::memory_order_relaxed) && !sample_requested.load(std::memory_order_relaxed))
 		return;
 
@@ -547,6 +586,8 @@ void Dx12HashReport(bool info, bool last_startup_report)
 		return;
 	if (output)
 		Dx12GetPipelineCounts(&pipeline_count, &signature_count, &shader_count);
+	if (dumping_hashes())
+		report_shader_times();
 
 	AcquireSRWLockExclusive(&lock);
 	if (output)

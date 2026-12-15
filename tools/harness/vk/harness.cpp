@@ -5,12 +5,12 @@
 // d3d11.dll without a game.
 //
 //   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
-//               [--rewrite] [--bonetick] [--unmapped | --map2 | --gpufilled]
+//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--reload 1|2|3] [--profile] [--d3d11 N] [--reset-sets N]
+//               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--switch-ini] [--profile] [--d3d11 N] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--cbring N] [--bigpool] [--bind2 | --vb2] [--tail]
+//               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bigpool] [--bind2 | --vb2] [--tail]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
 //               [--modular [--modular-vs file] [--modular-ps file] [--vertex-offset N]]
 //
@@ -44,6 +44,7 @@
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <xmmintrin.h>
 #include <limits.h>
 #include <thread>
 #include <functional>
@@ -112,6 +113,7 @@ struct D3D11Chain {
 	X(AcquireNextImageKHR) X(QueuePresentKHR) X(CreateImageView) X(DestroyImageView) X(CreateRenderPass) \
 	X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateShaderModule) X(DestroyShaderModule) \
 	X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateGraphicsPipelines) X(DestroyPipeline) \
+	X(CreateComputePipelines) X(CmdDispatch) \
 	X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
 	X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(CreateCommandPool) X(DestroyCommandPool) \
 	X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdCopyBuffer) X(CmdBeginRenderPass) \
@@ -213,6 +215,14 @@ int main(int argc, char **argv)
 	// --overlay-draws N: the overlay's submission draws its 3 indices N
 	// times, as frame generation compositing the UI with draws of its own
 	int overlay_draws = 1;
+	// --markers: the present of each frame drawn follows a Reflex
+	// PRESENT_START marker (VK_NV_low_latency2) with the frame's number
+	bool markers = false;
+	// --rotate: the swap chain has one image more than the surface needs, and
+	// when the driver hands out the image presented last, that one is kept
+	// for the next frame and another one acquired, so that no image is
+	// presented twice in a row (not with --generated)
+	bool rotate = false;
 	// --submits N: a frame is drawn by N submissions on the same queue, each
 	// drawing the mesh, chained by binary semaphores (the first waits for the
 	// acquired image, the last signals the one the present waits for), as an
@@ -236,6 +246,7 @@ int main(int argc, char **argv)
 	// --tail: after the draws of the mesh, its first 3 indices are drawn
 	// with the vertex and index buffers still bound
 	bool tail = false;
+	bool round_up_last = false;
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
 	// the copy to the texture; the CPU never maps it
 	bool gpufilled = false;
@@ -249,8 +260,10 @@ int main(int argc, char **argv)
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
-	bool lowmip = false, bc5_fixture = false, bc7_fixture = false;
+	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false;
+	bool material_secondary = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
+	bool aux_queue = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
 	// 1 being that of the level above it too
@@ -297,6 +310,7 @@ int main(int argc, char **argv)
 	// stream of bone indices are then (n * 7 + 3) & 255, which no shader makes anything of, for a
 	// hash of the region of the draw to be taken of (make_modular.py has it).
 	int vertex_offset = 0;
+	bool pool_transfer = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -314,8 +328,10 @@ int main(int argc, char **argv)
 	double seconds = 8;
 	Lockstep lockstep;
 	const char *times_path = NULL;
+	bool compute = false;
+	bool switch_ini = false;
 	unsigned warmup = 30;
-	unsigned frame_limit = 0;
+	unsigned frame_limit = 0, resize_frame = 0;
 	double min_seconds = 0;
 	int reload = 0;
 	// Each frame the descriptor pool is reset and the sets drawn with are
@@ -355,6 +371,10 @@ int main(int argc, char **argv)
 			modular_ps_file = argv[++i];
 		else if (!strcmp(argv[i], "--vertex-offset") && i + 1 < argc)
 			vertex_offset = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--compute"))
+			compute = true;
+		else if (!strcmp(argv[i], "--switch-ini"))
+			switch_ini = true;
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -367,6 +387,8 @@ int main(int argc, char **argv)
 			rewrite = true;
 		else if (!strcmp(argv[i], "--bonetick"))
 			bonetick = true;
+		else if (!strcmp(argv[i], "--pool-transfer"))
+			pool_transfer = true;
 		else if (!strcmp(argv[i], "--reset-sets") && i + 1 < argc)
 			reset_sets = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--cbring") && i + 1 < argc)
@@ -393,6 +415,8 @@ int main(int argc, char **argv)
 			vb2 = true;
 		else if (!strcmp(argv[i], "--tail"))
 			tail = true;
+		else if (!strcmp(argv[i], "--round-up-last"))
+			round_up_last = true;
 		else if (!strcmp(argv[i], "--gpufilled"))
 			gpufilled = true;
 		else if (!strcmp(argv[i], "--bigpool"))
@@ -403,6 +427,10 @@ int main(int argc, char **argv)
 			bc5_fixture = block_copy = true;
 		else if (!strcmp(argv[i], "--bc5-mip-order"))
 			bc5_fixture = mip_order = true;
+		else if (!strcmp(argv[i], "--aux-queue"))
+			aux_queue = true;
+		else if (!strcmp(argv[i], "--aux-queue2"))
+			aux_queue = submit2_fixture = true;
 		else if (!strcmp(argv[i], "--bc5-submit2"))
 			bc5_fixture = submit2_fixture = true;
 		else if (!strcmp(argv[i], "--bc5-stage"))
@@ -425,6 +453,10 @@ int main(int argc, char **argv)
 			bc7_fixture = true;
 		else if (!strcmp(argv[i], "--lowmip"))
 			lowmip = true;
+		else if (!strcmp(argv[i], "--material-array"))
+			material_array = true;
+		else if (!strcmp(argv[i], "--material-secondary"))
+			material_secondary = true;
 		else if (!strcmp(argv[i], "--wide"))
 			wide = true;
 		else if (!strcmp(argv[i], "--standin"))
@@ -437,6 +469,10 @@ int main(int argc, char **argv)
 			generated = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--submits") && i + 1 < argc)
 			submits = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--markers"))
+			markers = true;
+		else if (!strcmp(argv[i], "--rotate"))
+			rotate = true;
 		else if (!strcmp(argv[i], "--unsignalled-parts"))
 			unsignalled_parts = true;
 		else if (!strcmp(argv[i], "--record-ahead"))
@@ -461,7 +497,8 @@ int main(int argc, char **argv)
 		}
 		else if (!strcmp(argv[i], "--times") && i + 1 < argc)
 			times_path = argv[++i];
-		else if (!strcmp(argv[i], "--frames") && i + 1 < argc) {
+		else if ((!strcmp(argv[i], "--frames") || !strcmp(argv[i], "--resize")) && i + 1 < argc) {
+			const bool resize = !strcmp(argv[i], "--resize");
 			const char *value = argv[++i];
 			char *end;
 			unsigned long long count = strtoull(value, &end, 10);
@@ -469,7 +506,10 @@ int main(int argc, char **argv)
 				printf("invalid frame count: %s\n", value);
 				return 1;
 			}
-			frame_limit = (unsigned)count;
+			if (resize)
+				resize_frame = (unsigned)count;
+			else
+				frame_limit = (unsigned)count;
 		}
 		else if (!strcmp(argv[i], "--min-seconds") && i + 1 < argc) {
 			char *end;
@@ -489,6 +529,10 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (rotate && generated) {
+		printf("--rotate does not go with --generated\n");
+		return 1;
+	}
 	if (cbring < 0 || cbring > 32) {
 		printf("--cbring takes 0 to 32 places\n");
 		return 1;
@@ -592,7 +636,7 @@ int main(int argc, char **argv)
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
 	VkInstanceCreateInfo instance_info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 	VkInstance instance;
-	app.apiVersion = vb2 || submit2_fixture ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+	app.apiVersion = vb2 || submit2_fixture || aux_queue ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
 	instance_info.pApplicationInfo = &app;
 	instance_info.enabledExtensionCount = ARRAYSIZE(instance_extensions);
 	instance_info.ppEnabledExtensionNames = instance_extensions;
@@ -610,6 +654,12 @@ int main(int argc, char **argv)
 	HWND window = CreateWindowA("VkHarness", "VkHarness", WS_OVERLAPPEDWINDOW, 100, 100, 640, 480,
 		NULL, NULL, window_class.hInstance, NULL);
 	show_harness_window(window);
+	auto report_origin = [window]() {
+		POINT origin{};
+		if (ClientToScreen(window, &origin))
+			printf("client origin: %ld %ld\n", origin.x, origin.y);
+	};
+	report_origin();
 
 	VkWin32SurfaceCreateInfoKHR surface_info = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
 	VkSurfaceKHR surface;
@@ -635,7 +685,8 @@ int main(int argc, char **argv)
 	for (family = 0; family < family_count; family++) {
 		VkBool32 presents = VK_FALSE;
 		vk.GetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &presents);
-		if (presents && (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+		if (presents && (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)
+		    && (!compute || (families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)))
 			break;
 	}
 	if (family == family_count) {
@@ -679,12 +730,33 @@ int main(int argc, char **argv)
 		dynamic_state_features.pNext = &maintenance5_features;
 		maintenance5_features.maintenance5 = VK_TRUE;
 	}
-	float priority = 1;
+	if (markers) {
+		const char *wanted[] = { VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_NV_LOW_LATENCY_2_EXTENSION_NAME };
+		std::vector<VkExtensionProperties> available;
+		uint32_t available_count = 0;
+
+		CHECK(vk.EnumerateDeviceExtensionProperties(physical, NULL, &available_count, NULL));
+		available.resize(available_count);
+		CHECK(vk.EnumerateDeviceExtensionProperties(physical, NULL, &available_count, available.data()));
+		for (const char *name : wanted) {
+			if (std::none_of(available.begin(), available.begin() + available_count,
+					[name](const VkExtensionProperties &found) { return !strcmp(found.extensionName, name); })) {
+				printf("FAILED the device lacks %s\n", name);
+				return 1;
+			}
+			device_extensions.push_back(name);
+		}
+	}
+	if (aux_queue && families[family].queueCount < 2) {
+		printf("FAILED the fixture requires two graphics queues\n");
+		return 1;
+	}
+	float priorities[] = {1, 1};
 	VkDeviceQueueCreateInfo queue_info = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
 	VkDeviceCreateInfo device_info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	queue_info.queueFamilyIndex = family;
-	queue_info.queueCount = 1;
-	queue_info.pQueuePriorities = &priority;
+	queue_info.queueCount = aux_queue ? 2 : 1;
+	queue_info.pQueuePriorities = priorities;
 	VkPhysicalDeviceFeatures features{};
 	features.textureCompressionBC = bc5_fixture || bc7_fixture;
 	device_info.pEnabledFeatures = &features;
@@ -699,6 +771,12 @@ int main(int argc, char **argv)
 		sync2.synchronization2 = VK_TRUE;
 		sync2.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext = &sync2;
+	}
+	VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+	if (aux_queue) {
+		timeline.timelineSemaphore = VK_TRUE;
+		timeline.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext = &timeline;
 	}
 	CHECK(vk.CreateDevice(physical, &device_info, NULL, &device));
 
@@ -731,8 +809,25 @@ int main(int argc, char **argv)
 		VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
 		CHECK(vk.CreateSemaphore(device, &semaphore_info, nullptr, &early_signal));
 	}
+	PFN_vkSetLatencyMarkerNV set_latency_marker = NULL;
+	if (markers) {
+		set_latency_marker = (PFN_vkSetLatencyMarkerNV)vk.GetDeviceProcAddr(device, "vkSetLatencyMarkerNV");
+		if (!set_latency_marker) {
+			printf("FAILED no vkSetLatencyMarkerNV\n");
+			return 1;
+		}
+	}
 	VkQueue queue;
 	vk.GetDeviceQueue(device, family, 0, &queue);
+	VkQueue auxiliary{};
+	VkSemaphore gate{};
+	if (aux_queue) {
+		vk.GetDeviceQueue(device, family, 1, &auxiliary);
+		VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+		type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+		CHECK(vk.CreateSemaphore(device, &info, nullptr, &gate));
+	}
 
 	VkSurfaceCapabilitiesKHR capabilities;
 	VkSurfaceFormatKHR formats[64];
@@ -746,7 +841,11 @@ int main(int argc, char **argv)
 	VkSwapchainCreateInfoKHR swapchain_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
 	VkSwapchainKHR swapchain;
 	swapchain_info.surface = surface;
-	swapchain_info.minImageCount = capabilities.minImageCount < 2 ? 2 : capabilities.minImageCount;
+	swapchain_info.minImageCount = (capabilities.minImageCount < 2 ? 2 : capabilities.minImageCount) + (rotate ? 1 : 0);
+	if (capabilities.maxImageCount && swapchain_info.minImageCount > capabilities.maxImageCount) {
+		printf("FAILED the surface takes at most %u images\n", capabilities.maxImageCount);
+		return 1;
+	}
 	swapchain_info.imageFormat = formats[0].format;
 	swapchain_info.imageColorSpace = formats[0].colorSpace;
 	swapchain_info.imageExtent = capabilities.currentExtent;
@@ -759,6 +858,10 @@ int main(int argc, char **argv)
 	swapchain_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	swapchain_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
 	swapchain_info.clipped = VK_TRUE;
+	VkSwapchainLatencyCreateInfoNV latency_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV };
+	latency_info.latencyModeEnable = VK_TRUE;
+	if (markers)
+		swapchain_info.pNext = &latency_info;
 	CHECK(vk.CreateSwapchainKHR(device, &swapchain_info, NULL, &swapchain));
 
 	VkImage images[16];
@@ -766,7 +869,10 @@ int main(int argc, char **argv)
 	CHECK(vk.GetSwapchainImagesKHR(device, swapchain, &image_count, images));
 
 	VkAttachmentDescription attachment = {};
-	VkAttachmentReference reference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	VkAttachmentReference references[] = {
+		{ material_secondary ? VK_ATTACHMENT_UNUSED : 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+		{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+	};
 	VkSubpassDescription subpass = {};
 	VkRenderPassCreateInfo pass_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
 	VkRenderPass pass;
@@ -779,8 +885,8 @@ int main(int argc, char **argv)
 	attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	subpass.colorAttachmentCount = 1;
-	subpass.pColorAttachments = &reference;
+	subpass.colorAttachmentCount = material_secondary ? 2 : 1;
+	subpass.pColorAttachments = references;
 	pass_info.attachmentCount = 1;
 	pass_info.pAttachments = &attachment;
 	pass_info.subpassCount = 1;
@@ -807,22 +913,35 @@ int main(int argc, char **argv)
 
 	VkImageView views[16];
 	VkFramebuffer framebuffers[16];
-	for (uint32_t n = 0; n < image_count; n++) {
-		VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-		VkFramebufferCreateInfo framebuffer_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
-		view_info.image = images[n];
-		view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-		view_info.format = formats[0].format;
-		view_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-		CHECK(vk.CreateImageView(device, &view_info, NULL, &views[n]));
-		framebuffer_info.renderPass = pass;
-		framebuffer_info.attachmentCount = 1;
-		framebuffer_info.pAttachments = &views[n];
-		framebuffer_info.width = capabilities.currentExtent.width;
-		framebuffer_info.height = capabilities.currentExtent.height;
-		framebuffer_info.layers = 1;
-		CHECK(vk.CreateFramebuffer(device, &framebuffer_info, NULL, &framebuffers[n]));
-	}
+	auto create_framebuffers = [&]() {
+		for (uint32_t n = 0; n < image_count; n++) {
+			VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+			VkFramebufferCreateInfo framebuffer_info = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+			view_info.image = images[n];
+			view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			view_info.format = formats[0].format;
+			view_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			CHECK(vk.CreateImageView(device, &view_info, NULL, &views[n]));
+			framebuffer_info.renderPass = pass;
+			framebuffer_info.attachmentCount = 1;
+			framebuffer_info.pAttachments = &views[n];
+			framebuffer_info.width = capabilities.currentExtent.width;
+			framebuffer_info.height = capabilities.currentExtent.height;
+			framebuffer_info.layers = 1;
+			CHECK(vk.CreateFramebuffer(device, &framebuffer_info, NULL, &framebuffers[n]));
+		}
+	};
+	unsigned image_presents[ARRAYSIZE(images)] = {};
+	auto destroy_framebuffers = [&]() {
+		for (uint32_t n = 0; n < image_count; n++) {
+			printf("image %u presents: %u\n", n, image_presents[n]);
+			image_presents[n] = 0;
+			vk.DestroyFramebuffer(device, framebuffers[n], NULL);
+			vk.DestroyImageView(device, views[n], NULL);
+		}
+	};
+	create_framebuffers();
+	printf("swapchain: %u x %u, %u images\n", capabilities.currentExtent.width, capabilities.currentExtent.height, image_count);
 
 	std::vector<uint32_t> vs_code = load("vs.spv");
 	std::vector<uint32_t> ps_code = load("ps.spv");
@@ -844,7 +963,7 @@ int main(int argc, char **argv)
 	set_bindings[0].binding = 1;
 	set_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 	set_bindings[0].descriptorCount = 1;
-	set_bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+	set_bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	set_bindings[1].binding = 2;
 	set_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	set_bindings[1].descriptorCount = 1;
@@ -865,15 +984,16 @@ int main(int argc, char **argv)
 	texture_bindings[1].descriptorCount = 1;
 	texture_bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	texture_bindings[2] = texture_bindings[0];
-	texture_bindings[2].binding = 3;
-	set_layout_info.bindingCount = standin ? 3 : 2;
+	texture_bindings[2].binding = standin ? 3 : 5;
+	const uint32_t texture_count = (standin || material_array) ? 3 : 2;
+	set_layout_info.bindingCount = texture_count;
 	set_layout_info.pBindings = texture_bindings;
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layouts[1]));
 	set_layouts[0] = set_layout;
 
 	const uint32_t extra_sets = reset_sets > 0 ? (uint32_t)reset_sets : 0;
 	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 + extra_sets },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count - 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
 	descriptor_pool_info.maxSets = 2 + extra_sets;
@@ -915,7 +1035,7 @@ int main(int argc, char **argv)
 	VkPipelineViewportStateCreateInfo viewport_state = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	VkPipelineRasterizationStateCreateInfo raster = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
 	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
-	VkPipelineColorBlendAttachmentState blend_attachment = {};
+	VkPipelineColorBlendAttachmentState blend_attachments[2] = {};
 	VkPipelineColorBlendStateCreateInfo blend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
 	VkDynamicState dynamic_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 	VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
@@ -932,9 +1052,9 @@ int main(int argc, char **argv)
 	raster.cullMode = VK_CULL_MODE_NONE;
 	raster.lineWidth = 1;
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	blend_attachment.colorWriteMask = 0xf;
-	blend.attachmentCount = 1;
-	blend.pAttachments = &blend_attachment;
+	blend_attachments[0].colorWriteMask = blend_attachments[1].colorWriteMask = 0xf;
+	blend.attachmentCount = subpass.colorAttachmentCount;
+	blend.pAttachments = blend_attachments;
 	dynamic.dynamicStateCount = 2;
 	dynamic.pDynamicStates = dynamic_states;
 	pipeline_info.stageCount = 2;
@@ -952,6 +1072,21 @@ int main(int argc, char **argv)
 	// As engines do once the pipeline has them
 	vk.DestroyShaderModule(device, vs, NULL);
 	vk.DestroyShaderModule(device, ps, NULL);
+
+	VkPipeline compute_pipeline = VK_NULL_HANDLE;
+	if (compute) {
+		auto code = load("cs.spv");
+		module_info.codeSize = code.size() * sizeof(uint32_t);
+		module_info.pCode = code.data();
+		VkComputePipelineCreateInfo info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+		info.layout = layout;
+		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		info.stage.pName = "main";
+		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &info.stage.module));
+		CHECK(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &compute_pipeline));
+		vk.DestroyShaderModule(device, info.stage.module, NULL);
+	}
 
 	// One staging buffer for both, as an allocator would hand out
 	VkDeviceMemory staging_memory, vb_memory, ib_memory;
@@ -1038,7 +1173,8 @@ int main(int argc, char **argv)
 	// the vertices after some padding
 	VkDeviceMemory pool_memory;
 	VkBuffer pool_buffer = make_buffer(bigpool ? 48 << 20 : 16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory);
 	VkDeviceSize pool_ib = 256, pool_vb = 272;
 	void *pool_mapped;
@@ -1250,7 +1386,7 @@ int main(int argc, char **argv)
 
 	VkDescriptorImageInfo texture_image = { VK_NULL_HANDLE, texture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo texture_sampler = { sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
-	VkWriteDescriptorSet texture_writes[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET } };
+	VkWriteDescriptorSet texture_writes[3] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET } };
 	texture_writes[0].dstSet = descriptor_sets[1];
 	texture_writes[0].dstBinding = 2;
 	texture_writes[0].descriptorCount = 1;
@@ -1261,7 +1397,19 @@ int main(int argc, char **argv)
 	texture_writes[1].descriptorCount = 1;
 	texture_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_writes[1].pImageInfo = &texture_sampler;
-	vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+	VkDescriptorImageInfo array_image = texture_image;
+	if (standin) {
+		texture_writes[2] = texture_writes[0];
+		texture_writes[2].dstBinding = 3;
+	} else if (material_array) {
+		auto array_view = texture_view_info;
+		array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		CHECK(vk.CreateImageView(device, &array_view, NULL, &array_image.imageView));
+		texture_writes[2] = texture_writes[0];
+		texture_writes[2].dstBinding = 5;
+		texture_writes[2].pImageInfo = &array_image;
+	}
+	vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
 
 	// --standin: the texture is at binding 3, and binding 2 has the BC5 one
 	// until the stand-in takes its place (in the frame loop). Both are
@@ -1713,9 +1861,13 @@ int main(int argc, char **argv)
 	}
 
 	VkSemaphoreCreateInfo semaphore_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-	VkSemaphore acquired, rendered;
+	VkSemaphore acquired, rendered, spare;
 	CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &acquired));
 	CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &rendered));
+	CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &spare));
+	// --rotate: the image kept for the next frame, whose acquisition signalled spare
+	const uint32_t no_image = UINT32_MAX;
+	uint32_t held = no_image, presented = no_image;
 	// The command buffers of the submissions of a frame, the first being cmd,
 	// and the semaphores between them: chain[i] is signalled by submission i
 	// and waited for by i + 1
@@ -1761,6 +1913,39 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frame_start;
 	QueryPerformanceCounter(&frame_start);
 	for (bool last = false; !last;) {
+		if (switch_ini && frames == 2 && !MoveFileExW(L"next.ini", L"d3dx.ini", MOVEFILE_REPLACE_EXISTING)) {
+			printf("Failed to switch d3dx.ini: %lu\n", GetLastError());
+			return 1;
+		}
+		if (resize_frame && frames == resize_frame) {
+			CHECK(vk.DeviceWaitIdle(device));
+			if (held != no_image) {
+				// Its signal would never be waited for
+				vk.DestroySemaphore(device, spare, NULL);
+				CHECK(vk.CreateSemaphore(device, &semaphore_info, NULL, &spare));
+				held = no_image;
+			}
+			presented = no_image;
+			RECT rect = {0, 0, (LONG)(capabilities.currentExtent.width * 3 / 4),
+				(LONG)(capabilities.currentExtent.height * 3 / 4)};
+			if (!AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE) ||
+			    !SetWindowPos(window, nullptr, 180, 160, rect.right - rect.left, rect.bottom - rect.top,
+				SWP_NOACTIVATE | SWP_NOZORDER))
+				return 1;
+			report_origin();
+			CHECK(vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &capabilities));
+			swapchain_info.imageExtent = capabilities.currentExtent;
+			swapchain_info.preTransform = capabilities.currentTransform;
+			swapchain_info.oldSwapchain = swapchain;
+			CHECK(vk.CreateSwapchainKHR(device, &swapchain_info, NULL, &swapchain));
+			destroy_framebuffers();
+			vk.DestroySwapchainKHR(device, swapchain_info.oldSwapchain, NULL);
+			image_count = ARRAYSIZE(images);
+			CHECK(vk.GetSwapchainImagesKHR(device, swapchain, &image_count, images));
+			create_framebuffers();
+			printf("resized at %u: %u x %u, %u images\n", frames, capabilities.currentExtent.width,
+				capabilities.currentExtent.height, image_count);
+		}
 		LONGLONG submit_ticks = 0;
 		ULONGLONG elapsed = GetTickCount64() - start;
 		last = frame_limit ? frames + 1 >= frame_limit && elapsed >= min_seconds * 1000 : elapsed >= seconds * 1000;
@@ -1781,7 +1966,19 @@ int main(int argc, char **argv)
 		while (PeekMessage(&message, NULL, 0, 0, PM_REMOVE))
 			DispatchMessage(&message);
 
-		CHECK(vk.AcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &image));
+		if (held != no_image) {
+			image = held;
+			held = no_image;
+			std::swap(acquired, spare);
+		} else {
+			CHECK(vk.AcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &image));
+			if (rotate && image == presented) {
+				held = image;
+				CHECK(vk.AcquireNextImageKHR(device, swapchain, UINT64_MAX, spare, VK_NULL_HANDLE, &image));
+				std::swap(acquired, spare);
+			}
+		}
+		presented = image;
 
 		clear.color.float32[2] = 0.3f;
 		pass_begin.renderPass = pass;
@@ -1836,9 +2033,29 @@ int main(int argc, char **argv)
 			standin_views[0] = VK_NULL_HANDLE;
 			printf("stand-in from frame %u\n", frames);
 		}
+		if (aux_queue) {
+			// Only the final draw has the expected colour. Reading a recycled
+			// buffer before the mod's compute pass completes gives black.
+			memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
+			if (!last) {
+				memset((char*)pool_mapped + 16384, 0, 3 * sizeof(float));
+			} else {
+				uint64_t value = 1;
+				VkTimelineSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+				wait.waitSemaphoreValueCount = 1;
+				wait.pWaitSemaphoreValues = &value;
+				VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+				VkSubmitInfo block{VK_STRUCTURE_TYPE_SUBMIT_INFO, &wait};
+				block.waitSemaphoreCount = 1;
+				block.pWaitSemaphores = &gate;
+				block.pWaitDstStageMask = &all;
+				CHECK(vk.QueueSubmit(auxiliary, 1, &block, VK_NULL_HANDLE));
+			}
+		}
 		if (bonetick && pool_path) {
 			((float*)((char*)pool_mapped + 16384))[0] = (float)(frames % 200 + 20) / 255.0f;
 			range_bone[1] = (float)(235 - frames % 200) / 255.0f;
+			memcpy(range_bone + 8, range_bone, 4 * sizeof(float));
 		}
 		if (cbring) {
 			memset((char*)pool_mapped + 2048 + constants_offset, 0, sizeof(constants));
@@ -1864,9 +2081,10 @@ int main(int argc, char **argv)
 		if (reset_sets >= 0) {
 			CHECK(vk.ResetDescriptorPool(device, descriptor_pool, 0));
 			CHECK(vk.AllocateDescriptorSets(device, &set_info, descriptor_sets));
-			texture_writes[0].dstSet = texture_writes[1].dstSet = descriptor_sets[1];
+			for (uint32_t n = 0; n < texture_count; ++n)
+				texture_writes[n].dstSet = descriptor_sets[1];
 			bones_write.dstSet = constants_write.dstSet = descriptor_sets[0];
-			vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+			vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
 			vk.UpdateDescriptorSets(device, 1, &bones_write, 0, NULL);
 			vk.UpdateDescriptorSets(device, 1, &constants_write, 0, NULL);
 			if (extra_sets) {
@@ -1890,10 +2108,15 @@ int main(int argc, char **argv)
 		profiling = profile && frames >= 120;
 		if (appear)
 			profiling = profile && (getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1);
+		std::jthread release_gate;
 		for (int submission = 0; submission < submits; submission++) {
 			VkCommandBuffer part_cmd = frame_cmds[submission];
 			bool first_part = submission == 0, last_part = submission == submits - 1;
 			CHECK(vk.BeginCommandBuffer(part_cmd, &begin));
+			if (compute) {
+				vk.CmdBindPipeline(part_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
+				vk.CmdDispatch(part_cmd, 1, 1, 1);
+			}
 			if (inline_refresh && first_part && frames >= 20)
 				refresh_texture(part_cmd);
 			if (first_part && last && !strcmp(upload, "lastfill")) {
@@ -1955,8 +2178,15 @@ int main(int argc, char **argv)
 				else
 					vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset, VK_INDEX_TYPE_UINT16);
 			}
+			unsigned saved_control;
+			if (round_up_last) {
+				saved_control = _mm_getcsr();
+				_mm_setcsr((saved_control & ~_MM_ROUND_MASK) | (last ? _MM_ROUND_UP : _MM_ROUND_NEAREST));
+			}
 			for (int n = 0; n < draws; n++)
 				vk.CmdDrawIndexed(part_cmd, 6, 1, 0, modular ? vertex_offset : 0, 0);
+			if (round_up_last)
+				_mm_setcsr(saved_control);
 			if (tail)
 				vk.CmdDrawIndexed(part_cmd, 3, 1, 0, 0, 0);
 			vk.CmdEndRenderPass(part_cmd);
@@ -1997,6 +2227,25 @@ int main(int argc, char **argv)
 				part_submit.pSignalSemaphores = part == submits - 1 ? &rendered : &chain[part];
 				LARGE_INTEGER submit_start, submit_end;
 				QueryPerformanceCounter(&submit_start);
+				if (aux_queue && last && !part) {
+					// An unrelated submit between recording and submitting the game draw
+					// must not take its pending GPU work onto the blocked queue.
+					auto signal = (PFN_vkSignalSemaphore)vk.GetDeviceProcAddr(device, "vkSignalSemaphore");
+					release_gate = std::jthread([=] {
+						Sleep(150);
+						VkSemaphoreSignalInfo go{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+						go.semaphore = gate;
+						go.value = 1;
+						CHECK(signal(device, &go));
+					});
+					if (submit2_fixture) {
+						VkSubmitInfo2 empty{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+						CHECK(queue_submit2(auxiliary, 1, &empty, VK_NULL_HANDLE));
+					} else {
+						VkSubmitInfo empty{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+						CHECK(vk.QueueSubmit(auxiliary, 1, &empty, VK_NULL_HANDLE));
+					}
+				}
 				if (submit2_fixture) {
 					VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
 					wait.semaphore = *part_submit.pWaitSemaphores;
@@ -2052,7 +2301,14 @@ int main(int argc, char **argv)
 		present.swapchainCount = 1;
 		present.pSwapchains = &swapchain;
 		present.pImageIndices = &image;
+		if (markers) {
+			VkSetLatencyMarkerInfoNV marker = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
+			marker.presentID = frames + 1;
+			marker.marker = VK_LATENCY_MARKER_PRESENT_START_NV;
+			set_latency_marker(device, swapchain, &marker);
+		}
 		CHECK(vk.QueuePresentKHR(queue, &present));
+		++image_presents[image];
 		CHECK(vk.QueueWaitIdle(queue));
 		if (d3d11_from >= 0 && frames >= (unsigned)d3d11_from) {
 			if (!d3d11_chain.chain && !d3d11_chain.create())
@@ -2083,6 +2339,7 @@ int main(int argc, char **argv)
 				CHECK(vk.EndCommandBuffer(cmd));
 				CHECK(vk.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
 				CHECK(vk.QueuePresentKHR(queue, &present));
+				++image_presents[image];
 				CHECK(vk.QueueWaitIdle(queue));
 			}
 		};
@@ -2192,19 +2449,21 @@ int main(int argc, char **argv)
 	vk.FreeMemory(device, vb_memory, NULL);
 	vk.FreeMemory(device, ib_memory, NULL);
 	vk.DestroyPipeline(device, pipeline, NULL);
+	if (compute_pipeline)
+		vk.DestroyPipeline(device, compute_pipeline, NULL);
 	vk.DestroyPipelineLayout(device, layout, NULL);
 	vk.DestroyDescriptorPool(device, descriptor_pool, NULL);
 	vk.DestroyDescriptorSetLayout(device, set_layout, NULL);
 	vk.DestroySemaphore(device, acquired, NULL);
 	vk.DestroySemaphore(device, rendered, NULL);
+	vk.DestroySemaphore(device, spare, NULL);
 	if (early_signal)
 		vk.DestroySemaphore(device, early_signal, nullptr);
+	if (gate)
+		vk.DestroySemaphore(device, gate, nullptr);
 	for (VkSemaphore semaphore : chain)
 		vk.DestroySemaphore(device, semaphore, NULL);
-	for (uint32_t n = 0; n < image_count; n++) {
-		vk.DestroyFramebuffer(device, framebuffers[n], NULL);
-		vk.DestroyImageView(device, views[n], NULL);
-	}
+	destroy_framebuffers();
 	vk.DestroyRenderPass(device, pass, NULL);
 	vk.DestroyRenderPass(device, load_pass, NULL);
 	vk.DestroyCommandPool(device, pool, NULL);

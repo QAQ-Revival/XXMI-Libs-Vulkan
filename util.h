@@ -19,14 +19,15 @@
 #include "log.h"
 #include "crc32c.h"
 #include "util_min.h"
+#include "LongPath.h"
 
 #include "D3D_Shaders\stdafx.h"
 
-static std::string to_utf8(const std::wstring &wstr)
+static std::string to_utf8(std::wstring_view wstr)
 {
 	if (wstr.empty())
 		return std::string();
-	int len = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), (int)wstr.size(), NULL, 0, NULL, NULL);
+	int len = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), NULL, 0, NULL, NULL);
 	if (len == 0)
 		return {};
 	std::string utf8;
@@ -49,50 +50,6 @@ static std::wstring from_utf8(std::string_view utf8)
 	});
 	return wstr;
 }
-
-static std::wstring strip_long_path_prefix(const std::wstring &path)
-{
-	if (path.starts_with(L"\\\\?\\UNC\\"))
-		return L"\\\\" + path.substr(8);
-	if (path.starts_with(L"\\\\?\\"))
-		return path.substr(4);
-	return path;
-}
-
-// The full path with backslashes and no . or .. components, without the \\?\
-// form, of any length. The path without that form when it cannot be made.
-static std::wstring full_path_name(const std::wstring &path)
-{
-	std::wstring plain = strip_long_path_prefix(path), full;
-	DWORD len, got;
-
-	len = GetFullPathNameW(plain.c_str(), 0, NULL, NULL);
-	if (!len)
-		return plain;
-	full.resize(len);
-	got = GetFullPathNameW(plain.c_str(), len, &full[0], NULL);
-	if (!got || got >= len)
-		return plain;
-	full.resize(got);
-	return full;
-}
-
-// A path of MAX_PATH or more characters only opens in the \\?\ form, which
-// takes a full path with backslashes and no . or .. components
-static std::wstring long_path_for_open(const std::wstring &path)
-{
-	std::wstring full;
-
-	if (path.size() < MAX_PATH)
-		return path;
-	full = full_path_name(path);
-	if (full.size() < MAX_PATH)
-		return full;
-	if (!full.compare(0, 2, L"\\\\"))
-		return L"\\\\?\\UNC\\" + full.substr(2);
-	return L"\\\\?\\" + full;
-}
-
 
 // The CRT's towlower and _wcsicmp look up the locale again for every
 // character, which made them a large part of parsing a big config. ASCII is
@@ -216,9 +173,8 @@ static uint32_t crc32c_hw(uint32_t seed, const void *buffer, size_t length)
 
 // 64 bit magic FNV-0 and FNV-1 prime
 #define FNV_64_PRIME ((UINT64)0x100000001b3ULL)
-static UINT64 fnv_64_buf(const void *buf, size_t len)
+static UINT64 fnv_64_buf(const void *buf, size_t len, UINT64 hval = 0)
 {
-	UINT64 hval = 0;
 	unsigned const char *bp = (unsigned const char *)buf;	/* start of buffer */
 	unsigned const char *be = bp + len;		/* beyond end of buffer */
 
@@ -878,17 +834,23 @@ static const char* type_name_dx9(IUnknown *object)
 // New version using Flugan's wrapper around D3DDisassemble to replace the
 // problematic %f floating point values with %.9e, which is enough that a 32bit
 // floating point value will be reproduced exactly:
+// ShaderCache begin DXBC
+static string shader_assembly_header()
+{
+	return "//   using 3Dmigoto v" + string(VER_FILE_VERSION_STR) + " on " + LogTime() + "//\n";
+}
+
 static string BinaryToAsmText(const void *pShaderBytecode, size_t BytecodeLength,
 		bool patch_cb_offsets,
 		bool disassemble_undecipherable_data = true,
-		int hexdump = 0, bool d3dcompiler_46_compat = true)
+		int hexdump = 0, bool d3dcompiler_46_compat = true, bool diagnostic_header = true)
 {
 	string comments;
 	vector<BYTE> byteCode(BytecodeLength);
 	vector<BYTE> disassembly;
 	HRESULT r;
 
-	comments = "//   using 3Dmigoto v" + string(VER_FILE_VERSION_STR) + " on " + LogTime() + "//\n";
+	comments = diagnostic_header ? shader_assembly_header() : "//   using 3Dmigoto\n//\n";
 	memcpy(byteCode.data(), pShaderBytecode, BytecodeLength);
 
 #if MIGOTO_DX == 9
@@ -904,6 +866,7 @@ static string BinaryToAsmText(const void *pShaderBytecode, size_t BytecodeLength
 
 	return string(disassembly.begin(), disassembly.end());
 }
+// ShaderCache end DXBC
 
 // Get the shader model from the binary shader bytecode.
 //

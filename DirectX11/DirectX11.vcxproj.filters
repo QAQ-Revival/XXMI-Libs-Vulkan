@@ -48,6 +48,12 @@
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp">
       <Filter>Third-Party Dependencies\D3D_Shaders</Filter>
     </ClCompile>
+    <ClCompile Include="ShaderCache.cpp">
+      <Filter>Shader Handling</Filter>
+    </ClCompile>
+    <ClCompile Include="ShaderCompiler.cpp">
+      <Filter>Shader Handling</Filter>
+    </ClCompile>
     <ClCompile Include="ShaderRegex.cpp">
       <Filter>Shader Handling</Filter>
     </ClCompile>
@@ -131,11 +137,14 @@
     <ClCompile Include="dx12\MergeCheck.cpp" />
     <ClCompile Include="dx12\DrawPath.cpp" />
     <ClCompile Include="dx12\Dxc.cpp" />
+    <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
+    <ClCompile Include="dx12\DxilPatchCache.cpp" />
     <ClCompile Include="dx12\DxilAtlas.cpp" />
     <ClCompile Include="dx12\DxilMetadata.cpp" />
     <ClCompile Include="dx12\LatencyMarkers.cpp" />
     <ClCompile Include="dx12\PresentPass.cpp" />
+    <ClCompile Include="dx12\FrameDriver.cpp" />
     <ClCompile Include="dx12\ShimContext.cpp" />
     <ClCompile Include="dx12\ShimDevice.cpp" />
     <ClCompile Include="dx12\ShimObjects.cpp" />
@@ -145,6 +154,14 @@
     <ClCompile Include="vk\SpirvPatch.cpp" />
     <ClCompile Include="vk\SpirvPatchCache.cpp" />
     <ClCompile Include="vk\SpirvTools.cpp" />
+    <ClCompile Include="vk\shim\VkShimShader.cpp" />
+    <ClCompile Include="vk\shim\VkShimBridge.cpp" />
+    <ClCompile Include="vk\shim\VkShimRecorder.cpp" />
+    <ClCompile Include="vk\shim\VkShimResources.cpp" />
+    <ClCompile Include="vk\shim\VkShimCommands.cpp" />
+    <ClCompile Include="vk\shim\VkShimCompute.cpp" />
+    <ClCompile Include="vk\shim\VkShimGraphics.cpp" />
+    <ClCompile Include="vk\shim\VkShimPresent.cpp" />
     <ClCompile Include="vk\VkDrawPath.cpp" />
     <ClCompile Include="vk\VkDump.cpp" />
     <ClCompile Include="vk\VkGpuTiming.cpp" />
@@ -200,6 +217,12 @@
     <ClInclude Include="ByteCodeReader.h">
       <Filter>Shader Handling</Filter>
     </ClInclude>
+    <ClInclude Include="ShaderStats.h">
+      <Filter>Shader Handling</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCache.h">
+      <Filter>Shader Handling</Filter>
+    </ClInclude>
     <ClInclude Include="ShaderRegex.h">
       <Filter>Shader Handling</Filter>
     </ClInclude>
@@ -212,6 +235,9 @@
     <ClInclude Include="Hunting.h">
       <Filter>Overlay</Filter>
     </ClInclude>
+    <ClInclude Include="..\LongPath.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="..\util.h">
       <Filter>Utilities</Filter>
     </ClInclude>
@@ -219,6 +245,9 @@
       <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="CommandList.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="CommandSimd.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
     <ClInclude Include="SlotCache.h">
@@ -282,10 +311,13 @@
     <ClInclude Include="dx12\MergeCheck.h" />
     <ClInclude Include="dx12\DrawPath.h" />
     <ClInclude Include="dx12\Dxc.h" />
+    <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />
+    <ClInclude Include="dx12\DxilPatchCache.h" />
     <ClInclude Include="dx12\DxilAtlas.h" />
     <ClInclude Include="dx12\DxilMetadata.h" />
     <ClInclude Include="dx12\PresentPass.h" />
+    <ClInclude Include="dx12\FrameDriver.h" />
     <ClInclude Include="dx12\FrameBoundary.h" />
     <ClInclude Include="dx12\PresentTimeline.h" />
     <ClInclude Include="dx12\ShimContext.h" />
@@ -297,6 +329,10 @@
     <ClInclude Include="vk\SpirvPatch.h" />
     <ClInclude Include="vk\SpirvPatchCache.h" />
     <ClInclude Include="vk\SpirvTools.h" />
+    <ClInclude Include="vk\shim\VkShimShader.h" />
+    <ClInclude Include="vk\shim\VkShimBridge.h" />
+    <ClInclude Include="vk\shim\VkShimInternal.h" />
+    <ClInclude Include="vk\VkBlockSpace.h" />
     <ClInclude Include="vk\VkCommon.h" />
     <ClInclude Include="vk\VkDrawPath.h" />
     <ClInclude Include="vk\VkDump.h" />

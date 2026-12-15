@@ -12,6 +12,7 @@
 
 #include "Hunting.h"
 #include "IniHandler.h"
+#include "ShaderStats.h"
 
 #include "log.h"
 #include "Globals.h"
@@ -70,6 +71,14 @@ HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 
 	LogInfo("  Creating HackerContext - frame analysis log will not be available\n");
 	return new HackerContext(pDevice1, pContext1);
+}
+
+void HackerContext::FrameAnalysisLog(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vLogDebug(fmt, ap);
+	va_end(ap);
 }
 
 HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1)
@@ -835,6 +844,14 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 			(mCurrentPixelShaderHandle.Get(), mCurrentPixelShader, L"ps");
 	}
 
+	if (ShaderStats::enabled.load(std::memory_order_relaxed) &&
+		((mCurrentVertexShaderHandle && mVertexShaderDeferredPending) ||
+		 (mCurrentHullShaderHandle && mHullShaderDeferredPending) ||
+		 (mCurrentDomainShaderHandle && mDomainShaderDeferredPending) ||
+		 (mCurrentGeometryShaderHandle && mGeometryShaderDeferredPending) ||
+		 (mCurrentPixelShaderHandle && mPixelShaderDeferredPending)))
+		ShaderStats::pending_draws.add();
+
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::shaderregex_overhead);
 }
@@ -853,6 +870,8 @@ void HackerContext::DeferredShaderReplacementBeforeDispatch()
 		&ID3D11DeviceContext::CSGetShader,
 		&ID3D11DeviceContext::CSSetShader>
 		(mCurrentComputeShaderHandle.Get(), mCurrentComputeShader, L"cs");
+	if (mComputeShaderDeferredPending)
+		ShaderStats::pending_draws.add();
 }
 
 static UINT NextPow2(UINT v)
@@ -1314,6 +1333,8 @@ void HackerContext::AfterDraw(DrawContext &data)
 	}
 
 	// The bindings are the game's to change again from here:
+	if (!material_slots.empty() || !effect_slots.empty() || !color_slots.empty())
+		RestoreMaterial();
 	mCheckTextureOverrideResultCount = 0;
 	mCheckTextureOverrideResultsDraw = NULL;
 	ForgetDrawOutputViews();

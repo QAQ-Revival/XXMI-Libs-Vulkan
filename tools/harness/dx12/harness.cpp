@@ -26,6 +26,7 @@
 //                  a few draws a frame
 //   capture=N,...  report pictures at these zero-based frames without BMP files
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
+//   sync=N      signal the test runner before frame N and wait for input
 //   min-ms=MS   keep drawing for at least MS milliseconds
 //   key=VK         a key press the shim sees at frame keyframe
 //   preload=file.dll  loads that DLL from the harness's folder before
@@ -533,11 +534,13 @@ static UINT64 signal()
 }
 
 static bool use_dxil;
+static bool late_pipelines;
 static bool use_dxbc_51;
 static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
 static bool no_srv;
 static bool early_depth;
+static bool material_mrt, material_integer, material_bias, material_direct;
 // rootconst: the pixel shaders scale their colour by root constants (b1) set
 // once a list, which the engine has to set again after switching the root
 // signature for a draw of a mod
@@ -646,9 +649,18 @@ static const char shader_source[] =
 	"#endif\n"
 	"#endif\n"
 	"SamplerState smp : register(s0);\n"
+	"#ifdef MATERIAL_REORDERED\n"
+	"struct VSOut { float4 extra[2] : TEXCOORD1; float2 uv : TEXCOORD0; float4 pos : SV_Position; float4 color : COLOR0; };\n"
+	"#elif defined(MATERIAL_MRT) || defined(MATERIAL_INTEGER)\n"
+	"struct VSOut { float2 uv : TEXCOORD0; float4 pos : SV_Position; float4 color : COLOR0; };\n"
+	"#else\n"
 	"struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 color : COLOR0; };\n"
+	"#endif\n"
 	"VSOut vs(float3 pos : POSITION, float2 uv : TEXCOORD0, float4 color : COLOR0) {\n"
 	"	VSOut o;\n"
+	"#ifdef MATERIAL_REORDERED\n"
+	"	o.extra[0] = color; o.extra[1] = pos.xyzz;\n"
+	"#endif\n"
 	"	o.pos = float4(pos.xy * placement.zw + placement.xy, pos.z, 1 + VARIANT * 0.0);\n"
 	"	o.uv = uv; o.color = color; return o;\n"
 	"}\n"
@@ -660,7 +672,27 @@ static const char shader_source[] =
 	"#if EARLY_DEPTH\n"
 	"[earlydepthstencil]\n"
 	"#endif\n"
+	"#ifdef MATERIAL_REORDERED\n"
+	"void ps(VSOut i, out float4 third : SV_Target3, out float4 first : SV_Target0) {\n"
+	"    third = i.extra[0] + i.extra[1]; first = tex0.Sample(smp, i.uv);\n"
+	"#else\n"
+	"#ifdef MATERIAL_INTEGER\n"
+	"float4 ps(VSOut i, out uint4 second : SV_Target1) : SV_Target0 {\n"
+	"    second = uint4(11, 22, 33, 44);\n"
+	"#elif defined(MATERIAL_MRT)\n"
+	"float4 ps(VSOut i, out float4 second : SV_Target1) : SV_Target0 {\n"
+	"    second = float4(1, 0, 0, 1);\n"
+	"#else\n"
 	"float4 ps(VSOut i) : SV_Target0 {\n"
+	"#endif\n"
+	"#ifdef MATERIAL_DIRECT\n"
+	"    return tex0.Sample(smp, i.uv);\n"
+	"#endif\n"
+	"#ifdef MATERIAL_BIAS\n"
+	"    float4 a=tex0.SampleBias(smp,i.uv,-1), b=tex0.SampleBias(smp,i.uv,1);\n"
+	"    if(a.r+b.b>1.25) discard;\n"
+	"    return (a+b+tex0.SampleLevel(smp,i.uv+a.xy,0))/3;\n"
+	"#endif\n"
 	"#if GAME_UAV\n"
 	"    if (game_values[0] == 0) discard;\n"
 	"#endif\n"
@@ -668,6 +700,7 @@ static const char shader_source[] =
 	"	return i.color * tint * scale * (1 + VARIANT * 0.01);\n"
 	"#else\n"
 	"	return (tex0.Sample(smp, i.uv) * 0.5 + tex1.Sample(smp, i.uv) * 0.5) * i.color * tint * scale * (1 + VARIANT * 0.01);\n"
+	"#endif\n"
 	"#endif\n"
 	"}\n";
 
@@ -1048,9 +1081,14 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
+	const std::string source = material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
+		material_mrt ? std::string("#define MATERIAL_MRT\n") + shader_source :
+		material_integer ? std::string("#define MATERIAL_INTEGER\n") + shader_source :
+		material_direct ? std::string("#define MATERIAL_DIRECT\n") + shader_source :
+		material_bias ? std::string("#define MATERIAL_BIAS\n") + shader_source : shader_source;
 	for (i = 0; i < PIPELINES; i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		ID3DBlob *vs = compile(shader_source, "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
+		ID3DBlob *vs = compile(source.c_str(), "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
 		ID3DBlob *ps;
 		if (game_converted_ps) {
 			ID3DBlob *dxbc = NULL;
@@ -1072,7 +1110,7 @@ static void create_pipelines()
 			ps = convert_dxbc(dxbc);
 			dxbc->Release();
 		} else {
-			ps = compile(shader_source, "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
+			ps = compile(source.c_str(), "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
 			if (strip_dxbc_reflection) {
 				ID3DBlob *stripped = NULL;
 				CHECK(D3DStripShader(ps->GetBufferPointer(), ps->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA, &stripped));
@@ -1571,6 +1609,7 @@ int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
+	UINT sync_frame = UINT_MAX;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
@@ -1618,6 +1657,7 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "passes=", 7)) passes = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strncmp(argv[a], "preload=", 8)) preload = argv[a] + 8;
+		else if (!strncmp(argv[a], "sync=", 5)) sync_frame = atoi(argv[a] + 5);
 		else if (!strncmp(argv[a], "pause=", 6)) {
 			char extra;
 			if (sscanf(argv[a] + 6, "%u,%u%c", &pause_frame, &pause_ms, &extra) != 2 || !pause_ms) {
@@ -1655,6 +1695,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "gpu-upload")) gpu_upload = true;
 		else if (!strcmp(argv[a], "upload-queue=copy")) copy_queue_uploads = true;
 		else if (!strcmp(argv[a], "dxil")) use_dxil = true;
+		else if (!strcmp(argv[a], "late-pipelines")) late_pipelines = true;
 		else if (!strcmp(argv[a], "dxbc-5.1")) use_dxbc_51 = true;
 		else if (!strcmp(argv[a], "strip-dxbc-reflection")) strip_dxbc_reflection = true;
 		else if (!strcmp(argv[a], "debug")) debug = true;
@@ -1662,6 +1703,10 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "dump-sampler-dxil")) dump_sampler = true;
 		else if (!strcmp(argv[a], "no-srv")) no_srv = true;
 		else if (!strcmp(argv[a], "early-depth")) early_depth = true;
+		else if (!strcmp(argv[a], "material-mrt")) material_mrt = true;
+		else if (!strcmp(argv[a], "material-mrt-uint")) material_integer = true;
+		else if (!strcmp(argv[a], "material-direct")) material_direct = true;
+		else if (!strcmp(argv[a], "material-bias")) material_bias = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
 		else if (!strcmp(argv[a], "rootconst")) root_constants = true;
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;
@@ -1956,6 +2001,8 @@ int main(int argc, char **argv)
 		CHECK(lists[i]->Close());
 	}
 
+	if (late_pipelines)
+		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
 	create_pipelines();
 	if (probe_shader)
 		register_probe_shader();
@@ -2018,6 +2065,12 @@ int main(int argc, char **argv)
 			// The wait for the turn is not part of the frame
 			if ((f - warmup) % lockstep.block == 0)
 				QueryPerformanceCounter(&previous_end);
+		}
+		if (f == sync_frame) {
+			puts("sync");
+			fflush(stdout);
+			if (getchar() == EOF)
+				return 1;
 		}
 		if (pause_ms && f == pause_frame) {
 			Sleep(pause_ms);

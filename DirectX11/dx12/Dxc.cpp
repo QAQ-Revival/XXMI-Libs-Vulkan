@@ -1,14 +1,14 @@
 #include "Dxc.h"
+#include "../ShaderCache.h"
+#include "../ShaderStats.h"
 
 #include <d3dcompiler.h>
 #include <dxcapi.h>
-#include "../../ThirdPartyLibs/DXC/dxcisense.h"
+#include "HlslSignature.h"
 
 #include <algorithm>
-#include <charconv>
 #include <fstream>
 #include <mutex>
-#include <span>
 #include <wrl/client.h>
 
 #include <map>
@@ -19,16 +19,13 @@
 #include "PipelineRegistry.h"
 #include "util.h"
 #include "../globals.h"
+#include "../Hunting.h"
+#include "../vk/shim/VkShimShader.h"
 
 using Microsoft::WRL::ComPtr;
 
-static SRWLOCK compiler_lock = SRWLOCK_INIT;
-static bool tried;
-static IDxcCompiler3 *compiler;
-static IDxcUtils *utils;
-static IDxcAssembler *dxc_assembler;
-static IDxcValidator *dxc_validator;
 static DxcCreateInstanceProc create_instance;
+static HMODULE compiler_module, validator_module;
 
 static bool load()
 {
@@ -37,9 +34,8 @@ static bool load()
 	HMODULE dll;
 	DxcCreateInstanceProc create;
 
-	if (tried)
-		return compiler != NULL;
-	tried = true;
+	ComPtr<IDxcCompiler3> compiler;
+	ComPtr<IDxcUtils> utils;
 
 	if (!GetModuleFileName(migoto_handle, path, MAX_PATH))
 		return false;
@@ -49,42 +45,63 @@ static bool load()
 	// finds it once it is loaded. Without it the DXIL is not signed and
 	// D3D12 does not take it.
 	wcscpy_s(path + dir, MAX_PATH - dir, L"dxil.dll");
-	if (!LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH))
+	HMODULE validator = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+	if (!validator)
 		Dx12DumpNote("*** %S is not there: the shaders of mods cannot be compiled to DXIL\n", path);
 	wcscpy_s(path + dir, MAX_PATH - dir, L"dxcompiler.dll");
 	dll = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 	if (!dll) {
-		Dx12DumpNote("*** %S is not there: the shaders of mods cannot be compiled to DXIL\n", path);
+		Dx12DumpNote("*** %S is not there: the shaders of mods cannot be compiled to DXIL or SPIR-V\n", path);
 		return false;
 	}
 	create = (DxcCreateInstanceProc)GetProcAddress(dll, "DxcCreateInstance");
 	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
-		Dx12DumpNote("*** %S could not be set up: the shaders of mods cannot be compiled to DXIL\n", path);
-		if (compiler)
-			compiler->Release();
-		if (utils)
-			utils->Release();
-		compiler = NULL;
-		utils = NULL;
+		Dx12DumpNote("*** %S could not be set up: the shaders of mods cannot be compiled to DXIL or SPIR-V\n", path);
 		return false;
 	}
 	create_instance = create;
+	compiler_module = dll;
+	validator_module = validator;
 	Dx12DumpNote("Loaded %S\n", path);
 	return true;
 }
 
 bool Dx12DxcAvailable()
 {
-	bool available;
-
-	AcquireSRWLockExclusive(&compiler_lock);
-	available = load();
-	ReleaseSRWLockExclusive(&compiler_lock);
+	static const bool available = load();
 	return available;
+}
+
+uint64_t Dx12DxcCacheIdentity()
+{
+	static const uint64_t identity = []() -> uint64_t {
+		if (!Dx12DxcAvailable() || !validator_module)
+			return 0;
+		const uint64_t tools[] = {ShaderCache::module_identity(compiler_module), ShaderCache::module_identity(validator_module)};
+		return tools[0] && tools[1] ? fnv_64_buf(tools, sizeof(tools)) : 0;
+	}();
+	return identity;
+}
+
+bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
+{
+	ShaderStats::Timer timer(ShaderStats::validate);
+	ComPtr<IDxcBlobEncoding> source;
+	ComPtr<IDxcOperationResult> result;
+	HRESULT status = E_FAIL;
+	ComPtr<IDxcUtils> utils;
+	ComPtr<IDxcValidator> validator;
+	if (Dx12DxcAvailable() && SUCCEEDED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))
+	    && SUCCEEDED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))
+	    && SUCCEEDED(utils->CreateBlob(bytecode.data(), (UINT32)bytecode.size(), DXC_CP_ACP, &source))
+	    && SUCCEEDED(validator->Validate(source.Get(), DxcValidatorFlags_Default, &result)) && result)
+		result->GetStatus(&status);
+	return SUCCEEDED(status);
 }
 
 bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, std::string *errors)
 {
+	ShaderStats::Timer timer(ShaderStats::disassemble);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
 	IDxcResult *result = NULL;
 	IDxcBlobUtf8 *disassembly = NULL, *diagnostics = NULL;
@@ -93,8 +110,8 @@ bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, st
 
 	text->clear();
 	errors->clear();
-	AcquireSRWLockExclusive(&compiler_lock);
-	if (!load()) {
+	ComPtr<IDxcCompiler3> compiler;
+	if (!Dx12DxcAvailable() || FAILED(create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) {
 		errors->assign("the DXC compiler is not available");
 		goto out;
 	}
@@ -121,12 +138,12 @@ out:
 		disassembly->Release();
 	if (result)
 		result->Release();
-	ReleaseSRWLockExclusive(&compiler_lock);
 	return success;
 }
 
 bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::string *errors)
 {
+	ShaderStats::Timer timer(ShaderStats::assembly);
 	IDxcBlobEncoding *source = NULL, *diagnostics = NULL;
 	IDxcBlob *object = NULL, *validated = NULL;
 	IDxcBlobEncoding *validation_diagnostics = NULL;
@@ -136,16 +153,18 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 
 	bytecode->clear();
 	errors->clear();
-	AcquireSRWLockExclusive(&compiler_lock);
-	if (!load()) {
+	ComPtr<IDxcUtils> utils;
+	ComPtr<IDxcAssembler> assembler;
+	ComPtr<IDxcValidator> validator;
+	if (!Dx12DxcAvailable() || FAILED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
 		errors->assign("the DXC compiler is not available");
 		goto out;
 	}
-	if (!dxc_assembler && (!create_instance || FAILED(create_instance(CLSID_DxcAssembler, IID_PPV_ARGS(&dxc_assembler))))) {
+	if (FAILED(create_instance(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler)))) {
 		errors->assign("the DXC assembler is not available");
 		goto out;
 	}
-	if (!dxc_validator && (!create_instance || FAILED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&dxc_validator))))) {
+	if (FAILED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) {
 		errors->assign("the DXIL validator is not available");
 		goto out;
 	}
@@ -154,7 +173,7 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 		errors->assign("DXC could not read the disassembled text");
 		goto out;
 	}
-	hr = dxc_assembler->AssembleToContainer(source, &result);
+	hr = assembler->AssembleToContainer(source, &result);
 	if (FAILED(hr) || !result) {
 		errors->assign("DXC could not assemble the patched shader");
 		goto out;
@@ -169,7 +188,7 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 			errors->assign("DXC rejected the patched shader");
 		goto out;
 	}
-	hr = dxc_validator->Validate(object, DxcValidatorFlags_Default, &validation);
+	hr = validator->Validate(object, DxcValidatorFlags_Default, &validation);
 	if (FAILED(hr) || !validation) {
 		errors->append("\nthe DXIL validator could not run");
 		goto out;
@@ -204,7 +223,6 @@ out:
 		result->Release();
 	if (source)
 		source->Release();
-	ReleaseSRWLockExclusive(&compiler_lock);
 	return success;
 }
 
@@ -228,8 +246,12 @@ static std::string narrow(const std::wstring &text)
 static size_t skip_blank(const char *text, size_t pos, size_t size)
 {
 	for (;;) {
-		if (pos < size && (text[pos] == ' ' || text[pos] == '\t')) {
+		if (pos < size && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\v' || text[pos] == '\f')) {
 			pos++;
+		} else if (pos + 1 < size && text[pos] == '\\' && text[pos + 1] == '\n') {
+			pos += 2;
+		} else if (pos + 2 < size && text[pos] == '\\' && text[pos + 1] == '\r' && text[pos + 2] == '\n') {
+			pos += 3;
 		} else if (pos + 1 < size && text[pos] == '/' && text[pos + 1] == '*') {
 			for (pos += 2; pos + 1 < size && (text[pos] != '*' || text[pos + 1] != '/'); pos++);
 			pos = pos + 1 < size ? pos + 2 : size;
@@ -266,7 +288,7 @@ static std::string resolve_includes(const char *text, size_t size, const std::ws
 		}
 		if (include)
 			name = skip_blank(text, name + 7, size);
-		// A comment may have taken this past the line it began on
+		// A comment or line continuation may have crossed a physical line.
 		newline = (const char*)memchr(text + name, '\n', size - name);
 		pos = line_end = newline ? newline - text : size;
 		if (!include || name == line_end || (text[name] != '"' && text[name] != '<'))
@@ -299,9 +321,12 @@ static std::wstring dir_of(const std::wstring &path)
 class IncludeHandler : public IDxcIncludeHandler
 {
 	std::wstring root;
+	ComPtr<IDxcUtils> include_utils;
 	bool recursive;
+	std::vector<ShaderIncludeFile> *dependencies;
 public:
-	IncludeHandler(const std::wstring &root, bool recursive) : root(root), recursive(recursive) {}
+	IncludeHandler(const std::wstring &root, bool recursive, std::vector<ShaderIncludeFile> *dependencies)
+		: root(root), recursive(recursive), dependencies(dependencies) {}
 
 	std::string resolve(const char *text, size_t size, const std::wstring &path)
 	{
@@ -329,21 +354,31 @@ public:
 		long size;
 		HRESULT hr;
 
-		*source = NULL;
-		if (_wfopen_s(&file, long_path_for_open(filename).c_str(), L"rb") || !file)
-			return E_FAIL;
-		fseek(file, 0, SEEK_END);
-		size = ftell(file);
-		fseek(file, 0, SEEK_SET);
-		text.resize(size > 0 ? size : 0);
-		if (size > 0 && fread(&text[0], 1, size, file) != (size_t)size) {
+		{
+			ShaderStats::Timer timer(ShaderStats::includes);
+			*source = NULL;
+			if (_wfopen_s(&file, long_path_for_open(filename).c_str(), L"rb") || !file) {
+				if (dependencies)
+					dependencies->push_back({filename, std::nullopt});
+				return E_FAIL;
+			}
+			fseek(file, 0, SEEK_END);
+			size = ftell(file);
+			fseek(file, 0, SEEK_SET);
+			text.resize(size > 0 ? size : 0);
+			if (size > 0 && fread(&text[0], 1, size, file) != (size_t)size) {
+				fclose(file);
+				return E_FAIL;
+			}
 			fclose(file);
-			return E_FAIL;
 		}
-		fclose(file);
 
+		if (dependencies)
+			dependencies->push_back({filename, text});
 		text = resolve(text.data(), text.size(), filename);
-		hr = utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob);
+		if (!include_utils && FAILED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&include_utils))))
+			return E_FAIL;
+		hr = include_utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob);
 		if (FAILED(hr))
 			return hr;
 		*source = blob;
@@ -354,13 +389,14 @@ public:
 enum class HlslSource { Original, Preprocess, Preprocessed };
 
 static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, HlslSource kind, std::string *errors)
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool recursive, HlslSource kind, std::string *errors,
+		const std::vector<std::wstring> &extra = {}, std::vector<ShaderIncludeFile> *dependencies = nullptr)
 {
 	std::vector<std::wstring> owned;
 	std::vector<const wchar_t*> args;
 	std::wstring file = full_path_name(path);
 	// -1 and 0 use the same lookup locations as D3DCompile's standard handler.
-	IncludeHandler includes(dir_of(file), G->recursive_include > 0);
+	IncludeHandler includes(dir_of(file), recursive, dependencies);
 	std::string resolved;
 	DxcBuffer buffer = { source, size, DXC_CP_UTF8 };
 	if (kind != HlslSource::Preprocessed) {
@@ -376,8 +412,10 @@ static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wc
 	// with a vector condition, which later versions want select() for
 	args.push_back(L"-HV");
 	args.push_back(L"2016");
-	// For what the compiler says of it
-	args.push_back(file.c_str());
+	// With a non-ASCII input name DXC can reopen the file instead of using
+	// the supplied buffer, or crash compiling preprocessed HLSL to SPIR-V.
+	if (std::ranges::all_of(file, [](wchar_t c) { return c <= 0x7f; }))
+		args.push_back(file.c_str());
 	for (; macros && macros->Name; macros++) {
 		std::wstring define(macros->Name, macros->Name + strlen(macros->Name));
 
@@ -415,6 +453,8 @@ static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wc
 		args.push_back(L"-all-resources-bound");
 	for (const std::wstring &arg : owned)
 		args.push_back(arg.c_str());
+	for (const std::wstring &arg : extra)
+		args.push_back(arg.c_str());
 
 	if (kind == HlslSource::Preprocess)
 		args.push_back(L"-P");
@@ -423,24 +463,30 @@ static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wc
 	ComPtr<IDxcBlobUtf8> diagnostics;
 	HRESULT status;
 	errors->clear();
-	AcquireSRWLockExclusive(&compiler_lock);
-	const bool loaded = load();
-	if (loaded)
-		compiler->Compile(&buffer, args.data(), (UINT32)args.size(),
+	ComPtr<IDxcCompiler3> hlsl;
+	if (!Dx12DxcAvailable())
+		return {};
+	if (SUCCEEDED(create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&hlsl))))
+		hlsl->Compile(&buffer, args.data(), (UINT32)args.size(),
 			kind == HlslSource::Preprocessed ? nullptr : &includes, IID_PPV_ARGS(&result));
-	ReleaseSRWLockExclusive(&compiler_lock);
 
 	if (!result) {
-		// A missing compiler is noted once by load(), not for every shader
-		if (loaded)
-			*errors = "the DXC compiler did not run";
+		*errors = "the DXC compiler did not run";
 		return {};
 	}
 	if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&diagnostics), nullptr))
 	    && diagnostics && diagnostics->GetStringLength())
 		errors->assign(diagnostics->GetStringPointer(), diagnostics->GetStringLength());
-	if (FAILED(result->GetStatus(&status)) || FAILED(status))
-		return {};
+	if (FAILED(result->GetStatus(&status)) || FAILED(status)) {
+		if (kind == HlslSource::Preprocess || extra.empty() || wcscmp(target, L"ps_6_0")
+		    || errors->find("VUID-FrontFacing-FrontFacing-04231") == std::string::npos)
+			return {};
+		auto retry = CompileWithBooleanFrontFace(create_instance, hlsl.Get(), buffer, args, &includes);
+		if (!retry)
+			return {};
+		errors->clear();
+		return retry;
+	}
 	return result;
 }
 
@@ -456,17 +502,21 @@ static bool get_bytecode(IDxcResult *result, ID3DBlob **bytecode)
 }
 
 bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors)
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, Dx12HlslInput input, ID3DBlob **bytecode, std::string *errors,
+		const std::vector<std::wstring> &extra)
 {
-	auto result = compile_hlsl(source, size, path, target, macros, compile_flags,
-		preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors);
+	ShaderStats::Timer timer(std::ranges::find(extra, L"-spirv") == extra.end() ? ShaderStats::dxil : ShaderStats::spirv);
+	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, input == Dx12HlslInput::Recursive,
+		input == Dx12HlslInput::Preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors, extra);
 	return get_bytecode(result.Get(), bytecode);
 }
 
 bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors)
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool recursive, std::string *text, std::string *errors,
+		const std::vector<std::wstring> &extra, std::vector<ShaderIncludeFile> *dependencies)
 {
-	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, HlslSource::Preprocess, errors);
+	ShaderStats::Timer timer(ShaderStats::preprocess);
+	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, recursive, HlslSource::Preprocess, errors, extra, dependencies);
 	ComPtr<IDxcBlobUtf8> preprocessed;
 	if (!result || FAILED(result->GetOutput(DXC_OUT_HLSL, IID_PPV_ARGS(&preprocessed), nullptr)) || !preprocessed)
 		return false;
@@ -474,16 +524,29 @@ bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, con
 	return true;
 }
 
+bool Dx12DxcSpirvAvailable()
+{
+	static const bool available = [] {
+		static const char source[] = "[numthreads(1, 1, 1)] void main() {}";
+		ComPtr<ID3DBlob> code;
+		std::string errors;
+
+		ShaderStats::Timer timer(ShaderStats::spirv_probe);
+		auto result = compile_hlsl(source, sizeof(source) - 1, L"SPIR-V probe", L"cs_6_0", nullptr, 0, false,
+			HlslSource::Original, &errors, VkShimSpirvArgs(DX12_STAGE_CS));
+		return get_bytecode(result.Get(), &code);
+	}();
+	return available;
+}
+
 bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection)
 {
+	ShaderStats::Timer timer(ShaderStats::reflect);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
-	HRESULT hr;
-
+	ComPtr<IDxcUtils> utils;
 	*reflection = NULL;
-	AcquireSRWLockExclusive(&compiler_lock);
-	hr = load() ? utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection)) : E_FAIL;
-	ReleaseSRWLockExclusive(&compiler_lock);
-	return SUCCEEDED(hr) && *reflection;
+	return Dx12DxcAvailable() && SUCCEEDED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))
+		&& SUCCEEDED(utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection))) && *reflection;
 }
 
 // -----------------------------------------------------------------------------
@@ -515,257 +578,9 @@ void Dx12DxcRemember(const void *bytecode, size_t size, const wchar_t *path, con
 	ReleaseSRWLockExclusive(&origins_lock);
 }
 
-// What the entry point is to take for a semantic in place of what the mod
-// declared: this many components, 0 for none at all
-struct Fit {
-	std::string name;
-	UINT index;
-	UINT components;
-};
-
 static bool same_semantic(const char *a, const char *b)
 {
 	return !_stricmp(a, b);
-}
-
-template <class T> struct DxcArray {
-	T **items = nullptr;
-	unsigned size = 0;
-
-	DxcArray() = default;
-	DxcArray(const DxcArray &) = delete;
-	DxcArray &operator=(const DxcArray &) = delete;
-
-	~DxcArray()
-	{
-		for (unsigned i = 0; i < size; ++i)
-			items[i]->Release();
-		CoTaskMemFree(items);
-	}
-};
-
-static ComPtr<IDxcCursor> find_cursor(IDxcCursor *parent, DxcCursorKind kind, const char *name = nullptr)
-{
-	DxcArray<IDxcCursor> children;
-	if (FAILED(parent->GetChildren(0, UINT_MAX, &children.size, &children.items)))
-		return {};
-	for (unsigned i = 0; i < children.size; ++i) {
-		IDxcCursor *cursor = children.items[i];
-		DxcCursorKind child_kind;
-		if (FAILED(cursor->GetKind(&child_kind)) || child_kind != kind)
-			continue;
-		if (!name)
-			return cursor;
-		char *spelling = nullptr;
-		BOOL definition = FALSE;
-		cursor->GetSpelling(&spelling);
-		cursor->IsDefinition(&definition);
-		const bool matches = spelling && !strcmp(spelling, name) && definition;
-		CoTaskMemFree(spelling);
-		if (matches)
-			return cursor;
-	}
-	return {};
-}
-
-struct HlslToken {
-	std::string_view text;
-	unsigned start;
-};
-
-static bool fit_source(std::string *source, const std::wstring &target, const std::vector<Fit> &fits, std::string *why)
-{
-	ComPtr<IDxcIntelliSense> parser;
-	if (FAILED(create_instance(CLSID_DxcIntelliSense, IID_PPV_ARGS(&parser)))) {
-		*why = "the DXC HLSL parser is not available";
-		return false;
-	}
-	*why = "the DXC HLSL parser could not identify the parameters and body of main";
-	ComPtr<IDxcIndex> index;
-	ComPtr<IDxcUnsavedFile> file;
-	ComPtr<IDxcTranslationUnit> unit;
-	const auto profile = narrow(target);
-	const char *arguments[] = { "-T", profile.c_str(), "-HV", "2016" };
-	const char *filename = "shader.hlsl";
-	if (FAILED(parser->CreateIndex(&index)) ||
-	    FAILED(parser->CreateUnsavedFile(filename, source->data(), (unsigned)source->size(), &file)) ||
-	    FAILED(index->ParseTranslationUnit(filename, arguments, ARRAYSIZE(arguments),
-			file.GetAddressOf(), 1, DxcTranslationUnitFlags_None, &unit)))
-		return false;
-
-	unsigned diagnostic_count = 0;
-	if (FAILED(unit->GetNumDiagnostics(&diagnostic_count)))
-		return false;
-	for (unsigned i = 0; i < diagnostic_count; ++i) {
-		ComPtr<IDxcDiagnostic> diagnostic;
-		DxcDiagnosticSeverity severity;
-		if (FAILED(unit->GetDiagnostic(i, &diagnostic)) || FAILED(diagnostic->GetSeverity(&severity)))
-			return false;
-		if (severity >= DxcDiagnostic_Error) {
-			char *text = nullptr;
-			if (SUCCEEDED(diagnostic->FormatDiagnostic(
-				    (DxcDiagnosticDisplayOptions)(DxcDiagnostic_DisplaySourceLocation | DxcDiagnostic_DisplayColumn), &text)) && text)
-				*why = std::string("the DXC HLSL parser reported: ") + text;
-			CoTaskMemFree(text);
-			return false;
-		}
-	}
-
-	ComPtr<IDxcCursor> root;
-	if (FAILED(unit->GetCursor(&root)))
-		return false;
-	auto entry = find_cursor(root.Get(), DxcCursor_FunctionDecl, "main");
-	if (!entry)
-		return false;
-	auto body = find_cursor(entry.Get(), DxcCursor_CompoundStmt);
-	if (!body)
-		return false;
-
-	ComPtr<IDxcSourceLocation> name, brace;
-	ComPtr<IDxcSourceRange> signature, body_range;
-	unsigned body_start, body_end;
-	int parameter_count;
-	if (FAILED(entry->GetLocation(&name)) || FAILED(entry->GetNumArguments(&parameter_count)) || parameter_count <= 0 ||
-	    FAILED(body->GetExtent(&body_range)) || FAILED(body_range->GetOffsets(&body_start, &body_end)) ||
-	    FAILED(body_range->GetStart(&brace)) || FAILED(parser->GetRange(name.Get(), brace.Get(), &signature)))
-		return false;
-
-	DxcArray<IDxcToken> parsed_tokens;
-	if (FAILED(unit->Tokenize(signature.Get(), &parsed_tokens.items, &parsed_tokens.size)))
-		return false;
-	std::vector<HlslToken> tokens;
-	tokens.reserve(parsed_tokens.size);
-	for (unsigned i = 0; i < parsed_tokens.size; ++i) {
-		IDxcToken *token = parsed_tokens.items[i];
-		DxcTokenKind kind;
-		ComPtr<IDxcSourceRange> range;
-		unsigned start, end;
-		if (FAILED(token->GetKind(&kind)) || FAILED(token->GetExtent(&range))
-		    || FAILED(range->GetOffsets(&start, &end)) || end > source->size() || start > end)
-			return false;
-		if (kind != DxcTokenKind_Comment)
-			tokens.push_back({ std::string_view(*source).substr(start, end - start), start });
-	}
-	if (tokens.size() < 3 || tokens[0].text != "main" || tokens[1].text != "(")
-		return false;
-	if (body_start >= source->size() || (*source)[body_start] != '{')
-		return false;
-
-	const auto parameter_tokens = std::span(tokens).subspan(2);
-	const auto at_offset = [&](unsigned offset) {
-		return std::ranges::lower_bound(parameter_tokens, offset, {}, &HlslToken::start);
-	};
-	std::vector<bool> matched(fits.size());
-	std::string parameters, locals;
-	size_t first = 2;
-	unsigned parameters_end = 0;
-	for (int i = 0; i < parameter_count; ++i) {
-		ComPtr<IDxcCursor> parameter;
-		ComPtr<IDxcSourceRange> range;
-		unsigned start, end;
-		if (FAILED(entry->GetArgumentAt(i, &parameter)) || FAILED(parameter->GetExtent(&range))
-		    || FAILED(range->GetOffsets(&start, &end)))
-			return false;
-		auto suffix = at_offset(end);
-		if (suffix != parameter_tokens.end() && suffix->text == ":") {
-			++suffix;
-			if (suffix == parameter_tokens.end())
-				return false;
-			++suffix;
-		}
-		const size_t separator = (size_t)(suffix - parameter_tokens.begin()) + 2;
-		const bool last = i + 1 == parameter_count;
-		if (first >= separator || suffix == parameter_tokens.end() || suffix->text != (last ? ")" : ","))
-			return false;
-		parameters_end = suffix->start;
-
-		std::string declaration = source->substr(tokens[first].start, tokens[separator].start - tokens[first].start);
-		const auto semantic = at_offset(end);
-		if (semantic != suffix && semantic->text == ":") {
-			const auto spelling = std::next(semantic)->text;
-			const size_t letters = spelling.find_last_not_of("0123456789") + 1;
-			unsigned index = 0;
-			if (letters < spelling.size()) {
-				auto parsed = std::from_chars(spelling.data() + letters, spelling.data() + spelling.size(), index);
-				if (parsed.ec != std::errc{})
-					return false;
-			}
-			for (size_t fit_index = 0; fit_index < fits.size(); ++fit_index) {
-				const Fit &fit = fits[fit_index];
-				if (fit.index != index || fit.name.size() != letters || _strnicmp(spelling.data(), fit.name.c_str(), letters))
-					continue;
-
-				auto qualifiers = std::span(tokens).subspan(first, separator - first);
-				if (std::ranges::any_of(qualifiers, [](const HlslToken &t) { return t.text == "out" || t.text == "inout"; }))
-					break;
-				ComPtr<IDxcSourceLocation> location;
-				unsigned name_offset;
-				if (FAILED(parameter->GetLocation(&location)) ||
-				    FAILED(location->GetSpellingLocation(nullptr, nullptr, nullptr, &name_offset)))
-					return false;
-				const auto argument = at_offset(name_offset);
-				if (argument == parameter_tokens.end() || argument->start != name_offset ||
-				    argument == parameter_tokens.begin())
-					return false;
-				const HlslToken &type = *std::prev(argument);
-				const std::string variable(argument->text);
-				const std::string original_type(type.text);
-				std::string base = original_type;
-				unsigned components = 1;
-				if (!base.empty() && base.back() >= '1' && base.back() <= '4') {
-					components = base.back() - '0';
-					base.pop_back();
-				}
-				matched[fit_index] = true;
-				if (fit.components >= components)
-					break;
-				// Only a scalar or vector declared by its plain name can be rebuilt from its components
-				const bool identifier = (isalpha((unsigned char)original_type[0]) || original_type[0] == '_') &&
-					std::ranges::all_of(original_type, [](char c) { return isalnum((unsigned char)c) || c == '_'; });
-				const bool matrix = base.size() > 1 && base.back() == 'x' && isdigit((unsigned char)base[base.size() - 2]);
-				const auto after_argument = std::next(argument);
-				const bool array = after_argument != parameter_tokens.end() && after_argument->text == "[";
-				if (!identifier || matrix || array) {
-					*why = "an input it reads has a type that cannot be cut down: " + original_type + (array ? "[]" : "");
-					return false;
-				}
-
-				locals += "\n  " + original_type + " " + variable + " = ";
-				if (!fit.components) {
-					declaration.clear();
-					locals += "0;";
-				} else {
-					std::string replacement = variable + "_xxmi_fit";
-					while (source->find(replacement) != std::string::npos)
-						replacement += '_';
-					declaration = source->substr(tokens[first].start, type.start - tokens[first].start);
-					declaration += base + (fit.components > 1 ? std::to_string(fit.components) : "") + " " + replacement;
-					const auto after_name = argument->start + variable.size();
-					declaration.append(*source, after_name, tokens[separator].start - after_name);
-					locals += original_type + "(" + replacement;
-					for (unsigned k = fit.components; k < components; ++k)
-						locals += ", 0";
-					locals += ");";
-				}
-				break;
-			}
-		}
-		if (!declaration.empty()) {
-			if (!parameters.empty())
-				parameters += ", ";
-			parameters += declaration;
-		}
-		first = separator + 1;
-	}
-	if (!std::ranges::all_of(matched, [](bool found) { return found; })) {
-		*why = "a semantic the compiled shader reads was not found among the parameters of main";
-		return false;
-	}
-	source->insert(body_start + 1, locals);
-	const unsigned begin = tokens[1].start + 1;
-	source->replace(begin, parameters_end - begin, parameters);
-	why->clear();
-	return true;
 }
 
 struct Fitted {
@@ -782,7 +597,7 @@ static std::map<std::pair<UINT64, UINT64>, Fitted> fitted_shaders;
 int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstream, const Dx12ShaderInfo **fitted, std::string *why)
 {
 	std::vector<Dx12SignatureElement> inputs, outputs;
-	std::vector<Fit> fits;
+	std::vector<HlslInputFit> fits;
 	std::vector<D3D_SHADER_MACRO> macros;
 	std::string source, errors, cut;
 	Origin origin;
@@ -797,7 +612,11 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 	if (!ps->bytecode || !upstream->bytecode)
 		return 0;
 
-	std::lock_guard guard(fitted_lock);
+	std::unique_lock guard(fitted_lock, std::try_to_lock);
+	if (!guard) {
+		ShaderStats::Timer timer(ShaderStats::fit_wait);
+		guard.lock();
+	}
 	const unsigned generation = custom_shaders_generation.load();
 	auto key = std::make_pair(ps->hash, upstream->hash);
 	auto made = fitted_shaders.find(key);
@@ -824,7 +643,7 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 	}
 	for (const Dx12SignatureElement &input : inputs) {
 		const Dx12SignatureElement *output = NULL;
-		Fit fit = { input.name, input.index, 0 };
+		HlslInputFit fit = { input.name, input.index, 0 };
 
 		for (const Dx12SignatureElement &candidate : outputs) {
 			if (same_semantic(candidate.name, input.name) && candidate.index == input.index)
@@ -869,16 +688,19 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 		macros.push_back({ macro.first.c_str(), macro.second.c_str() });
 	macros.push_back({ nullptr, nullptr });
 	if (!Dx12DxcPreprocess(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), macros.data(),
-			origin.compile_flags, &preprocessed, &errors)) {
+			origin.compile_flags, G->recursive_include > 0, &preprocessed, &errors)) {
 		entry->why = "preprocessing its source failed: " + errors;
 		goto failed;
 	}
 	source = std::move(preprocessed);
-	if (!fit_source(&source, origin.target, fits, &entry->why))
+	if (!FitHlslInputs(create_instance, &source, narrow(origin.target), fits, &entry->why))
 		goto failed;
 
-	result = compile_hlsl(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), nullptr,
-		origin.compile_flags, HlslSource::Preprocessed, &errors);
+	{
+		ShaderStats::Timer timer(ShaderStats::signature_fit);
+		result = compile_hlsl(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), nullptr,
+			origin.compile_flags, false, HlslSource::Preprocessed, &errors);
+	}
 	if (!get_bytecode(result.Get(), &blob)) {
 		entry->why = "compiling it cut down failed: " + errors;
 		goto failed;

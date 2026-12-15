@@ -2,6 +2,7 @@
 
 #include <d3d11_1.h>
 #include <atomic>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <INITGUID.h>
@@ -420,6 +421,42 @@ public:
 	// these, along with the shaders the Set*Shader methods would have seen
 	void Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes);
 	void Dx12AfterDraw(DrawContext &data);
+	std::vector<std::pair<const CommandList*, PixelSlotMap>> material_restores;
+	struct MaterialMatch {
+		const CommandList *list;
+		UINT inherited;
+		std::optional<PixelSlotMap> slots;
+	};
+	std::vector<MaterialMatch> material_matches;
+	struct MaterialSlot {
+		UINT slot;
+		uint8_t role;
+		UINT param_index = UINT_MAX;
+		float activation;
+		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> previous, replacement;
+		bool inherited;
+		bool command_bound;
+	};
+	std::vector<MaterialSlot> material_slots, effect_slots, color_slots;
+	std::vector<DirectX::XMFLOAT4> material_params;
+	DirectX::XMFLOAT4 &MaterialParam(UINT index);
+	struct EmissionState {
+		DirectX::XMFLOAT4 color{};
+		Microsoft::WRL::ComPtr<ID3D11Buffer> staging;
+		UINT queued_frame = UINT_MAX;
+		UINT captured_frame = UINT_MAX;
+		UINT pending_offset = UINT_MAX;
+	};
+	std::vector<EmissionState> emission_states;
+	uint64_t emission_generation = 0;
+	struct {
+		const struct TextureLayout *layout;
+		const struct ShaderBindings *shader;
+		float pass;
+	} material_selection{};
+	void RestoreMaterial(CommandListState *state = nullptr, MaterialPart part = MaterialPart::All);
+	void UpdateMaterialBindings(CommandListState *state, UINT first, UINT count, ID3D11ShaderResourceView *const *views);
+	bool FlushIniParams();
 	// Has the input layout of the pipeline of the game's draw set as the
 	// current one, which D3D12 has no call for
 	void Dx12PublishInputLayout();
@@ -454,7 +491,7 @@ public:
 	void GetShaderHashes(UINT64 hashes[5]);
 
 	// public to allow CommandList access
-	virtual void FrameAnalysisLog(const char *fmt, ...) {};
+	virtual void FrameAnalysisLog(const char *fmt, ...);
 	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options) {};
 	virtual void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
 		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
@@ -519,6 +556,23 @@ public:
 		}
 		return NULL;
 	}
+	bool AllTextureChecksMissed(const std::vector<CheckTextureOverrideBatch::Check> &checks, const DrawCallInfo *call_info) const
+	{
+		if (checks.size() > mCheckTextureOverrideResultCount || !InDrawCommandLists(call_info))
+			return false;
+		// Slot writes can remove results and reorder the survivors. Only skip
+		// the batch if every command still has its own empty result.
+		unsigned first = mCheckTextureOverrideResultHint;
+		if (first + checks.size() > mCheckTextureOverrideResultCount)
+			first = 0;
+		for (size_t i = 0; i < checks.size(); ++i) {
+			const auto &result = mCheckTextureOverrideResults[first + i];
+			if (result.command != checks[i].command.get() || result.count)
+				return false;
+		}
+		mCheckTextureOverrideResultHint = first + static_cast<unsigned>(checks.size());
+		return true;
+	}
 	unsigned CheckTextureOverrideResultCount() const { return mCheckTextureOverrideResultCount; }
 	void ForgetCheckTextureOverrideResults() { mCheckTextureOverrideResultCount = 0; };
 	// As above, for a command known to have bound to these slots only, see
@@ -576,6 +630,7 @@ public:
 	// declare (CustomShader::buffer_srv_slots), which the current handles do not say.
 	const UINT64 *mCustomShaderSrvSlots[6] = {};
 	void NoteCommandListSrv(wchar_t shader_type, UINT slot, bool bound);
+	bool IsCommandListSrv(wchar_t shader_type, UINT slot) const;
 	bool GuardShaderResources(bool compute);
 	void ForgetCommandListSrvs(int stage, UINT first, UINT count)
 	{

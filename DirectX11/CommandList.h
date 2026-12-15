@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <wrl/client.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -17,7 +18,6 @@
 #include "DrawCallInfo.h"
 #include "ResourceHash.h"
 #include "HackerInputLayout.h"
-#include "ResourceLoading.h"
 #include "VideoTexture.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
@@ -34,8 +34,6 @@ class HackerContext;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 class ResourceCopyOperation;
-class FileContents;
-struct FileIdentity;
 class ResourceFilterTarget;
 struct VkBufferBinding;
 struct CheckTextureOverrideBatchBindings;
@@ -104,12 +102,34 @@ std::string CommandListPerfTop(double ms_per_tick);
 // None if no frame was timed.
 std::vector<std::string> CommandListPerfKinds(double ms_per_tick);
 
+struct PixelSlotMap {
+	unsigned logical, physical, count;
+
+	unsigned resolve(unsigned slot) const
+	{
+		return slot >= logical && slot - logical < count ? physical + (slot - logical) : slot;
+	}
+	unsigned resolve_range(unsigned first, unsigned size) const
+	{
+		if (!count || first >= logical + count || first + size <= logical)
+			return first;
+		if (first < logical || first + size > logical + count)
+			return UINT_MAX;
+		return physical + (first - logical);
+	}
+	bool operator==(const PixelSlotMap &) const = default;
+};
+
 class CommandListState {
 public:
+	const PixelSlotMap *pixel_slots = nullptr;
+	unsigned resolve_srv_range(wchar_t stage, unsigned first, unsigned count) const;
+	const struct ShaderBindings *material_shader = nullptr;
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	class ShimContext *shim = nullptr;
 	// The context's t and cb slots, as the run sees them:
 	SlotCache *slot_cache;
 
@@ -127,6 +147,7 @@ public:
 	// the command of pass_top it is in began: what comes after them in the
 	// lists it runs may count on what they bind or write
 	unsigned boundary_skips = 0;
+	bool present = false;
 	bool aborted;
 
 	bool scissor_valid;
@@ -146,7 +167,8 @@ public:
 	// somewhere that is updated at most once per frame rather than once
 	// per command list execution, and we would ideally skip the resource
 	// creation if the cursor is unchanged.
-	CURSORINFO cursor_info;
+	bool cursor_sampled = false;
+	CURSORINFO cursor_info{sizeof(CURSORINFO)};
 	POINT cursor_window_coords;
 	ICONINFO cursor_info_ex;
 	ID3D11Texture2D *cursor_mask_tex;
@@ -238,6 +260,18 @@ public:
 	virtual bool optimise(HackerDevice *device) { return false; }
 	virtual bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) { return false; }
 };
+
+int MaterialTextureRole(std::wstring_view name);
+bool ParseTextureLayout(const std::wstring &id);
+struct TextureLayout *FindTextureLayout(const std::wstring &name, const std::wstring *ini_namespace);
+float MaterialPass(TextureLayout *layout, CommandListState *state);
+void RegisterMaterialEffects(uint32_t *hash);
+bool ParseEmissionSource(const std::wstring &id);
+bool ParseMaterial(const std::wstring &id);
+enum class MaterialPart { All, Textures, Effects, Color };
+CommandListCommand *ParseMaterialCommand(std::wstring_view key, const std::wstring &value, const std::wstring *ini_namespace);
+const struct ShaderBindings *ResolvePixelShaderBindings(CommandListState *state);
+void invalidate_resolved_resources(CommandListState *state);
 
 enum class VariableFlags {
 	NONE            = 0,
@@ -387,12 +421,30 @@ static inline void TraceVariableSet(float *fval, float value)
 // remove it from the CommandList class altogether).
 typedef std::forward_list<std::unordered_map<std::wstring, CommandListVariable*>> CommandListScope;
 
+struct MaterialCondition {
+	unsigned cb = UINT_MAX;
+	unsigned vectors = 0;
+	struct Texture {
+		unsigned slot;
+		DXGI_FORMAT format;
+		bool operator==(const Texture &) const = default;
+	};
+	std::vector<Texture> textures;
+
+	bool operator==(const MaterialCondition &) const = default;
+	bool read(class CommandListEvaluatable *node);
+};
+
 class CommandList {
 public:
+	std::vector<MaterialCondition> material_conditions;
+	CommandList *material_peer = nullptr;
+	bool material_scope() const { return material_peer || !material_conditions.empty(); }
 	// Using vector of pointers to allow mixed types, and shared_ptr to handle
 	// destruction of each object:
 	typedef std::vector<std::shared_ptr<CommandListCommand>> Commands;
 	Commands commands;
+	std::shared_ptr<const struct CommandProgram> program;
 
 	// For local/static variables. These are only used in the main pre
 	// command list as the post command list and any sub command lists (if
@@ -412,9 +464,12 @@ public:
 	unsigned executions;
 	unsigned profiling_generation = 0;
 
+	bool branch_body = false;
 	bool runtime_populated = false;
 
 	void clear();
+	void Compile();
+	void AppendLink(const std::shared_ptr<class RunLinkedCommandList> &entry);
 
 	bool SetSourceCommandList(CommandList* source);
 	CommandList* ResolveCommandList();
@@ -586,6 +641,13 @@ static EnumName_t<const wchar_t *, D3DCompileFlags> D3DCompileFlagNames[] = {
 	{NULL, D3DCompileFlags::INVALID} // End of list marker
 };
 
+enum class ShimShaderRestore : uint8_t {
+	NONE,
+	COMPUTE_UAV,
+	OUTPUTS,
+	OUTPUTS_AND_VIEWPORTS,
+};
+
 class CustomShader
 {
 public:
@@ -600,8 +662,7 @@ public:
 
 	ID3DBlob *vs_bytecode, *hs_bytecode, *ds_bytecode;
 	ID3DBlob *gs_bytecode, *ps_bytecode, *cs_bytecode;
-	// The HLSL those were compiled from, for compiling it again for the
-	// D3D12 game's shader model (add_dxil)
+	// The HLSL those were compiled from, for compiling again to DXIL or SPIR-V
 	wstring vs_source, hs_source, ds_source, gs_source, ps_source, cs_source;
 
 	int blend_override;
@@ -640,7 +701,10 @@ public:
 	CommandList post_command_list;
 
 	bool substantiated;
-	bool dxil_added;
+	bool dxc_added;
+	ShimShaderRestore shim_restore = ShimShaderRestore::OUTPUTS_AND_VIEWPORTS;
+	bool compute_only = false;
+	std::unique_ptr<struct Dx12ComputeCache> compute_cache;
 
 	int max_executions_per_frame;
 	unsigned frame_no;
@@ -649,10 +713,11 @@ public:
 	CustomShader();
 	~CustomShader();
 
-	bool compile(char type, wchar_t *filename, const wstring *wname, const wstring *mod_namespace);
+	bool compile(char type, const wchar_t *filename, const wstring &namespace_path);
 	static void prune_compile_cache();
+	static void prepare_dxc_shaders();
 	void substantiate(ID3D11Device *mOrigDevice);
-	void add_dxil(ID3D11Device *mOrigDevice);
+	void add_dxc_shaders(ID3D11Device *mOrigDevice);
 	// Fills sampler_slots in, once the section's command lists are parsed
 	void find_sampler_slots();
 
@@ -663,6 +728,7 @@ public:
 
 typedef std::unordered_map<std::wstring, class CustomShader> CustomShaders;
 extern CustomShaders customShaders;
+void CommandListCollectPresentShaders(std::vector<CustomShader*> &shaders);
 // Changes each time a config load has compiled the shaders of customShaders
 extern std::atomic<unsigned> custom_shaders_generation;
 
@@ -944,35 +1010,6 @@ private:
 	bool warned = false;
 };
 
-// What loading the file of a [Resource] section made, for
-// CustomResource::ApplyFileLoad() to give the section. Holds a reference on
-// resource until then.
-struct CustomResourceFileLoad
-{
-	ID3D11Device *device = nullptr;
-	ID3D11Resource *resource = nullptr;
-	// resource was found among the shared resources rather than made
-	bool reused = false;
-	// The resource is a buffer: the section's format and stride overrides
-	// apply to it
-	bool buffer = false;
-	bool set_buf_size = false;
-	UINT buf_size = 0;
-	// What the section is left with, overrides applied
-	D3D11_BIND_FLAG bind_flags = (D3D11_BIND_FLAG)0;
-	D3D11_RESOURCE_MISC_FLAG misc_flags = (D3D11_RESOURCE_MISC_FLAG)0;
-	// Made from the file, and to be put in the registry of shared
-	// resources once applied
-	bool share = false;
-	SharedResourceKey share_key;
-	FileIdentity identity;
-
-	CustomResourceFileLoad() {}
-	~CustomResourceFileLoad();
-	CustomResourceFileLoad(const CustomResourceFileLoad&) = delete;
-	CustomResourceFileLoad& operator=(const CustomResourceFileLoad&) = delete;
-};
-
 class CustomResource
 {
 public:
@@ -1017,7 +1054,7 @@ public:
 	// loaded from a file that may be let go of, and whether it has been
 	bool file_listed = false;
 	bool file_released = false;
-	ULONGLONG used_time = 0;
+	mutable ULONGLONG used_time = 0;
 	// While file_listed: the view the commands that bind the resource to a
 	// t slot by reference share, with what it was made from besides the
 	// resource. It goes with the resource, where one kept by each of those
@@ -1033,6 +1070,10 @@ public:
 	// copies or clears into. Such a resource may not share a GPU resource
 	// loaded from a file with another section, see ShareableFromFile():
 	bool written_by_command_list;
+	unsigned parsed_targets = 0;
+	bool has_shader_copy = false;
+	SRWLOCK file_buffer_mutex = SRWLOCK_INIT;
+	std::unique_ptr<struct FileShaderBuffer> file_buffer;
 
 	// Used to override description when copying or synthesise resources
 	// from scratch:
@@ -1071,6 +1112,11 @@ public:
 	CustomResource();
 	~CustomResource();
 
+	bool IsShaderCopySource() const
+	{
+		return has_shader_copy && parsed_targets == 1 && override_type == CustomResourceType::BUFFER && !filename.empty();
+	}
+
 	bool AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_MISC_FLAG extra_misc_flags, bool recursive = true);
 	void InitializeHandleInfo(void* data, size_t data_size);
 	void SetHashReference(ID3D11Resource *source, UINT origin, UINT size);
@@ -1093,26 +1139,12 @@ public:
 	bool ReloadableFromFile();
 
 private:
-	void LoadFile(ID3D11Device *mOrigDevice, D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags,
-			CustomResourceFileLoad *load);
-	// Gives the section what LoadFile() made
-	void ApplyFileLoad(CustomResourceFileLoad *load);
-	bool HasPNGsRGBChunk(const uint8_t *data, size_t size);
-	DirectX::WIC_LOADER_FLAGS GetWICFlags(const uint8_t *data, size_t size);
-	bool WICFlagsWithoutData(DirectX::WIC_LOADER_FLAGS *flags);
-	DirectX::DDS_LOADER_FLAGS GetDDSFlags();
-	// bind_flags are the ones the resource is actually created with, which
-	// for buffers are only known once OverrideBufferDesc() has run:
+	ID3D11Resource *LoadFile(ID3D11Device *device, bool buffer, bool allow_direct = true);
+	ID3D11Resource *RestoreBuffer(ID3D11Device *device);
 	bool ShareableFromFile(D3D11_BIND_FLAG effective_bind_flags);
-	void LoadBufferFile(ID3D11Device *mOrigDevice, D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags,
-			CustomResourceFileLoad *load);
-	void BufferDesc(D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags, DWORD size, D3D11_BUFFER_DESC *desc);
-	// share_key is set when the buffer may be shared with other sections
-	// loading identical data, and share_file is the file the data came
-	// from then
-	void CreateBuffer(ID3D11Device *mOrigDevice, const D3D11_BUFFER_DESC &desc, const void *data, DWORD size,
-			SharedResourceKey *share_key, const FileContents *share_file, CustomResourceFileLoad *load);
-	void SubstantiateBuffer(ID3D11Device *mOrigDevice);
+	D3D11_BUFFER_DESC BufferDesc(UINT size);
+	ID3D11Buffer *CreateBuffer(ID3D11Device *device, const D3D11_BUFFER_DESC &desc, const void *data);
+	ID3D11Buffer *SubstantiateBuffer(ID3D11Device *device);
 	void SubstantiateTexture1D(ID3D11Device *mOrigDevice);
 	void SubstantiateTexture2D(ID3D11Device *mOrigDevice);
 	void SubstantiateTexture3D(ID3D11Device *mOrigDevice);
@@ -1616,6 +1648,17 @@ enum class ShaderTargetEvaluationMode : uint32_t {
 	DCL_SRV_SLOT_COUNT = 0b00000000000000000100000000000000,
 	DCL_SRV_FIRST_SLOT = 0b00000000000000001000000000000000,
 	DCL_SRV_LAST_SLOT  = 0b00000000000000010000000000000000,
+	DCL_TARGET_COUNT   = 0b00000000000000100000000000000000,
+	MATERIAL_SLOT      = 0b00000000000001000000000000000000,
+	SAMPLE_BIAS        = 0b00000000000010000000000000000000,
+	SAMPLE_BIAS_RUN    = 0b00000000000100000000000000000000,
+	DISCARD_COUNT      = 0b00000000001000000000000000000000,
+	MATERIAL_PASS      = 0b00000000010000000000000000000000,
+	SAMPLE_AFTER_DISCARD = 0b00000000100000000000000000000000,
+	SAMPLE_IDENTITY    = 0b00000001000000000000000000000000,
+	BRANCH_PAIR        = 0b00000010000000000000000000000000,
+	OUTPUT_SAMPLE      = 0b00000100000000000000000000000000,
+	SAMPLE_COUNT       = 0b00001000000000000000000000000000,
 };
 SENSIBLE_ENUM(ShaderTargetEvaluationMode);
 //static EnumName_t<const wchar_t*, ShaderTargetEvaluationMode> ShaderTargetEvaluationModeNames[] = {
@@ -1631,6 +1674,7 @@ public:
 	using MemberInfo = SyntaxTarget::MemberInfo<ShaderTargetEvaluationMode>;
 
 	ShaderTargetEvaluationMode evaluation_mode = ShaderTargetEvaluationMode::SHADER;
+	struct TextureLayout *layout = nullptr;
 	wchar_t shader_type = L'\0';
 
 	bool ParseTarget(const wchar_t* target, bool is_source, const wstring* ini_namespace, CommandListScope* scope);
@@ -1677,11 +1721,14 @@ struct ResourceCopyInfo {
 // This reads whichever one applies into the shape the <target>->Property accessors below ask about,
 // so that each of them is left with only the property it is for.
 struct ResourceDescInfo {
+	static ResourceDescInfo Describe(ID3D11Resource *resource);
 	D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
 	UINT width = 0;       // ByteWidth for a buffer
 	UINT height = 0;      // 1 for a 1D texture, 0 for a buffer
 	UINT array_size = 0;  // 1D and 2D textures only
 	UINT mip_levels = 0;  // Textures only
+	UINT depth = 1;
+	UINT samples = 1;
 	UINT stride = 0;      // StructureByteStride, buffers only
 	UINT bind_flags = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // Buffers have none
@@ -2057,12 +2104,33 @@ enum class BatchDirection {
 	Fetch,
 };
 
+// Where a copy keeps the resource and view it creates between runs.
+// Normally they live in the ResourceCopyOperation, so each line gets its own.
+// A copy to a custom resource caches them on the custom resource instead,
+// so that several lines copying to the same destination share one resource.
+struct ResourceCopyCache {
+	CustomResource *source = nullptr;
+	D3D11_RESOURCE_DIMENSION source_dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+	UINT view_byte_count = 0;
+	UINT source_stride = 0;
+	bool source_region = false;
+	bool video_destination = false;
+	Microsoft::WRL::ComPtr<ID3D11Resource> video_resource;
+	Microsoft::WRL::ComPtr<ID3D11View> video_view;
+	CustomResource *custom_resource = nullptr; // Only a custom resource destination has one
+	ID3D11Resource **resource = nullptr;
+	ID3D11Device **device = nullptr;           // Only a custom resource records it
+	ResourcePool *pool = nullptr;
+	ID3D11View **view = nullptr;
+};
+
 class ResourceCopyOperation : public CommandListCommand {
 public:
 	ResourceCopyTarget src;
 	ResourceCopyTarget dst;
 	ResourceCopyOptions options;
 
+	const CustomResource *fixed_source = nullptr;
 	ID3D11Resource *cached_resource;
 	ResourcePool resource_pool;
 	ID3D11View *cached_view;
@@ -2095,8 +2163,10 @@ public:
 
 	void CopyResourceToResource(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
 	void CopyResourceToPool(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
+	void CopyResolvedSource(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
 
 	void run(CommandListState*) override;
+	bool optimise(HackerDevice *device) override;
 	virtual void RunWithBinding(CommandListState *state, DeferredBinding *deferred);
 	// Used by ShaderResourceFetchBatch, which fetched the source itself:
 	virtual void RunWithSource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view);
@@ -2107,10 +2177,21 @@ public:
 	virtual bool IsBatchable() const { return true; }
 
 private:
-	void CopyResourceToTarget(CommandListState *state, ResourceCopyTarget &target, ResourceCopyInfo info, DeferredBinding *deferred);
-	void SetOrDeferResource(CommandListState *state, ResourceCopyTarget &target, const ResourceCopyInfo &info, DeferredBinding *deferred);
-	bool RepeatsFailedView(ResourceCopyTargetType type, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
-	void NoteFailedView(ResourceCopyTargetType type, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
+	// src_info by value: each destination refines its own copy of it.
+	void CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred);
+
+	// The stages of CopyResourceToTarget(), in the order it runs them:
+	bool PrepareDestination(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, ResourceCopyCache* cache);
+	bool WithinCopyBudget(CommandListState* state, CustomResource* custom_resource);
+	void LogBindFlags(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyCache& cache, const ResourceCopyInfo& src_info);
+	bool CopyToCachedResource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
+	void ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
+	void BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
+	void SetOrDeferResource(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& binding, DeferredBinding *deferred);
+	bool TryBindReference(CommandListState *state, DeferredBinding *deferred);
+	ResourceCopyTargetType ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const;
+	bool RepeatsFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
+	void NoteFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
 };
 
 // Adjacent resource copies between a contiguous range of shader resource
@@ -2136,7 +2217,11 @@ public:
 class ShaderResourceBindBatch : public ShaderResourceBatch {
 public:
 	bool null_only = false;
+	bool fixed_references = false;
 	void run(CommandListState*) override;
+
+private:
+	bool TryBindReferences(CommandListState *state, unsigned first);
 };
 
 // "ResourceFoo = ref <stage>-tN" lines: one XXGetShaderResources
@@ -2321,6 +2406,12 @@ public:
 // that inherit from this class.
 class CommandListOperand;
 
+enum class StaticEvaluation {
+	CONSTANT,
+	INCLUDE_CONDITION,
+	CONFIG_VALUE,
+};
+
 class CommandListEvaluatable {
 public:
 	// The object itself where it is an operand, for whoever evaluates it
@@ -2331,7 +2422,7 @@ public:
 	virtual ~CommandListEvaluatable() {}; // Because C++
 
 	virtual float evaluate(CommandListState *state, HackerDevice *device=NULL) = 0;
-	virtual bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) = 0;
+	virtual bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT) = 0;
 	virtual bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) = 0;
 };
 
@@ -2412,7 +2503,7 @@ public:
 
 	std::shared_ptr<CommandListEvaluatable> finalise() override;
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;
-	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) override;
+	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT) override;
 	bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) override;
 	Walk walk() override;
 
@@ -2606,7 +2697,7 @@ public:
 	bool parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;
-	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) override;
+	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT) override;
 	bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) override;
 };
 
@@ -2660,8 +2751,9 @@ public:
 	std::vector<ExpressionStep> steps;
 
 	bool parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope);
+	static std::shared_ptr<CommandListEvaluatable> parse_unbound(const wstring &expression);
 	float evaluate(CommandListState *state, HackerDevice *device=NULL);
-	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false);
+	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT);
 	bool optimise(HackerDevice *device);
 
 private:
@@ -2796,6 +2888,8 @@ public:
 	// For processing command lists in TextureOverride sections:
 	ResourceCopyTarget target;
 	bool run_pre_and_post_together;
+	bool static_slot = false;
+	int8_t srv_stage_index = -1;
 
 	CheckTextureOverrideCommand() :
 		run_pre_and_post_together(false)
@@ -2804,6 +2898,7 @@ public:
 	}
 
 	void run(CommandListState*) override;
+	bool optimise(HackerDevice *device) override;
 	bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) override;
 
 	// Runs the command lists of the TextureOverride sections that matched.
@@ -2827,6 +2922,7 @@ public:
 	struct Fetch {
 		ResourceCopyTargetType type;
 		wchar_t shader_type;
+		int8_t srv_stage_index;
 		unsigned first_slot;
 		unsigned count;
 		unsigned first_binding;
@@ -3141,8 +3237,6 @@ bool ParseCommandListResourceFilterTargetDirective(const wchar_t* section,
 bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
-std::shared_ptr<RunLinkedCommandList>
-		LinkCommandLists(CommandList *dst, CommandList *link, const wstring *ini_line);
 void optimise_command_lists(HackerDevice *device);
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);

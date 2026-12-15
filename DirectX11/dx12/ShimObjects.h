@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -93,6 +94,8 @@ public:
 struct ShimView;
 
 struct ShimResource {
+	struct VkShimResourceState *vk = nullptr;
+	bool read_only_file = false;
 	D3D11_RESOURCE_DIMENSION dimension;
 
 	// NULL for a buffer that only exists in shadow, and for a resource
@@ -114,6 +117,8 @@ struct ShimResource {
 	// the fence of the submission that use is in, whether it is evicted,
 	// and where it is among the resources that may be
 	ULONGLONG used_time;
+	ULONGLONG previous_use = 0;
+	ULONGLONG restored_time = 0;
 	UINT64 used_fence;
 	bool evicted;
 	size_t residency_index;
@@ -283,6 +288,17 @@ class ShimBuffer final : public ShimResourceObject<ID3D11Buffer>
 {
 public:
 	D3D11_BUFFER_DESC mDesc;
+	UINT64 id = 0;
+	struct {
+		UINT64 source, source_version, version, fence;
+	} copied = {};
+
+	bool HasCopyOf(const ShimBuffer *source, size_t writes = 0) const
+	{
+		return copied.source && copied.source == source->id && copied.source_version == source->r.version
+			&& copied.version + writes == r.version && !ShimNotReady(&source->r) && !ShimNotReady(&r)
+			&& !Dx12ShimSubmissionDiscarded(copied.fence);
+	}
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11Resource), &__uuidof(ID3D11Buffer))
 	void STDMETHODCALLTYPE GetDesc(D3D11_BUFFER_DESC *pDesc) override
@@ -365,6 +381,7 @@ UINT64 Dx12ShimBufferAddress(ID3D11Buffer *buffer, D3D12_RESOURCE_STATES state,
 // Views
 
 struct ShimView {
+	struct VkShimViewState *vk = nullptr;
 	D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
 	D3D12_CPU_DESCRIPTOR_HANDLE handle;
 	D3D12_GPU_DESCRIPTOR_HANDLE compute_uav_table;
@@ -481,6 +498,7 @@ const UINT SHIM_SAMPLER_SLOTS = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
 const UINT SHIM_UAV_SLOTS = D3D11_1_UAV_SLOT_COUNT;
 
 struct ShimShader {
+	struct VkShimShaderState *vk = nullptr;
 	Dx12ShaderStage stage;
 	// Identifies the shader in pipeline keys. An address would not do,
 	// as it can pass on to another shader.
@@ -496,8 +514,8 @@ struct ShimShader {
 	bool uses_acceleration_structure;
 	// The same shader compiled to DXIL (Dx12DxcCompile), for the pipelines
 	// of the game whose own shaders are: a pipeline state does not take
-	// DXBC and DXIL together. NULL if there is none. Owned.
-	ShimShader *dxil_form;
+	// DXBC and DXIL together. Shared between instances of the same compilation.
+	std::shared_ptr<ShimShader> dxil_form;
 	// How many render targets a pixel shader writes
 	UINT targets;
 	UINT cbv_count;
@@ -582,6 +600,7 @@ public:
 class ShimSamplerState final : public ShimChild<ID3D11SamplerState>
 {
 public:
+	struct VkShimSampler *vk = nullptr;
 	D3D11_SAMPLER_DESC mDesc;
 	D3D12_CPU_DESCRIPTOR_HANDLE mHandle;
 

@@ -1,9 +1,12 @@
 #pragma once
 
+#include <atomic>
+#include <deque>
 #include <string>
 #include <vector>
 
 #include "Dx12Common.h"
+#include "DxilMetadata.h"
 
 // What a pipeline state or root signature was created from cannot be read
 // back from the object, so it is recorded when the device proxy creates one:
@@ -48,7 +51,8 @@ struct Dx12ShaderInfo {
 	// Whether the registers below could be read from the shader: PSV0
 	// for DXIL, RDEF for DXBC
 	bool reflected;
-	bool has_srv_types;
+	const struct ShaderBindings *bindings = nullptr;
+	const std::string *declarations = nullptr;
 	// An SRV range without an upper bound. Any register may be read.
 	bool unbounded_srv;
 	// Whether this vertex shader actually reads POSITION0.
@@ -75,6 +79,8 @@ struct Dx12ShaderInfo {
 	UINT32 cb_bytes[DX12_CB_SIZES];
 	// How many render targets a pixel shader writes
 	UINT32 targets;
+	DxilInputRows input_rows;
+	DxilTargetIds target_ids;
 	// A copy of the shader as the game gave it, size bytes. Only kept
 	// with hunting on, for marking a shader to write it to ShaderFixes,
 	// or with dx12_keep_shader_bytecode.
@@ -116,6 +122,7 @@ struct Dx12ExtraRegisters {
 // its t registers, then its u registers, one descriptor each
 struct Dx12ExtendedSignature {
 	UINT64 key;
+	bool prepared;
 	Dx12ExtraRegisters extra;
 	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
 	// NULL where none is needed or it could not be made. Referenced.
@@ -128,6 +135,19 @@ struct Dx12RootSignatureInfo {
 	std::vector<Dx12RootParameter> parameters;
 	D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 	UINT cbv_registers[DX12_STAGE_COUNT] = {};
+	// Only the location is immutable. Command lists can bind different heaps,
+	// table bases and root descriptors through the same signature.
+	struct RegisterEntry {
+		UINT offset{};
+		BYTE stage = DX12_STAGE_COUNT;
+		BYTE type{}, reg{}, parameter{};
+	};
+	mutable std::atomic<RegisterEntry> registers[64]{};
+	struct PixelTable {
+		UINT offset{};
+		UINT parameter = UINT_MAX;
+	};
+	PixelTable pixel_srvs[32];
 	// What it was created from, for Dx12ExtendRootSignature
 	std::vector<BYTE> blob;
 	// For DrawPath: whether a register is one its shaders can be given
@@ -136,9 +156,8 @@ struct Dx12RootSignatureInfo {
 	mutable volatile LONG ini_params = 0;
 	mutable bool static_samplers_read = false;
 	mutable UINT static_samplers[DX12_STAGE_COUNT] = {};
-	// For DrawPath, with its lock held: what Dx12ExtendRootSignature made
-	// of it, by the key DrawPath makes of the shaders of the mod
-	mutable std::vector<Dx12ExtendedSignature> extended;
+	// A draw keeps a pointer while the preparation worker can append another entry.
+	mutable std::deque<Dx12ExtendedSignature> extended;
 
 	~Dx12RootSignatureInfo();
 };
@@ -209,10 +228,16 @@ struct Dx12PipelineInfo {
 	// of the subobject that ended the reading before the end
 	UINT stream_bytes = 0, stream_read = 0, stream_stopped_at = 0;
 	ID3D12RootSignature *root_signature = NULL;
-	// The pipelines created of it that way by the key Dx12PipelineVariant
-	// makes of what differs, NULL for one that could not be. Referenced.
-	// For DrawPath, with its lock held.
-	mutable std::vector<std::pair<UINT64, ID3D12PipelineState*>> variants;
+	struct Variant {
+		UINT64 key;
+		ID3D12PipelineState *pipeline;
+		bool creating;
+		bool prepared = false;
+	};
+	mutable SRWLOCK variants_lock = SRWLOCK_INIT;
+	mutable CONDITION_VARIABLE variant_ready = CONDITION_VARIABLE_INIT;
+	mutable std::vector<Variant> variants;
+	unsigned queued_generation = UINT_MAX;
 
 	~Dx12PipelineInfo();
 };
@@ -221,6 +246,9 @@ struct Dx12PipelineInfo {
 // them (Dx12ShaderInfo::bytecode) without hunting being on. DXIL shaders are
 // also kept until the mods have first been loaded, dx12_config_loaded.
 extern volatile bool dx12_keep_shader_bytecode;
+extern std::atomic<unsigned> dx12_patch_queue_limit;
+extern std::atomic<unsigned> dx12_access_stages;
+void Dx12PrepareExistingPipelines();
 extern volatile bool dx12_config_loaded;
 
 // For the methods creating these objects, on success. ppv is what the game
@@ -260,12 +288,13 @@ struct Dx12PipelineVariantDesc {
 // as the game's does. NULL if it cannot be made, for one because the game's
 // shaders were not kept, with why in why_failed if that is given.
 ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
-		const char **why_failed);
+		const char **why_failed, bool &retry_patch, bool preparing = false);
 const Dx12ShaderInfo* Dx12FindShader(UINT64 hash);
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 // Reads resource metadata from a shader container without registering it.
 // Returns false when neither PSV0 nor RDEF can be read completely.
-bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info);
+bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles = nullptr,
+		struct ShaderSamplers *samplers = nullptr);
 
 // An element of the input or output signature of a shader
 struct Dx12SignatureElement {
@@ -276,10 +305,12 @@ struct Dx12SignatureElement {
 	UINT read_write_mask;
 	UINT reg;
 	UINT system_value;
+	UINT component_type;
 };
 // The input (ISGN/ISG1) or output (OSGN/OSG1) signature of DXBC or DXIL.
 // False if there is none that can be read.
 bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, std::vector<Dx12SignatureElement> *elements);
+UINT Dx12TexcoordRegister(const std::vector<Dx12SignatureElement> &inputs, UINT index);
 // Whether any shader the game has made a graphics pipeline of so far is DXIL,
 // which a shader of a mod drawn with that pipeline has to be as well
 bool Dx12GameHasDxilShaders();

@@ -229,6 +229,7 @@ void VkModsForgetShaderModule(VkShaderModule module);
 // of ShaderRegex sections see it
 std::string VkShaderDeclarations(const uint32_t *code, size_t bytes);
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info);
+void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInfo *info);
 void VkModsForgetPipeline(VkPipeline pipeline);
 // What a pipeline layout is made of, for one with a set of ours after the
 // game's for the shaders the ShaderRegex sections patch
@@ -264,6 +265,7 @@ void VkModsDiscardPool(VkCommandPool pool);
 void VkModsBeginCommands(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
+bool VkSkipDispatch(VkCommandBuffer cmd);
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
 void VkModsSetLayout(VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo *info);
@@ -311,8 +313,8 @@ UINT64 VkModsChainedFence();
 // indirect ones, at most as many as the call may make
 void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws);
 // How many draws of the command buffer the engine was shown. render_draws is
-// given all draws recorded to it, shim_fence the D3D12 fence value of the
-// copies its draws read if that is higher.
+// given all draws recorded to it, shim_fence the highest required native
+// submission or D3D12 copy fence.
 unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws, UINT64 &shim_fence);
 // After a submission with draws was handed to the queue: draws is all of
 // them, signals whether it signals a semaphore, shown whether the engine was
@@ -340,6 +342,11 @@ void VkModsDiagnostics(VkDevice device, PFN_vkGetDeviceFaultInfoEXT fault_info, 
 void VkModsCommandsBegun(VkCommandBuffer cmd);
 // The game enabled VK_EXT_memory_budget, which shared buffers are kept within
 void VkModsMemoryBudget(VkDevice device);
+bool VkModsLocalMemory(UINT64 *usage, UINT64 *limit);
+struct ShimResource;
+// With the shim lock held, returns the creation serial of the game buffer
+// published this frame, or zero if its range cannot be bound for this usage.
+UINT64 VkModsGameBuffer(ShimResource *resource, VkBufferUsageFlags usage, VkBuffer *buffer, VkDeviceSize *offset, VkDeviceSize *bytes);
 // With VK_EXT_device_address_binding_report, which the instance is given
 // VK_EXT_debug_utils for: GPU addresses bound to an object or let go of, for
 // VkModsDeviceLost to say what was at the address of a fault. From any thread.

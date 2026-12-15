@@ -1,5 +1,8 @@
-#include "IniHandler.h"
 #include "IniText.h"
+#include "IniSections.h"
+#include "ShaderStats.h"
+#include "ResourceLoading.h"
+#include "ShaderCache.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -31,6 +34,7 @@
 #include "dx12/HashDump.h"
 #include "dx12/MergeCheck.h"
 #include "dx12/PipelineRegistry.h"
+#include "vk/VkDrawPath.h"
 #include "desktop/Channel.h"
 #include <chrono>
 #include <mutex>
@@ -84,6 +88,12 @@ static Section CommandListSections[] = {
 // list a section in both lists - put it above if it is a command list section,
 // and in this list if it is not:
 static Section RegularSections[] = {
+	{L"TextureLayout", true},
+	{L"RabbitFXProfile", true},
+	{L"RabbitFXTextures", true},
+	{L"TexturePolicy", false},
+	{L"Material", true},
+	{L"EmissionSource", true},
 	{L"Pool", true},
 	{L"Resource", true},
 	{L"Filter", true},
@@ -119,7 +129,12 @@ static bool whitelisted_duplicate_key(const wchar_t *section, const wchar_t *key
 			return true;
 	}
 
-	if (!fast_wcsicmp(section, L"include"))
+	if (!_wcsnicmp(section, L"TextureLayout", 13))
+		return !_wcsicmp(key, L"sample_range") || !_wcsicmp(key, L"match") || !_wcsicmp(key, L"filter_index") ||
+			!_wcsicmp(key, L"condition") || !_wcsicmp(key, L"supplement") ||
+			!_wcsnicmp(key, L"ps-t", 4) || !_wcsnicmp(key, L"ps-sample", 9) || !_wcsnicmp(key, L"ps-bias", 7);
+
+	if (!_wcsicmp(section, L"include"))
 		return true;
 
 	return false;
@@ -185,64 +200,6 @@ static const wchar_t* SectionPrefix(const wchar_t *section)
 		ret = SectionPrefixFromList(section, RegularSections, ARRAYSIZE(RegularSections));
 	return ret;
 }
-
-// Case insensitive version of less comparitor. This is used to create case
-// insensitive sets of section names in the ini so we can detect duplicate
-// sections that vary only by case, e.g. [Key1] and [KEY1], as these are
-// treated equivelent by the GetPrivateProfileXXX APIs. It also means that the
-// set will be sorted in a case insensitive manner making it easy to iterate
-// over all section names starting with a given case insensitive prefix.
-struct WStringInsensitiveLess {
-	bool operator() (const wstring &x, const wstring &y) const
-	{
-		return fast_wcsicmp(x.c_str(), y.c_str()) < 0;
-	}
-};
-
-
-// Case insensitive version of the wstring hashing and equality functions for
-// case insensitive maps that we can use to look up ini sections and keys:
-struct WStringInsensitiveHash {
-	size_t operator()(const wstring &s) const
-	{
-		// The value std::hash gives the lower case copy of the string
-		// (FNV-1a over its bytes), without making that copy:
-		size_t hash = std::_FNV_offset_basis;
-
-		for (wchar_t c : s) {
-			wchar_t l = fast_towlower(c);
-			hash = (hash ^ (unsigned char)(l & 0xff)) * std::_FNV_prime;
-			hash = (hash ^ (unsigned char)(l >> 8)) * std::_FNV_prime;
-		}
-		return hash;
-	}
-};
-struct WStringInsensitiveEquality {
-	size_t operator()(const wstring &x, const wstring &y) const
-	{
-		return fast_wcsicmp(x.c_str(), y.c_str()) == 0;
-	}
-};
-
-// Unsorted maps for fast case insensitive key lookups by name
-typedef std::unordered_map<wstring, wstring, WStringInsensitiveHash, WStringInsensitiveEquality> IniSectionMap;
-typedef std::unordered_set<wstring, WStringInsensitiveHash, WStringInsensitiveEquality> IniSectionSet;
-
-struct IniSection {
-	IniSectionMap kv_map;
-	IniSectionVector kv_vec;
-
-	// Stores the ini namespace/path that this section came from. ini_path
-	// is only set if a shader overrides it's namespace so we can still
-	// find shaders & resources loaded from disk next to the ini. Note that
-	// there is also an ini_namespace in the IniLine structure for global
-	// sections where the namespacing can be per-line:
-	wstring ini_namespace;
-	wstring ini_path;
-};
-
-// std::map is used so this is sorted for iterating over a prefix:
-typedef std::map<wstring, IniSection, WStringInsensitiveLess> IniSections;
 
 IniSections ini_sections;
 std::unordered_set<wstring> recursive_includes;
@@ -323,19 +280,35 @@ wstring get_namespaced_var_name_lower(const wstring& low_name, const wstring* in
 	return ret;
 }
 
-static bool _get_section_namespace(IniSections *custom_ini_sections, const wchar_t *section, wstring *ret)
-{
-	try {
-		*ret = custom_ini_sections->at(wstring(section)).ini_namespace;
-	} catch (std::out_of_range) {
-		return false;
+struct IniSectionScope {
+	static inline thread_local const IniSectionScope *current = nullptr;
+	const IniSectionScope *previous = current;
+	const wchar_t *name;
+	IniSection *section;
+
+	explicit IniSectionScope(IniSections::value_type &entry)
+		: name(entry.first.c_str()), section(&entry.second) { current = this; }
+	explicit IniSectionScope(const wstring &id)
+		: name(id.c_str()), section(find(name)) { current = this; }
+	~IniSectionScope() { current = previous; }
+
+	static IniSection *find(const wchar_t *name)
+	{
+		// Parser IDs can also come from lower-cased preset and shader maps.
+		if (current && current->name == name)
+			return current->section;
+		auto it = ini_sections.find(name);
+		return it == ini_sections.end() ? nullptr : &it->second;
 	}
-	return (!ret->empty());
-}
+};
 
 bool get_section_namespace(const wchar_t *section, wstring *ret)
 {
-	return _get_section_namespace(&ini_sections, section, ret);
+	auto entry = IniSectionScope::find(section);
+	if (!entry)
+		return false;
+	*ret = entry->ini_namespace;
+	return !ret->empty();
 }
 
 static const wstring &ini_section_path(const IniSection &entry)
@@ -343,22 +316,12 @@ static const wstring &ini_section_path(const IniSection &entry)
 	return entry.ini_path.empty() ? entry.ini_namespace : entry.ini_path;
 }
 
-static bool _get_section_path(IniSections *custom_ini_sections, const wchar_t *section, wstring *ret)
+wstring GetIniSectionSource(const wchar_t *section)
 {
-	auto entry = custom_ini_sections->find(wstring(section));
-	if (entry == custom_ini_sections->end())
-		return false;
-
-	*ret = ini_section_path(entry->second);
-	return (!ret->empty());
-}
-
-wstring GetIniSectionSource(const wstring &section)
-{
-	auto entry = ini_sections.find(section);
-	if (entry == ini_sections.end())
+	auto entry = IniSectionScope::find(section);
+	if (!entry)
 		return L"";
-	const wstring &path = ini_section_path(entry->second);
+	const wstring &path = ini_section_path(*entry);
 	return path.empty() ? INI_FILENAME : path;
 }
 
@@ -377,28 +340,16 @@ static size_t get_section_namespace_endpos(const wchar_t *section)
 	return wcslen(section_prefix) + ini_namespace.length() + 2;
 }
 
-static bool _get_namespaced_section_path(IniSections *custom_ini_sections, const wchar_t *section, wstring *ret)
+static wstring ini_section_directory(const IniSection *entry)
 {
-	wstring::size_type pos;
-
-	if (!_get_section_path(custom_ini_sections, section, ret))
-		return false;
-
-	// Strip the ini name from the end of the namespace leaving the relative path:
-	pos = ret->rfind(L"\\");
-	if (pos != ret->npos)
-		ret->resize(pos + 1);
-	else
-		*ret = L"";
-	return true;
+	if (!entry)
+		return {};
+	const wstring &path = ini_section_path(*entry);
+	const auto slash = path.rfind(L'\\');
+	return slash == wstring::npos ? wstring() : path.substr(0, slash + 1);
 }
 
-static bool get_namespaced_section_path(const wchar_t *section, wstring *ret)
-{
-	return _get_namespaced_section_path(&ini_sections, section, ret);
-}
-
-static const wstring &migoto_directory()
+const wstring &migoto_directory()
 {
 	static const wstring dir = [] {
 		vector<wchar_t> buf(32768);
@@ -411,7 +362,8 @@ static const wstring &migoto_directory()
 	return dir;
 }
 
-bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filename, wstring *path)
+bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filename, wstring *path,
+		const std::unordered_set<wstring> *included_files)
 {
 	const wstring &dir = migoto_directory();
 
@@ -421,7 +373,7 @@ bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filenam
 
 	if (!namespace_path.empty()) {
 		*path = long_path_for_open(dir + namespace_path + filename);
-		if (GetFileAttributes(path->c_str()) != INVALID_FILE_ATTRIBUTES)
+		if ((included_files && included_files->contains(*path)) || GetFileAttributes(path->c_str()) != INVALID_FILE_ATTRIBUTES)
 			return true;
 	}
 
@@ -434,15 +386,15 @@ bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filenam
 // their namespace, since the result would otherwise equal the section name.
 static bool get_section_path_keyed_name_lower(const wchar_t *section, wstring *ret)
 {
-	IniSections::iterator entry = ini_sections.find(section);
-	if (entry == ini_sections.end() || entry->second.ini_path.empty())
+	auto entry = IniSectionScope::find(section);
+	if (!entry || entry->ini_path.empty())
 		return false;
 
 	wstring bare_section = wstring(SectionPrefix(section)) + (section + get_section_namespace_endpos(section));
-	return get_namespaced_section_name_lower(&bare_section, &entry->second.ini_path, ret);
+	return get_namespaced_section_name_lower(&bare_section, &entry->ini_path, ret);
 }
 
-static void ParseIniSectionLine(wstring *wline, wstring *section,
+static void ParseIniSectionLine(IniSections &sections, wstring *wline, wstring *section,
 		int *warn_duplicates, bool *warn_lines_without_equals,
 		IniSection **section_entry, const wstring *ini_namespace,
 		const wstring *ini_path, bool capture_diagnostics)
@@ -497,7 +449,7 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	// the behaviour of GetPrivateProfileString.
 	if (capture_diagnostics)
 		DesktopChannelSetParseSection(section->c_str());
-	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
+	std::pair<IniSections::iterator, bool> result = sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
 		IniWarningW(L"Duplicate section found\n - [%ls]\n", section->c_str());
@@ -545,7 +497,7 @@ bool check_include_condition(wstring *val, const wstring *ini_namespace)
 		return false;
 	}
 
-	if (!condition.static_evaluate(&ret, NULL)) {
+	if (!condition.static_evaluate(&ret, StaticEvaluation::INCLUDE_CONDITION)) {
 		IniWarningW(L"Include condition could not be statically evaluated: %ls\n - [%ls]\n", val->c_str(), ini_namespace->c_str());
 		return false;
 	}
@@ -614,6 +566,9 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 			val = wline->substr(first);
 		else {
 			IniWarningW(L"No value found for: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
+			// Retain explicit empty settings for automatic material selection without overriding valid values.
+			if (!_wcsicmp(section->c_str(), L"Rendering"))
+				section_entry->kv_vec.emplace_back(std::move(key), std::move(val), *wline, *ini_namespace, ini_path);
 			return;
 		}
 
@@ -647,12 +602,13 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 }
 
 static uint32_t loaded_ini_files_count = 0;
+static std::optional<RabbitFXProvider> rabbitfx_provider;
 
 struct DesktopParseContextGuard {
 	~DesktopParseContextGuard() { DesktopChannelSetParseFile(nullptr); }
 };
 
-static void ParseIniText(const wstring &text, const wstring *_ini_namespace, const wchar_t *source_path = nullptr)
+static void ParseIniText(const wstring &text, const wstring *_ini_namespace, const wchar_t *source_path = nullptr, std::string_view source = {}, IniSections &sections = ini_sections)
 {
 	DesktopParseContextGuard parse_context_guard;
 	bool capture_diagnostics = DesktopChannelCapturingDiagnostics();
@@ -667,6 +623,8 @@ static void ParseIniText(const wstring &text, const wstring *_ini_namespace, con
 	bool warn_lines_without_equals = true;
 	wstring ini_namespace;
 	bool preamble = true;
+	uint64_t line_hash = 0;
+	bool provider = false;
 	// Set once the preamble ends if the file overrode its namespace:
 	const wstring *line_ini_path = NULL;
 
@@ -712,16 +670,20 @@ static void ParseIniText(const wstring &text, const wstring *_ini_namespace, con
 			return true;
 		}
 
+		if (preamble || provider)
+			line_hash = fnv_64_buf(wline.c_str(), (wline.size() + 1) * sizeof(wchar_t), line_hash);
+
 		// Section?
 		if (wline[0] == L'[') {
 			if (preamble) {
 				preamble = false;
+				provider = !source.empty() && !_wcsicmp(ini_namespace.c_str(), L"RabbitFX");
 				// The namespace can only be renamed in the
 				// preamble, so the path override is final now:
 				if (ini_path != ini_namespace)
 					line_ini_path = &*overridden_ini_paths.insert(ini_path).first;
 			}
-			ParseIniSectionLine(&wline, &section, &warn_duplicates,
+			ParseIniSectionLine(sections, &wline, &section, &warn_duplicates,
 					    &warn_lines_without_equals,
 					    &section_entry, &ini_namespace,
 					    &ini_path, capture_diagnostics);
@@ -736,11 +698,20 @@ static void ParseIniText(const wstring &text, const wstring *_ini_namespace, con
 				   &ini_namespace, line_ini_path);
 		return true;
 	});
+	if (provider)
+		rabbitfx_provider = rabbitfx_provider ? RabbitFXProvider{} : RabbitFXProvider{fnv_64_buf(source.data(), source.size()), line_hash};
 }
 
-static void ParseIniExcerpt(const wchar_t *excerpt)
+IniSections ParseIniDefinitions(std::wstring text)
 {
-	ParseIniText(excerpt, NULL);
+	IniSections sections;
+	ParseIniText(text, nullptr, nullptr, {}, sections);
+	return sections;
+}
+
+void ParseIniExcerpt(std::wstring text)
+{
+	ParseIniText(text, nullptr);
 }
 
 static bool ReadIniFileBytes(const wchar_t *ini, string *bytes)
@@ -798,12 +769,14 @@ static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namesp
 	}
 	loaded_ini_files_count++;
 	const char *start = bytes.data() + Utf8BomLength(bytes);
-	ParseIniText(utf8_to_wstring(start, bytes.data() + bytes.size()), ini_namespace, source_path);
+	ParseIniText(utf8_to_wstring(start, bytes.data() + bytes.size()), ini_namespace, source_path,
+		std::string_view(start, bytes.data() + bytes.size() - start));
 }
 
 static void ParseIniFile(const wchar_t *ini)
 {
 	ini_sections.clear();
+	rabbitfx_provider.reset();
 	overridden_ini_paths.clear();
 	loaded_ini_files_count = 0;
 
@@ -840,7 +813,7 @@ static void InsertBuiltInIniSections()
 	ParseIniExcerpt(text);
 }
 
-static pcre2_code* glob_to_regex(wstring &pattern)
+static pcre2_code* glob_to_regex(const wstring &pattern)
 {
 	PCRE2_UCHAR *converted = NULL;
 	PCRE2_SIZE blength = 0;
@@ -864,45 +837,25 @@ static pcre2_code* glob_to_regex(wstring &pattern)
 	return regex;
 }
 
-static vector<pcre2_code*> globbing_vector_to_regex(const vector<wstring> &globbing_patterns)
+struct ExcludePattern {
+	std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)> regex;
+	std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)> match;
+
+	explicit ExcludePattern(pcre2_code *code)
+		: regex(code, pcre2_code_free),
+		  match(pcre2_match_data_create_from_pattern(code, nullptr), pcre2_match_data_free) {}
+};
+
+static bool matches_globbing_vector(std::wstring_view filename, const vector<ExcludePattern> &patterns)
 {
-	vector<pcre2_code*> ret;
-	pcre2_code *regex;
+	if (patterns.empty())
+		return false;
 
-	for (wstring pattern : globbing_patterns) {
-		regex = glob_to_regex(pattern);
-		if (regex)
-			ret.push_back(regex);
-	}
-
-	return ret;
-}
-
-static void free_globbing_vector(vector<pcre2_code*> &patterns) {
-	for (pcre2_code *regex : patterns)
-		pcre2_code_free(regex);
-}
-
-static bool matches_globbing_vector(wchar_t *filename, vector<pcre2_code*> &patterns) {
-	string afilename;
-	pcre2_match_data *md;
-	int rc;
-
-	// In a lot of cases we just use fake conversion to/from wstring,
-	// because we assume the d3dx.ini is ASCII (at some point we should
-	// eliminate all unecessary uses of wchar_t/wstring). Since this is a
-	// filename, it can contain legitimate unicode characters, so we should
-	// convert it properly to UTF8:
-	afilename = to_utf8(filename); // Replaced deprecated wstring_convert with custom optimized function
-
-	for (pcre2_code *regex : patterns) {
-		md = pcre2_match_data_create_from_pattern(regex, NULL);
-		rc = pcre2_match(regex, (PCRE2_SPTR)afilename.c_str(), PCRE2_ZERO_TERMINATED, 0, 0, md, NULL);
-		pcre2_match_data_free(md);
-		if (rc > 0)
+	const string name = to_utf8(filename);
+	for (const auto &pattern : patterns) {
+		if (pcre2_match(pattern.regex.get(), (PCRE2_SPTR)name.data(), name.size(), 0, 0, pattern.match.get(), nullptr) > 0)
 			return true;
 	}
-
 	return false;
 }
 
@@ -913,7 +866,8 @@ static bool has_vkini_suffix(const wchar_t *filename)
 	return length > 6 && !_wcsicmp(filename + length - 6, L".vkini");
 }
 
-static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path, vector<pcre2_code*> &exclude)
+static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path, const vector<ExcludePattern> &exclude,
+		std::unordered_set<wstring> &included_files)
 {
 	std::set<wstring, WStringInsensitiveLess> ini_files, vk_files, directories;
 	// The .ini files a .vkini file is read in place of, with its name
@@ -922,7 +876,8 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 	HANDLE hFind;
 	wstring search_path, ini_path, ini_namespace;
 
-	search_path = wstring(migoto_path) + rel_path + L"\\*";
+	const wstring directory = wstring(migoto_path) + rel_path + L"\\";
+	search_path = directory + L"*";
 	LogInfo("    Searching \"%S\"\n", search_path.c_str());
 
 	// We want to make sure the order will be consistent in case of any
@@ -937,21 +892,22 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 	}
 
 	do {
-		if (matches_globbing_vector(find_data.cFileName, exclude)) {
+		const std::wstring_view name(find_data.cFileName);
+		const bool is_directory = (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		const bool vkini = !is_directory && has_vkini_suffix(find_data.cFileName);
+		if (!is_directory && !vkini && !name.ends_with(L".ini")) {
+			if (!(find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+				included_files.insert(long_path_for_open(directory + find_data.cFileName));
+			continue;
+		}
+		if (name == L"." || name == L"..")
+			continue;
+		if (matches_globbing_vector(name, exclude)) {
 			LogInfo("    Excluding \"%S\"\n", find_data.cFileName);
 			continue;
 		}
 
-		if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-			if (wcscmp(find_data.cFileName, L".") && wcscmp(find_data.cFileName, L".."))
-				directories.insert(wstring(find_data.cFileName));
-		} else if (!wcscmp(find_data.cFileName + wcslen(find_data.cFileName) - 4, L".ini")) {
-			ini_files.insert(wstring(find_data.cFileName));
-		} else if (has_vkini_suffix(find_data.cFileName)) {
-			vk_files.insert(wstring(find_data.cFileName));
-		} else {
-			LogDebug("    Not a directory or ini file: \"%S\"\n", find_data.cFileName);
-		}
+		(is_directory ? directories : vkini ? vk_files : ini_files).emplace(name);
 	} while (FindNextFile(hFind, &find_data));
 
 	FindClose(hFind);
@@ -973,55 +929,34 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 		replaced[ini] = vk;
 	}
 
-	for (wstring i: ini_files) {
+	for (const wstring &i: ini_files) {
 		auto vk = replaced.find(i);
 
 		ini_namespace = rel_path + wstring(L"\\") + i;
-		ini_path = wstring(migoto_path) + (vk != replaced.end() ? rel_path + wstring(L"\\") + vk->second : ini_namespace);
+		ini_path = directory + (vk != replaced.end() ? vk->second : i);
 		LogInfo("    Processing \"%S\"\n", ini_path.c_str());
 		ParseNamespacedIniFile(ini_path.c_str(), &ini_namespace);
 	}
 
-	for (wstring i: directories) {
+	for (const wstring &i: directories) {
 		ini_namespace = rel_path + wstring(L"\\") + i;
-		ParseIniFilesRecursive(migoto_path, ini_namespace, exclude);
-	}
-}
-
-static bool IniHasKey(const wchar_t *section, const wchar_t *key)
-{
-	try {
-		return !!ini_sections.at(section).kv_map.count(key);
-	} catch (std::out_of_range) {
-		return false;
-	}
-}
-
-static void _GetIniSection(IniSections *custom_ini_sections, IniSectionVector **key_vals, const wchar_t *section)
-{
-	static IniSectionVector empty_section_vector;
-
-	try {
-		*key_vals = &custom_ini_sections->at(section).kv_vec;
-	} catch (std::out_of_range) {
-		LogDebug("WARNING: GetIniSection() called on a section not in the ini_sections map: %S\n", section);
-		*key_vals = &empty_section_vector;
+		ParseIniFilesRecursive(migoto_path, ini_namespace, exclude, included_files);
 	}
 }
 
 void GetIniSection(IniSectionVector **key_vals, const wchar_t *section)
 {
-	return _GetIniSection(&ini_sections, key_vals, section);
+	static IniSectionVector empty_section_vector;
+	auto entry = IniSectionScope::find(section);
+	if (!entry)
+		LogDebug("WARNING: GetIniSection() called on a section not in the ini_sections map: %S\n", section);
+	*key_vals = entry ? &entry->kv_vec : &empty_section_vector;
 }
 
 const std::wstring& GetIniSectionNamespace(const wchar_t* section)
 {
-	auto it = ini_sections.find(section);
-
-	if (it != ini_sections.end() && !it->second.ini_namespace.empty())
-		return it->second.ini_namespace;
-
-	return G->gDefaultNamespace;
+	auto entry = IniSectionScope::find(section);
+	return entry && !entry->ini_namespace.empty() ? entry->ini_namespace : G->gDefaultNamespace;
 }
 
 const std::wstring& GetIniNamespace(const wchar_t* section, const wstring* override)
@@ -1029,100 +964,46 @@ const std::wstring& GetIniNamespace(const wchar_t* section, const wstring* overr
 	return override ? *override : GetIniSectionNamespace(section);
 }
 
-// This emulates the behaviour of the old GetPrivateProfileString API to
-// facilitate switching to our own ini parser. Later we might consider changing
-// the return values (e.g. return found/not found instead of string length),
-// but we need to check that we don't depend on the existing behaviour first.
-// Note that it is the only GetIni...() function that does not perform any
-// automatic logging of present values
+static const wstring *GetIniWstring(const wchar_t *section, const wchar_t *key)
+{
+	auto entry = IniSectionScope::find(section);
+	if (!entry)
+		return nullptr;
+	const auto &values = entry->kv_map;
+	auto it = values.find(key);
+	return it == values.end() ? nullptr : &it->second;
+}
+
 int GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def,
 	wchar_t *ret, unsigned size)
 {
-	int rc;
-	bool found = false;
-
-	auto ini_section = ini_sections.find(section);
-
-	// Switch from try-catch to more explicit and efficient checks
-	if (ini_section != ini_sections.end()) {
-		auto& kv_map = ini_section->second.kv_map;
-		auto kv_pair = kv_map.find(key);
-		if (kv_pair != kv_map.end()) {
-			const std::wstring& val = kv_pair->second;
-			// Note that we now use wcsncpy_s here with _TRUNCATE rather
-			// than wcscpy_s, because it turns out the later may just kill
-			// us immediately on overflow depending on the invalid
-			// parameter handler (refer to issue #84), and this way we more
-			// closely match the behaviour of GetPrivateProfileString.
-			if (wcsncpy_s(ret, size, val.c_str(), _TRUNCATE)) {
-				// Funky return code of GetPrivateProfileString Not
-				// sure if we depend on this - if we don't I'd like a
-				// nicer return code or to raise an exception.
-				IniWarningW(L"\"%ls=%ls\" too long\n - [%ls]\n", key, val.c_str(), section);
-				rc = size - 1;
-			} else {
-				// I'd also rather not have to calculate the string
-				// length if we don't use it
-				rc = (int)wcslen(ret);
-			}
-			found = true;
+	const auto *value = GetIniWstring(section, key);
+	if (value) {
+		if (wcsncpy_s(ret, size, value->c_str(), _TRUNCATE)) {
+			IniWarningW(L"\"%ls=%ls\" too long\n - [%ls]\n", key, value->c_str(), section);
+			return size - 1;
 		}
+	} else if (def) {
+		if (wcscpy_s(ret, size, def))
+			DoubleBeepExit();
+	} else {
+		ret[0] = L'\0';
+		return 0;
 	}
-	if (!found) {
-		if (def) {
-			if (wcscpy_s(ret, size, def)) {
-				// If someone passed in a default value that is
-				// too long, treat it as a programming error
-				// and terminate:
-				DoubleBeepExit();
-			} else
-				rc = (int)wcslen(ret);
-		} else {
-			// Return an empty string
-			ret[0] = L'\0';
-			rc = 0;
-		}
-	}
-
-	return rc;
+	return (int)wcslen(ret);
 }
 
-// Variant of the above that fills out a std::string, and doesn't bother about
-// all that size nonsense. There is no std::wstring variant of this because I
-// want to refactor out all our uses of wide characters that came from the ini
-// file courtesy of the old ini parsing API, and adding a new function that
-// returns wide characters would be counter-productive to that goal.
 bool GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def, std::string *ret)
 {
-	std::wstring wret;
-	bool found = false;
-
 	if (!ret) {
 		LogInfo("BUG: Misuse of GetIniString()\n");
 		DoubleBeepExit();
 	}
 
-	// Switch from try-catch to more explicit and efficient checks
-	auto ini_section = ini_sections.find(section);
-	if (ini_section != ini_sections.end()) {
-		auto& kv_map = ini_section->second.kv_map;
-		auto kv_pair = kv_map.find(key);
-		if (kv_pair != kv_map.end()) {
-			wret = kv_pair->second;
-			found = true;
-		}
-	}
-	if (!found) {
-		if (def)
-			wret = def;
-		else
-			wret = L"";
-	}
-
-	// TODO: Get rid of all the wide character strings that the old ini
-	// parsing API forced on us so we don't need this re-conversion:
-	*ret = std::string(wret.begin(), wret.end());
-	return found;
+	const auto *value = GetIniWstring(section, key);
+	const std::wstring_view text = value ? std::wstring_view(*value) : std::wstring_view(def ? def : L"");
+	ret->assign(text.begin(), text.end());
+	return value != nullptr;
 }
 
 // For sections that allow the same key to be used multiple times with
@@ -1164,19 +1045,6 @@ static bool GetIniStringAndLog(const wchar_t *section, const wchar_t *key,
 		LogInfo("  %S=%s\n", key, ret->c_str());
 
 	return rc;
-}
-
-const wstring* GetIniWstring(const wchar_t* section, const wchar_t* key)
-{
-	auto section_it = ini_sections.find(section);
-	if (section_it == ini_sections.end())
-		return nullptr;
-
-	auto value_it = section_it->second.kv_map.find(key);
-	if (value_it == section_it->second.kv_map.end())
-		return nullptr;
-
-	return &value_it->second;
 }
 
 inline std::wstring NormalizeString(const std::wstring& value)
@@ -1248,7 +1116,7 @@ bool ParseIniExpression(
 
 	float expression_value;
 
-	if (!expression.static_evaluate(&expression_value, nullptr, true))
+	if (!expression.static_evaluate(&expression_value, StaticEvaluation::CONFIG_VALUE))
 	{
 		if (warn)
 		{
@@ -1746,7 +1614,7 @@ static void GetUserConfigPath(const wchar_t *migoto_path)
 		G->user_config = rel_path;
 }
 
-static void ParseIncludedIniFiles()
+static void ParseIncludedIniFiles(std::unordered_set<wstring> &included_files)
 {
 	IniSections include_sections;
 	IniSections::iterator lower, upper, i;
@@ -1757,7 +1625,6 @@ static void ParseIncludedIniFiles()
 	std::unordered_set<wstring> seen;
 	wstring namespace_path, rel_path, ini_path;
 	wchar_t migoto_path[MAX_PATH];
-	vector<pcre2_code*> exclude;
 
 	recursive_includes.clear();
 
@@ -1770,7 +1637,11 @@ static void ParseIncludedIniFiles()
 
 	// Do this before removing [Include] from ini_sections. TODO: Allow
 	// recursively included files to modify the exclude mid-recursion:
-	exclude = globbing_vector_to_regex(GetIniStringMultipleKeys(L"Include", L"exclude_recursive"));
+	vector<ExcludePattern> exclude;
+	for (const auto &pattern : GetIniStringMultipleKeys(L"Include", L"exclude_recursive")) {
+		if (auto regex = glob_to_regex(pattern))
+			exclude.emplace_back(regex);
+	}
 
 	do {
 		// To safely allow included files to include more files, we
@@ -1790,9 +1661,8 @@ static void ParseIncludedIniFiles()
 			section_id = &i->first;
 			LogInfo("[%S]\n", section_id->c_str());
 
-			_get_namespaced_section_path(&include_sections, section_id->c_str(), &namespace_path);
-
-			_GetIniSection(&include_sections, &section, section_id->c_str());
+			namespace_path = ini_section_directory(&i->second);
+			section = &i->second.kv_vec;
 
 			for (entry = section->begin(); entry < section->end(); entry++) {
 				key = &entry->first;
@@ -1831,7 +1701,7 @@ static void ParseIncludedIniFiles()
 				case 17: // include_recursive / exclude_recursive
 					if (key->c_str()[0] == L'i') {
 						if (!wcscmp(key->c_str(), L"include_recursive")) {
-							ParseIniFilesRecursive(migoto_path, rel_path, exclude);
+							ParseIniFilesRecursive(migoto_path, rel_path, exclude, included_files);
 							continue;
 						}
 					}
@@ -1849,8 +1719,6 @@ static void ParseIncludedIniFiles()
 			}
 		}
 	} while (!include_sections.empty());
-
-	free_globbing_vector(exclude);
 }
 
 // The settings a config reload could not save, parsed in place of the stale file
@@ -1892,6 +1760,7 @@ static void RegisterPresetKeyBindings()
 	upper = prefix_upper_bound(ini_sections, wstring(L"Key"));
 
 	for (i = lower; i != upper; i++) {
+		IniSectionScope scope(*i);
 		const wchar_t *id = i->first.c_str();
 
 		LogInfo("[%S]\n", id);
@@ -1909,7 +1778,7 @@ static void RegisterPresetKeyBindings()
 		release_delay = GetIniInt(id, L"release_delay", 0, NULL);
 
 		// Only keys declared by INIs from "recursive_includes" paths should be disabled by "input_disable_mode = mods".
-		const wstring &ini_path = i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path;
+		const wstring &ini_path = ini_section_path(i->second);
 		bool is_mod = starts_with_any(ini_path, recursive_includes);
 		InputDisableScope input_disable_scope = is_mod ? InputDisableScope::MODS : InputDisableScope::ALL;
 
@@ -1974,6 +1843,7 @@ static void ParsePresetOverrideSections()
 	PresetOverride *preset;
 
 	for (i = begin(presetOverrides); i != end(presetOverrides); i++) {
+		IniSectionScope scope(i->first);
 		const wchar_t *id = i->first.c_str();
 		preset = &i->second;
 
@@ -2304,7 +2174,8 @@ static void ParseResourceInitialData(CustomResource *custom_resource, const wcha
 static void ParseResourceSamplerState(CustomResource *custom_resource, const wchar_t *section);
 static void ParseResourceVideo(CustomResource *custom_resource, const wchar_t *section);
 
-static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix)
+static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix,
+		const std::unordered_set<wstring> &included_files)
 {
 	wchar_t setting[MAX_PATH];
 
@@ -2332,9 +2203,9 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 		// If this section was not in the main d3dx.ini, look
 		// for a file relative to the config it came from
 		// first, then try relative to the 3DMigoto directory:
-		wstring namespace_path, path;
-		get_namespaced_section_path(section_name, &namespace_path);
-		if (ResolveConfigFilePath(namespace_path, setting, &path))
+		wstring path;
+		const wstring namespace_path = ini_section_directory(IniSectionScope::find(section_name));
+		if (ResolveConfigFilePath(namespace_path, setting, &path, &included_files))
 			custom_resource->filename = path;
 		else
 			LogOverlay(LOG_DIRE, "ParseResourceSection: cannot find the 3DMigoto directory\n");
@@ -2404,7 +2275,7 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 	return custom_resource;
 }
 
-static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
+static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name, const std::unordered_set<wstring> &included_files)
 {
 	int pool_size = GetIniInt(section_name, L"pool_size", 1, NULL);
 
@@ -2436,7 +2307,7 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
 	}
 	pool->spatial_radius = spatial_radius;
 
-	pool->resource_template = ParseResourceSection(section_name, L"template");
+	pool->resource_template = ParseResourceSection(section_name, L"template", included_files);
 
 	pool->resource_template->pool = pool;
 	pool->resource_template->pool_index = -1;
@@ -2465,7 +2336,7 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
 	return pool;
 }
 
-static void ParseResourceSections()
+static void ParseResourceSections(const std::unordered_set<wstring> &included_files)
 {
 	// Edges point at entries of the maps cleared below:
 	ClearDeferredBindFlags();
@@ -2478,22 +2349,24 @@ static void ParseResourceSections()
 	IniSections::iterator upper = prefix_upper_bound(ini_sections, wstring(L"Pool"));
 
 	for (IniSections::iterator i = lower; i != upper; i++) {
-		wstring section_name = i->first;
+		IniSectionScope scope(*i);
+		const wstring &section_name = i->first;
 
 		LogInfoW(L"[%s]\n", section_name.c_str());
 
-		ParseResourcePoolSection(section_name.c_str());
+		ParseResourcePoolSection(section_name.c_str(), included_files);
 	}
 
 	lower = ini_sections.lower_bound(wstring(L"Resource"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Resource"));
 
 	for (IniSections::iterator i = lower; i != upper; i++) {
-		wstring section_name = i->first;
+		IniSectionScope scope(*i);
+		const wstring &section_name = i->first;
 
 		LogInfoW(L"[%s]\n", section_name.c_str());
 
-		ParseResourceSection(section_name.c_str(), nullptr);
+		ParseResourceSection(section_name.c_str(), nullptr, included_files);
 	}
 
 	// Resources loaded from files that are still in the config are kept
@@ -2555,7 +2428,8 @@ static void ParseFilterSections()
 	IniSections::iterator upper = prefix_upper_bound(ini_sections, wstring(L"Filter"));
 
 	for (IniSections::iterator i = lower; i != upper; i++) {
-		wstring section_name = i->first;
+		IniSectionScope scope(*i);
+		const wstring &section_name = i->first;
 
 		LogInfoW(L"[%s]\n", section_name.c_str());
 
@@ -2685,10 +2559,8 @@ static void ParseCommandList(const wchar_t *id,
 				// allowed duplicate keys *except for these
 				// whitelisted entries*, so check for
 				// duplicates here:
-				if (whitelisted_keys.count(key->c_str())) {
+				if (!whitelisted_keys.insert(*key).second)
 					IniWarningW(L"Duplicate non-command list key found: %ls\n - [%ls]\n", key->c_str(), id);
-				}
-				whitelisted_keys.insert(key->c_str());
 
 				continue;
 			}
@@ -2987,6 +2859,7 @@ static void warn_deprecated_shaderoverride_options(const wchar_t *id, ShaderOver
 const wchar_t *const ShaderOverrideIniKeys[] = {
 	L"hash",
 	L"hash_dx12",
+	L"hash_vulkan",
 	L"allow_duplicate_hash",
 	L"depth_filter",
 	L"model",
@@ -3007,10 +2880,11 @@ static void ParseShaderOverrideSections()
 	wchar_t setting[MAX_PATH];
 	const wchar_t *id;
 	ShaderOverride *override;
-	UINT64 hash, hash_dx12;
-	bool duplicate, found, found_dx12;
+	UINT64 hash;
+	bool duplicate, found;
 	bool disable_scissor;
-	bool dx12 = dx12_shim != NULL;
+	const bool vulkan = vk_mods_active;
+	const bool dx12 = dx12_shim != nullptr;
 
 	// Lock entire routine. This can be re-inited live.  These shaderoverrides
 	// are unlikely to be changing much, but for consistency.
@@ -3024,26 +2898,25 @@ static void ParseShaderOverrideSections()
 	lower = ini_sections.lower_bound(wstring(L"ShaderOverride"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"ShaderOverride"));
 	for (i = lower; i != upper; i++) {
+		IniSectionScope scope(*i);
 		id = i->first.c_str();
 
 		LogInfo("[%S]\n", id);
 
 		hash = GetIniHash(id, L"Hash", 0, &found);
-		// A D3D12 game compiles its shaders differently, so their
-		// hashes are not the D3D11 ones. A section can name both.
-		hash_dx12 = GetIniHash(id, L"hash_dx12", 0, &found_dx12);
-		if (dx12) {
-			if (found_dx12)
-				hash = hash_dx12;
-			found |= found_dx12;
-		} else if (found_dx12) {
-			// Read again once the shim is there, see Dx12ShimCreate
-			if (G->extended_rendering)
+		bool found_dx12, found_vulkan;
+		const auto hash_dx12 = GetIniHash(id, L"hash_dx12", 0, &found_dx12);
+		const auto hash_vulkan = GetIniHash(id, L"hash_vulkan", 0, &found_vulkan);
+		if (vulkan && found_vulkan) {
+			hash = hash_vulkan;
+		} else if (dx12 && found_dx12) {
+			hash = hash_dx12;
+		} else if (found_dx12 || found_vulkan) {
+			if (!dx12 && !vulkan && G->extended_rendering)
 				dx12_hashes_provisional = true;
 			if (!found)
 				continue;
-		}
-		if (!found) {
+		} else if (!found) {
 			IniWarningW(L"Section missing Hash=\n - [%ls]\n", id);
 			continue;
 		}
@@ -3051,7 +2924,7 @@ static void ParseShaderOverrideSections()
 		duplicate = !!G->mShaderOverrideMap.count(hash);
 		override = &G->mShaderOverrideMap[hash];
 		override->desktop_hash = hash;
-		uint32_t ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(i->first));
+		uint32_t ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(id));
 		if (ini_id && std::find(override->desktop_ini_ids.begin(), override->desktop_ini_ids.end(), ini_id) == override->desktop_ini_ids.end())
 			override->desktop_ini_ids.push_back(ini_id);
 		G->shader_override_generation++;
@@ -3092,6 +2965,7 @@ static void ParseShaderOverrideSections()
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
+// ShaderCache begin Regex
 // Oh C++, do you really not have a .split() in your standard library?
 static std::vector<std::wstring> split_string(const std::wstring *str, wchar_t sep)
 {
@@ -3116,20 +2990,14 @@ static std::vector<std::string> split_string(const std::string *str, char sep)
 	return list;
 }
 
-static uint32_t hash_ini_section(uint32_t hash, const wstring *sname)
+static uint64_t hash_ini_section(const wstring &name, const IniSectionVector &lines)
 {
-	IniSectionVector *svec = NULL;
-	IniSectionVector::iterator entry;
-
-	// In bytes, with the terminator that keeps one line from running into
-	// the next
-	hash = crc32c_hw(hash, sname->c_str(), (sname->size() + 1) * sizeof(wchar_t));
-
-	GetIniSection(&svec, sname->c_str());
-	for (entry = svec->begin(); entry < svec->end(); entry++) {
-		hash = crc32c_hw(hash, entry->raw_line.c_str(), (entry->raw_line.size() + 1) * sizeof(wchar_t));
-	}
-
+	// A pattern line may be identical to the next section's name without brackets.
+	const uint64_t count = lines.size();
+	uint64_t hash = fnv_64_buf(name.c_str(), (name.size() + 1) * sizeof(wchar_t));
+	hash = fnv_64_buf(&count, sizeof(count), hash);
+	for (const auto &entry : lines)
+		hash = fnv_64_buf(entry.raw_line.c_str(), (entry.raw_line.size() + 1) * sizeof(wchar_t), hash);
 	return hash;
 }
 
@@ -3490,7 +3358,7 @@ static bool parse_shader_regex_dxil_group(const std::wstring *section_id, Shader
 	return true;
 }
 
-static void ParseShaderRegexSections()
+static uint32_t ParseShaderRegexSections()
 {
 	IniSections::iterator lower, upper, i;
 	const std::wstring *section_id;
@@ -3501,7 +3369,6 @@ static void ParseShaderRegexSections()
 	size_t namespace_endpos = 0;
 	uint32_t hash = 0;
 
-	shader_regex_group_index.clear();
 	shader_regex_groups.clear();
 
 	// Hash any settings that may alter assembly or otherwise have an
@@ -3509,19 +3376,18 @@ static void ParseShaderRegexSections()
 	hash = crc32c_hw(hash, &G->assemble_signature_comments, sizeof(G->assemble_signature_comments));
 	hash = crc32c_hw(hash, &G->disassemble_undecipherable_custom_data, sizeof(G->disassemble_undecipherable_custom_data));
 	hash = crc32c_hw(hash, &G->patch_cb_offsets, sizeof(G->patch_cb_offsets));
-	// The cached patched shaders came out of this build's disassembler,
-	// assembler and patching code, which another build may change. The
-	// company string names the commit:
-	hash = crc32c_hw(hash, VER_FILE_VERSION_STR, sizeof(VER_FILE_VERSION_STR));
-	hash = crc32c_hw(hash, VER_COMPANYNAME_STR, sizeof(VER_COMPANYNAME_STR));
+	const uint32_t settings = hash;
+	hash = crc32c_hw(hash, &G->strict_shader_cache, sizeof(G->strict_shader_cache));
 
 	lower = ini_sections.lower_bound(wstring(L"ShaderRegex"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"ShaderRegex"));
 	for (i = lower; i != upper; i++) {
+		IniSectionScope scope(*i);
 		section_id = &i->first;
 		LogInfo("[%S]\n", section_id->c_str());
 
-		hash = hash_ini_section(hash, section_id);
+		const auto section_hash = hash_ini_section(*section_id, i->second.kv_vec);
+		hash = crc32c_hw(hash, &section_hash, sizeof(section_hash));
 
 		// namespaced sections may have a dot in the namespace, so we
 		// only split the string after the namespace text
@@ -3537,7 +3403,11 @@ static void ParseShaderRegexSections()
 		regex_group = get_regex_group(&subsection_names[0], subsection_names.size() == 1);
 		if (!regex_group)
 			continue;
-		regex_group->text_hash = hash_ini_section(regex_group->text_hash, section_id);
+		regex_group->text_hash = crc32c_hw(regex_group->text_hash, &section_hash, sizeof(section_hash));
+		// Commands and filter_index are linked from the current main section.
+		// Only the model, temps and subsection inputs determine the DXBC patch.
+		if (subsection_names.size() > 1)
+			regex_group->dx11_hash = fnv_64_buf(&section_hash, sizeof(section_hash), regex_group->dx11_hash);
 
 		switch (subsection_names.size()) {
 			case 1:
@@ -3618,10 +3488,27 @@ static void ParseShaderRegexSections()
 				std::vector<std::string> lines;
 				for (const auto &line : pattern->second.kv_vec)
 					lines.emplace_back(line.raw_line.begin(), line.raw_line.end());
-				if (ParseDxilAtlas(lines, &current->second)) {
+				auto &group = current->second;
+				if (group.patterns.size() == 1 && !group.dx12_match && group.declarations.size() == 2) {
+					auto replacement = ini_sections.find(regex_id + L".Pattern.Replace");
+					if (replacement != ini_sections.end()) {
+						std::vector<std::string> body;
+						for (const auto &line : replacement->second.kv_vec)
+							body.emplace_back(line.raw_line.begin(), line.raw_line.end());
+						group.pixel_map = ParseCutoutPatch(lines, body, group.declarations);
+						if (group.pixel_map && group.pixel_map->ini != static_cast<unsigned>(G->IniParamsReg))
+							group.pixel_map.reset();
+					}
+				}
+				if (group.pixel_map) {
+					group.dxil_declarations = { {group.pixel_map->ini, D3D_SRV_DIMENSION_TEXTURE1D},
+						{group.pixel_map->mask, D3D_SRV_DIMENSION_TEXTURE2D} };
+				}
+				if (group.pixel_map || ParseDxilAtlas(lines, &group)) {
 					shader_regex_dxil_groups = true;
 					dx12_keep_shader_bytecode = true;
-					LogInfo("ShaderRegex: [%S] material atlas can be converted for DX12\n", regex_id.c_str());
+					LogInfo("ShaderRegex: [%S] %s can be converted for DX12\n", regex_id.c_str(),
+						group.pixel_map ? "cutout mask" : "material atlas");
 				}
 			}
 		}
@@ -3632,18 +3519,10 @@ static void ParseShaderRegexSections()
 		}
 	}
 
-	// When we load ShaderRegex metadata from the cache we need to look up
-	// the command lists and filter_index from the data structures. The
-	// shader_regex_hash means we know the data structures should be
-	// identical to when the shader was first cached, and since
-	// shader_regex_groups is sorted the order should be the same too.
-	// Copy pointers to each of the groups to a vector so we can look them
-	// up directly without iterating over the map:
 	shader_regex_hash = hash;
-	LogInfo("ShaderRegex hash: %08x\n", shader_regex_hash);
-	for (j = shader_regex_groups.begin(); j != shader_regex_groups.end(); j++)
-		shader_regex_group_index.push_back(&j->second);
+	return settings;
 }
+// ShaderCache end Regex
 
 void GetShaderRegexSources(std::vector<ShaderRegexSource> *groups, std::set<wstring> *files_with_vulkan_sections)
 {
@@ -3679,7 +3558,7 @@ void GetShaderRegexSources(std::vector<ShaderRegexSource> *groups, std::set<wstr
 			groups->emplace_back();
 			groups->back().prefix = i->first.substr(0, namespace_endpos);
 			groups->back().name = name;
-			groups->back().file = i->second.ini_path.empty() ? i->second.ini_namespace : i->second.ini_path;
+			groups->back().file = ini_section_path(i->second);
 		}
 		std::transform(subsection.begin(), subsection.end(), subsection.begin(), fast_towlower);
 		std::vector<std::string> &lines = (*groups)[found->second].sections[subsection];
@@ -3989,12 +3868,10 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 	ParseCommandList(id, &override->command_list, &override->post_command_list, TextureOverrideIniKeys, register_command_lists);
 }
 
-static bool texture_override_section_has_fuzzy_match_keys(const wchar_t *section)
+static bool texture_override_section_has_fuzzy_match_keys(const IniSection &section)
 {
-	int i;
-
-	for (i = 0; TextureOverrideFuzzyMatchesIniKeys[i]; i++) {
-		if (IniHasKey(section, TextureOverrideFuzzyMatchesIniKeys[i]))
+	for (int i = 0; TextureOverrideFuzzyMatchesIniKeys[i]; i++) {
+		if (section.kv_map.contains(TextureOverrideFuzzyMatchesIniKeys[i]))
 			return true;
 	}
 
@@ -4263,7 +4140,12 @@ struct SkinInputState {
 };
 
 using SkinInputs = std::set<SkinInputState>;
-using SkinCommandStack = std::array<const CommandList *, MAX_COMMAND_LIST_RECURSION + 1>;
+
+struct SkinCommandScan {
+	std::array<const CommandList *, MAX_COMMAND_LIST_RECURSION + 1> stack;
+	std::unordered_map<const CommandList *, unsigned> unchanged_depth;
+	size_t effects = 0;
+};
 
 static bool static_draw_count(DrawCommand *draw, int *count, unsigned start_arg = 1)
 {
@@ -4335,10 +4217,13 @@ static SkinInputs merge_skin_branches(SkinInputs yes, SkinInputs no)
 }
 
 static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
-		SkinOverrideCommands *found, SkinCommandStack &stack, unsigned depth = 0)
+		SkinOverrideCommands *found, SkinCommandScan &scan, unsigned depth = 0)
 {
-	if (depth > MAX_COMMAND_LIST_RECURSION || std::find(stack.begin(), stack.begin() + depth, &list) != stack.begin() + depth)
+	auto &stack = scan.stack;
+	if (depth > MAX_COMMAND_LIST_RECURSION || std::find(stack.begin(), stack.begin() + depth, &list) != stack.begin() + depth) {
+		++scan.effects;
 		return {};
+	}
 	stack[depth] = &list;
 	bool unconditional = depth == 0 && !list.post;
 	for (size_t i = 0; i < list.commands.size() && !inputs.empty(); ++i) {
@@ -4351,6 +4236,8 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 			const bool dynamic_slot = this_slot || (vertex && (dst.slot_expression || dst.IsRange()));
 			const bool uv = dynamic_slot || (vertex && dst.slot == 1);
 			const bool skin_input = dynamic_slot || (vertex && (dst.slot == 0 || dst.slot == 2));
+			if (index || uv || skin_input)
+				++scan.effects;
 			found->ib_writes += index;
 			found->uv_writes += uv;
 			found->vb0_written |= dynamic_slot || (vertex && dst.slot == 0);
@@ -4409,32 +4296,52 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 			const auto &no_list = list.post ? branch->false_commands_post : branch->false_commands_pre;
 			float condition;
 			if (branch->expression.static_evaluate(&condition)) {
-				inputs = scan_skin_commands(condition ? *yes_list : *no_list, std::move(inputs), found, stack, depth + 1);
+				inputs = scan_skin_commands(condition ? *yes_list : *no_list, std::move(inputs), found, scan, depth + 1);
 			} else {
-				auto yes = scan_skin_commands(*yes_list, inputs, found, stack, depth + 1);
-				auto no = scan_skin_commands(*no_list, std::move(inputs), found, stack, depth + 1);
+				auto yes = scan_skin_commands(*yes_list, inputs, found, scan, depth + 1);
+				auto no = scan_skin_commands(*no_list, std::move(inputs), found, scan, depth + 1);
 				inputs = merge_skin_branches(std::move(yes), std::move(no));
 			}
 			unconditional = false;
 		} else if (auto *draw = dynamic_cast<DrawCommand *>(command)) {
 			int count;
-			if (static_skin_draw_count(draw, &count))
+			if (static_skin_draw_count(draw, &count)) {
+				++scan.effects;
 				for (const auto &input : inputs)
 					if (input.vertices && input.weights != SkinWeights::UNKNOWN)
 						found->positions.push_back({ input.vertices, { count, input.weights == SkinWeights::NATIVE } });
+			}
 		} else if (const auto *run = dynamic_cast<const RunExplicitCommandList *>(command)) {
+			// A shared list may be called by hundreds of branches. With no
+			// incoming references, its reference assignments are independent
+			// of the bound vertices and weights. Reuse only complete scans
+			// that left both the inputs and the collected evidence untouched.
+			auto visit = [&](const CommandList &target) {
+				const bool independent = inputs.size() == 1 && inputs.begin()->references.empty();
+				if (independent) {
+					auto it = scan.unchanged_depth.find(&target);
+					if (it != scan.unchanged_depth.end() && depth + 1 <= it->second)
+						return;
+				}
+				const auto before = scan.effects;
+				inputs = scan_skin_commands(target, std::move(inputs), found, scan, depth + 1);
+				if (independent && before == scan.effects && inputs.size() == 1 && inputs.begin()->references.empty())
+					scan.unchanged_depth[&target] = depth + 1;
+			};
 			const auto &section = *run->command_list_section;
 			if (!list.post || run->run_pre_and_post_together)
-				inputs = scan_skin_commands(section.command_list, std::move(inputs), found, stack, depth + 1);
+				visit(section.command_list);
 			if (list.post || run->run_pre_and_post_together)
-				inputs = scan_skin_commands(section.post_command_list, std::move(inputs), found, stack, depth + 1);
+				visit(section.post_command_list);
 			unconditional = false;
 		} else if (dynamic_cast<const AbortCommand *>(command)) {
+			++scan.effects;
 			return {};
 		} else if (!dynamic_cast<const SkipCommand *>(command)) {
 			unconditional = false;
 			if (dynamic_cast<const RunCustomShaderCommand *>(command)
 			    || dynamic_cast<const CheckTextureOverrideCommand *>(command)) {
+				++scan.effects;
 				++found->ib_writes;
 				++found->uv_writes;
 				found->vb0_written = true;
@@ -4486,19 +4393,34 @@ static SkinBindingSize skin_binding_size(const SkinBinding &binding)
 	if (resource.written_by_command_list || resource.override_byte_width > 0
 	    || copy.src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
 		return {};
-	if (!binding.index) {
-		FileContents file;
-		if (resource.override_stride > 0 && file.open(resource.filename.c_str()) && file.identity.size % resource.override_stride == 0)
-			return { 0, file.identity.size / resource.override_stride };
+	int stride = resource.override_stride;
+	if (binding.index) {
+		if (!binding.index_count)
+			return {};
+		stride = resource.override_format == DXGI_FORMAT_R16_UINT ? 2 :
+			resource.override_format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	}
+	if (stride <= 0)
 		return {};
+
+	const uint64_t expected = (uint64_t)binding.index_count * stride;
+	// A link's attributes describe the link, but the binding uses its target.
+	WIN32_FILE_ATTRIBUTE_DATA attrs;
+	if (GetFileAttributesExW(resource.filename.c_str(), GetFileExInfoStandard, &attrs)
+			&& !(attrs.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+		const uint64_t bytes = (uint64_t)attrs.nFileSizeHigh << 32 | attrs.nFileSizeLow;
+		if (!binding.index)
+			return { 0, bytes % stride ? 0 : bytes / stride };
+		if (bytes != expected)
+			return {};
 	}
 
-	const unsigned stride = resource.override_format == DXGI_FORMAT_R16_UINT ? 2 :
-		resource.override_format == DXGI_FORMAT_R32_UINT ? 4 : 0;
-	if (!stride || !binding.index_count)
-		return {};
 	FileContents file;
-	if (!file.open(resource.filename.c_str()) || file.identity.size != (uint64_t)binding.index_count * stride || !file.read())
+	if (!file.open(resource.filename.c_str()))
+		return {};
+	if (!binding.index)
+		return { 0, file.identity.size % stride ? 0 : file.identity.size / stride };
+	if (file.identity.size != expected || !file.read())
 		return {};
 	uint32_t last_vertex = 0;
 	for (size_t offset = 0; offset < file.size; offset += stride) {
@@ -4527,6 +4449,9 @@ struct SkinCandidateHash {
 
 static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 {
+	if (!G->extended_rendering || Dx12IsD3D11Game())
+		return;
+
 	struct SkinNamespace {
 		std::map<uint32_t, uint32_t> outputs;
 		std::map<uint32_t, std::map<SkinPositionLayout, std::set<wstring, WStringInsensitiveLess>>> positions;
@@ -4537,10 +4462,8 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 	};
 	std::map<wstring, SkinNamespace, WStringInsensitiveLess> namespaces;
 	auto &candidates = G->dx12_inferred_skin_candidates;
-	if (!G->extended_rendering)
-		return;
 
-	SkinCommandStack stack;
+	SkinCommandScan scan;
 	for (const auto &[hash, overrides] : texture_overrides) {
 		for (const auto &override : overrides) {
 			const auto role = override.dx12_skin_role;
@@ -4550,10 +4473,10 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 			const bool without_commands = override.command_list.commands.empty() && override.post_command_list.commands.empty();
 			SkinOverrideCommands commands;
 			if (!without_commands) {
-				auto inputs = scan_skin_commands(override.command_list, SkinInputs{ {} }, &commands, stack);
+				auto inputs = scan_skin_commands(override.command_list, SkinInputs{ {} }, &commands, scan);
 				if (inputs.empty())
 					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
-				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, stack);
+				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, scan);
 			}
 			if (!commands.positions.empty()) {
 				auto &resources = candidates.position_resources[hash];
@@ -4661,13 +4584,14 @@ static void ParseTextureOverrideSections()
 	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));
 
 	for (i = lower; i != upper; i++) {
+		IniSectionScope scope(*i);
 		id = i->first.c_str();
 
 		LogInfo("[%S]\n", id);
 
 		hash = (uint32_t)GetIniHash(id, L"Hash", 0, &found);
 		if (!found) {
-			if (texture_override_section_has_fuzzy_match_keys(id)) {
+			if (texture_override_section_has_fuzzy_match_keys(i->second)) {
 				parse_texture_override_fuzzy_match(id, fuzzy_overrides);
 				continue;
 			}
@@ -4676,14 +4600,14 @@ static void ParseTextureOverrideSections()
 			continue;
 		}
 
-		if (texture_override_section_has_fuzzy_match_keys(id))
+		if (texture_override_section_has_fuzzy_match_keys(i->second))
 			IniWarningW(L"Cannot use hash= and match options together!\n - [%ls]\n", id);
 
 		auto &overrides = texture_overrides[hash];
 		override = &overrides.emplace_back();
 		override->ini_section = id;
 		override->desktop_hash = hash;
-		override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(i->first));
+		override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(id));
 
 		const wstring *skin_group = GetIniWstring(id, L"dx12_skin_group");
 		const auto skin_role = GetIniEnumClass(id, L"dx12_skin_role", Dx12SkinRole::NONE, NULL, skin_roles);
@@ -5551,6 +5475,7 @@ static void ParseCustomShaderSections()
 	wstring namespace_path;
 
 	for (i = customShaders.begin(); i != customShaders.end(); i++) {
+		IniSectionScope scope(i->first);
 		shader_id = &i->first;
 		custom_shader = &i->second;
 
@@ -5568,20 +5493,20 @@ static void ParseCustomShaderSections()
 				(D3DCompileFlagNames, setting, NULL);
 		}
 
-		get_namespaced_section_path(i->first.c_str(), &namespace_path);
+		namespace_path = ini_section_directory(scope.section);
 
 		if (GetIniString(shader_id->c_str(), L"vs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('v', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('v', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"hs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('h', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('h', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"ds", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('d', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('d', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"gs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('g', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('g', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"ps", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('p', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('p', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"cs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('c', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('c', setting, namespace_path);
 
 		if (failed) {
 			// Don't want to allow a shader to be run if it had an
@@ -5616,7 +5541,6 @@ static void ParseCustomShaderSections()
 		custom_shader->find_sampler_slots();
 	}
 	CustomShader::prune_compile_cache();
-	custom_shaders_generation++;
 }
 
 // "Explicit" means that this parses command lists sections that are
@@ -5659,6 +5583,7 @@ static void ParseExplicitCommandListSections()
 	const wstring *section_id;
 
 	for (i = explicitCommandListSections.begin(); i != explicitCommandListSections.end(); i++) {
+		IniSectionScope scope(i->first);
 		section_id = &i->first;
 		command_list_section = &i->second;
 
@@ -5764,6 +5689,7 @@ void BuildTextureOverrideDrawMaps()
 void LoadConfigFile()
 {
 	CriticalSectionGuard(&G->mCriticalSection);
+	G->pending_dxil_access_stages = 0;
 	wchar_t iniFile[MAX_PATH], logFilename[MAX_PATH];
 	wchar_t setting[MAX_PATH];
 
@@ -5913,8 +5839,13 @@ void LoadConfigFile()
 		G->gConfigInitialized = true;
 	}
 
-	if (G->gConfigInitialized || !G->gSkipEarlyIncludesLoad) {
-		ParseIncludedIniFiles();
+	// Reuse exact file names from this load's directory enumeration only.
+	std::unordered_set<wstring> included_files;
+	const bool load_includes = G->gConfigInitialized || !G->gSkipEarlyIncludesLoad;
+	std::function<void()> apply_rabbitfx;
+	if (load_includes) {
+		ParseIncludedIniFiles(included_files);
+		apply_rabbitfx = PrepareRabbitFX(ini_sections, rabbitfx_provider);
 		// User config is loaded very last to allow it to override all other ini files.
 		ParsePersistentSettings();
 	}
@@ -5998,12 +5929,18 @@ void LoadConfigFile()
 	G->dx12_dump_hashes = GetIniBool(L"Hunting", L"dx12_dump_hashes", false, NULL);
 	Dx12ConfigureHashCollection(G->dx12_dump_hashes, gLogDebug);
 	G->vk_dump_hashes = GetIniBool(L"Hunting", L"vk_dump_hashes", false, NULL);
+	// QAQR's Vulkan-over-DX12 package must keep existing profiles on the bridge.
+	GetIniStringAndLog(L"Rendering", L"vk_backend", L"d3d12", setting, MAX_PATH);
+	G->vk_native_backend = !_wcsicmp(setting, L"native");
+	if (!G->vk_native_backend && _wcsicmp(setting, L"d3d12"))
+		IniWarningW(L"Unknown vk_backend %ls, using d3d12\n", setting);
 	G->vk_buffers_first = GetIniBool(L"Rendering", L"vk_buffers_first", false, NULL);
 	G->vk_cache_patched_shaders = GetIniBool(L"Rendering", L"vk_cache_patched_shaders", true, NULL);
 	G->vk_draw_bound = GetIniBool(L"Rendering", L"vk_draw_bound", true, NULL);
 	G->vk_share_textures = GetIniBool(L"Rendering", L"vk_share_textures", true, &G->vk_share_textures_set);
 	LogInfo("  Vulkan: a draw of the game a mod bound something for, without drawing or skipping it, is made with it (vk_draw_bound): %s\n",
 		G->vk_draw_bound ? "on" : "off");
+	G->dx12_cache_patched_shaders = GetIniBool(L"Rendering", L"dx12_cache_patched_shaders", true, NULL);
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);
 	G->dx12_dred = GetIniBool(L"Rendering", L"dx12_dred", false, NULL);
 	G->dx12_stall_dump_seconds = max(0, GetIniInt(L"Rendering", L"dx12_stall_dump_seconds", 0, NULL));
@@ -6062,10 +5999,37 @@ void LoadConfigFile()
 		CreateDirectoryEnsuringAccess(G->SHADER_CACHE_PATH);
 	}
 
+	ShaderStats::enabled = GetIniBool(L"Logging", L"shader_cache_stats", false, NULL);
 	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", true, NULL);
+	G->strict_shader_cache = GetIniInt(L"Rendering", L"shader_cache_policy", 1, NULL) != 1;
+	static uint64_t identity = 0;
+	if (G->strict_shader_cache && !identity) {
+		identity = ShaderCache::module_identity(migoto_handle);
+		if (!identity) {
+			G->CACHE_SHADERS = false;
+			G->dx12_cache_patched_shaders = false;
+			G->vk_cache_patched_shaders = false;
+			LogInfo("Strict shader cache disabled until reload: unable to identify the DLL\n");
+		}
+	}
+	ShaderCache::strict_build = G->strict_shader_cache ? identity : 0;
+	LogInfo("Shader cache policy: %s\n", G->strict_shader_cache ? "strict" : "compatible");
+	ConfigureResourceStats(GetIniBool(L"Logging", L"resource_memory_stats", false, NULL));
+	ShaderCache::disk_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_size_mb", 512, NULL), 1, 16384)) << 20;
+	ShaderCache::memory_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_memory_mb", 128, NULL), 0, 4096)) << 20;
 	set_shader_regex_background(GetIniInt(L"Rendering", L"shader_regex_background", 0, NULL));
 	G->share_duplicate_resources = GetIniBool(L"Rendering", L"share_duplicate_resources", true, NULL);
+	ConfigureResourceCache(std::clamp(GetIniInt(L"Rendering", L"resource_cache_mb", -1, NULL), -1, 4096),
+		std::clamp(GetIniInt(L"Rendering", L"resource_evict_budget_percent", 90, NULL), 0, 100),
+		std::clamp(GetIniInt(L"Rendering", L"resource_evict_idle_seconds", 15, NULL), 1, 3600),
+		std::clamp(GetIniInt(L"Rendering", L"resource_cache_seconds", 30, NULL), 1, 3600));
 	G->prefetch_resource_files = GetIniBool(L"Rendering", L"prefetch_resource_files", true, NULL);
+	if (load_includes) {
+		const int budget = GetIniBool(L"Rendering", L"cache_wic_textures", true, NULL)
+			? std::clamp(GetIniInt(L"Rendering", L"wic_cache_size_mb", 768, NULL), 0, 16384) : 0;
+		G->cache_wic_textures = budget > 0;
+		ConfigureWicCache(G->SHADER_CACHE_PATH, budget);
+	}
 	G->SCISSOR_DISABLE = GetIniBool(L"Rendering", L"rasterizer_disable_scissor", false, NULL);
 	G->track_texture_updates = GetIniBoolOrInt(L"Rendering", L"track_texture_updates", 0, NULL);
 	G->match_lower_mip_textures = GetIniBool(L"Rendering", L"match_lower_mip_textures", false, NULL);
@@ -6092,6 +6056,7 @@ void LoadConfigFile()
 	G->assemble_signature_comments = GetIniBool(L"Rendering", L"assemble_signature_comments", false, NULL);
 	G->disassemble_undecipherable_custom_data = GetIniBool(L"Rendering", L"disassemble_undecipherable_custom_data", false, NULL);
 	G->patch_cb_offsets = GetIniBool(L"Rendering", L"patch_assembly_cb_offsets", false, NULL);
+	G->shader_precompile_limit = std::clamp(GetIniInt(L"Rendering", L"shader_precompile_limit", 32, NULL), 0, 256);
 	G->recursive_include = GetIniBoolOrInt(L"Rendering", L"recursive_include", false, NULL);
 
 	G->EXPORT_FIXED = GetIniBool(L"Rendering", L"export_fixed", false, NULL);
@@ -6239,7 +6204,27 @@ void LoadConfigFile()
 	ParseFilterSections();
 	if (G->hunting != HUNTING_MODE_DISABLED)
 		G->track_texture_subresources = true;
-	ParseResourceSections();
+	ParseResourceSections(included_files);
+
+	ResetMaterials(ini_sections[L"TexturePolicy"].kv_map);
+	for (auto it = ini_sections.lower_bound(L"TextureLayout"), end = prefix_upper_bound(ini_sections, L"TextureLayout"); it != end; ++it) {
+		IniSectionScope scope(it->first);
+		if (!ParseTextureLayout(it->first))
+			IniWarningW(L"Invalid texture layout\n - [%ls]\n", it->first.c_str());
+	}
+	for (auto it = ini_sections.lower_bound(L"EmissionSource"), end = prefix_upper_bound(ini_sections, L"EmissionSource"); it != end; ++it) {
+		IniSectionScope scope(it->first);
+		if (!ParseEmissionSource(it->first))
+			IniWarningW(L"Invalid emission source\n - [%ls]\n", it->first.c_str());
+	}
+	for (auto it = ini_sections.lower_bound(L"Material"), end = prefix_upper_bound(ini_sections, L"Material"); it != end; ++it) {
+		IniSectionScope scope(it->first);
+		if (!ParseMaterial(it->first))
+			IniWarningW(L"Invalid material definition\n - [%ls]\n", it->first.c_str());
+	}
+
+	if (apply_rabbitfx)
+		apply_rabbitfx();
 
 	// Second pass for the Constants command list:
 	G->constants_command_list.clear();
@@ -6256,7 +6241,7 @@ void LoadConfigFile()
 	ParseExplicitCommandListSections();
 
 	ParseShaderOverrideSections();
-	ParseShaderRegexSections();
+	const auto shader_regex_settings = ParseShaderRegexSections();
 	ParseTextureOverrideSections();
 
 	// Build match_index_cound and match_vertex_count based cache for TextureOverride's
@@ -6288,6 +6273,11 @@ void LoadConfigFile()
 	G->post_clear_uav_float_command_list.clear();
 	ParseCommandList(L"ClearUnorderedAccessViewFloat", &G->clear_uav_float_command_list, &G->post_clear_uav_float_command_list, NULL);
 
+	// Materials allocate their private IniParams after the last command list.
+	RegisterMaterialEffects(&shader_regex_hash);
+	index_shader_regex_groups(shader_regex_settings);
+	LogInfo("ShaderRegex hash: %08x\n", shader_regex_hash);
+
 	// Every command list is parsed now, so bind flags can be resolved
 	// through chains of custom resource references:
 	PropagateDeferredBindFlags();
@@ -6298,10 +6288,12 @@ void LoadConfigFile()
 		InstallMouseHooks(G->hide_cursor);
 
 	SnapshotShaderFixes();
-	StartResourceFilePrefetch();
+	StartResourceFilePrefetch(migoto_directory(), GetIniBool(L"Rendering", L"prefetch_resource_opens", true, NULL));
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 
+	dx12_patch_queue_limit = shader_regex_dxil_groups ? G->shader_precompile_limit : 0;
+	dx12_access_stages.store(G->pending_dxil_access_stages);
 	DesktopChannelEndConfigLoad(loaded_ini_files_count);
 	emit_ini_warning_tone();
 }
@@ -6533,7 +6525,7 @@ static bool WipeUserConfig()
 	return true;
 }
 
-static void MarkAllShadersDeferredUnprocessed()
+static void MarkAllShadersDeferredUnprocessed(HackerDevice *device)
 {
 	ShaderReloadMap::iterator i;
 
@@ -6547,7 +6539,10 @@ static void MarkAllShadersDeferredUnprocessed()
 		// which will be set in the shader reload routine for any
 		// shaders that have been removed from disk, and removed from
 		// any that are loaded from disk:
-		i->second.deferred_replacement_processed = false;
+		auto &shader = i->second;
+		if (shader.deferred_replacement_processed && shader.deferred_replacement_candidate && !G->EXPORT_FIXED)
+			prewarm_shader_regex(device->GetPassThroughOrigDevice1(), shader.hash, shader.shaderType.c_str(), shader.byteCode, shader.linkage);
+		shader.deferred_replacement_processed = false;
 	}
 
 	// Contexts only look for unprocessed shaders when they are bound, so
@@ -6640,7 +6635,7 @@ bool ReloadConfig(HackerDevice *device)
 
 		optimise_command_lists(device);
 
-		MarkAllShadersDeferredUnprocessed();
+		MarkAllShadersDeferredUnprocessed(device);
 	}
 
 	// Execute the [Constants] command list in the immediate context to

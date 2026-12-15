@@ -1,4 +1,6 @@
 #include "profiling.h"
+#include "ShaderCache.h"
+#include "ShaderStats.h"
 #include "globals.h"
 #include "dx12/Bridge.h"
 #include "WaitTiming.h"
@@ -6,6 +8,62 @@
 #include <algorithm>
 #include <atomic>
 #include <unordered_map>
+
+void ShaderStats::report(unsigned frame)
+{
+	if (!enabled.load(std::memory_order_relaxed) || (frame > 4 && frame % 300))
+		return;
+	LARGE_INTEGER frequency;
+	QueryPerformanceFrequency(&frequency);
+	LogInfo("Shader cache at frame %u: memory hits %llu, disk hits %llu, pending draws %llu\n",
+		frame, memory_hits.count.load(), disk_hits.count.load(), pending_draws.count.load());
+	LogInfo("  Shader cache misses: unavailable %llu, invalid file %llu, DXBC assembly mismatch %llu\n",
+		unavailable.count.load(), invalid_files.count.load(), assembly_mismatch.count.load());
+	LogInfo("  Shader cache bytes: retained %llu, peak %llu, queued peak %llu, merged %llu, dropped %llu, evicted %llu\n",
+		ShaderCache::retained_bytes.load(), ShaderCache::peak_retained.load(), ShaderCache::peak_queued.load(),
+		ShaderCache::merged.load(), ShaderCache::dropped.load(), ShaderCache::evicted.load());
+	auto log = [&](const char *name, const Metric &metric) {
+		if (auto count = metric.count.load())
+			LogInfo("  Shader %s: %llu (%.3f ms)\n", name, count, metric.ticks.load() * 1000.0 / frequency.QuadPart);
+	};
+	log("read", reads);
+	log("write", writes);
+	log("preprocess", preprocess);
+	log("include read", includes);
+	Metric compile;
+	for (auto *part : {&fxc, &dxil, &spirv, &spirv_probe, &signature_fit}) {
+		compile.count += part->count.load();
+		compile.ticks += part->ticks.load();
+	}
+	log("compile", compile);
+	log("FXC", fxc);
+	log("DXIL", dxil);
+	log("SPIR-V", spirv);
+	log("SPIR-V probe", spirv_probe);
+	log("signature fit compile", signature_fit);
+	log("foreground DXC source read", dxc_source_read);
+	log("signature fit lock wait", fit_wait);
+	log("regex JIT", jit);
+	log("DXIL first use at link", dxil_link);
+	log("DXIL first use at draw", dxil_draw);
+	log("DXIL first use on worker", dxil_prepare);
+	log("DXIL concurrent wait", dxil_wait);
+	LogInfo("  Shader pipeline prepared hits %llu, queue full %llu, worker submission failures %llu\n",
+		pipeline_hits.count.load(), queue_full.count.load(), submit_failed.count.load());
+	log("first use", first_use);
+	log("preparation", prepare);
+	log("pipeline preparation", pipeline_prepare);
+	if (auto count = prepared_hits.count.load())
+		LogInfo("  Shader prepared hits: %llu\n", count);
+	log("assemble", assembly);
+	log("patch", patch);
+	log("validate", validate);
+	log("disassemble", disassemble);
+	log("reflect", reflect);
+	log("driver", driver);
+	log("queue wait", queue_wait);
+	log("draw wait", draw_wait);
+}
 
 void Profiling::Overhead::clear()
 {
@@ -629,8 +687,18 @@ static const wchar_t *spike_category_names[NUM_CATEGORIES] = {
 	L"D3D12: a dispatch of the game while mods write buffers of the game's",
 	L"D3D12: ExecuteCommandLists, the resource states the lists leave",
 	L"D3D12: ExecuteCommandLists, the buffer copies of the lists",
+	L"[Resource] files: opening the file",
 	L"[Resource] files: reading the file",
+	L"[Resource] files: direct upload",
+	L"[Resource] files: recording file use",
+	L"[Resource] creating a buffer",
+	L"[Resource] files: creating a DDS texture",
+	L"[Resource] files: creating a WIC texture",
+	L"[Resource] reading cached WIC pixels",
+	L"[Resource] decoding WIC pixels",
+	L"[Resource] writing cached WIC pixels",
 	L"[Resource] files: comparing with identical files already loaded",
+	L"D3D12: allocating an upload page for mods",
 	L"D3D12: copying what a mod uploads to upload memory",
 	L"D3D12: completing deferred upload hashes",
 	L"D3D12: creating readback memory for upload hashes",

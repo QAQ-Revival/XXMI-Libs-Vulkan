@@ -3,18 +3,14 @@
 #include "CommandList.h"
 
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
 #include <pcre2.h>
-
-enum class ShaderRegexCache {
-	NO_CACHE,
-	NO_MATCH,
-	MATCH,
-	PATCH
-};
 
 bool get_shader_model_from_bytecode(const void* data, size_t size, std::string* out_model);
 
@@ -29,6 +25,7 @@ struct ShaderConstantBuffer
 {
 	ShaderConstantBufferType type = ShaderConstantBufferType::NONE;
 	uint32_t size = 0;
+	int32_t set = -1;
 };
 
 enum class ShaderResourceType : uint8_t
@@ -75,13 +72,32 @@ struct ShaderSlotRange
 	}
 };
 
+struct ShaderSample
+{
+	uint32_t discards;
+	uint8_t slot;
+	bool biased;
+	int8_t identity_swizzle = -1;
+	uint8_t conditional_outputs = 0;
+	uint8_t direct_outputs = 0;
+};
+
 struct ShaderBindings
 {
+	uint32_t target_count = 0;
 	std::array<ShaderConstantBuffer, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> constant_buffers{};
 	std::array<ShaderResource, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> resources{};
 	// The registers of the textures the code samples, in the order it first
-	// does. Only known of a Vulkan shader.
+	// does, when the shader analysis can identify them.
 	std::vector<uint8_t> sampled;
+	struct TextureRange {
+		uint8_t first, count;
+	};
+	std::vector<TextureRange> texture_ranges;
+	void index_texture_ranges();
+	// Includes repeated, non-comparison 2D samples in instruction order.
+	std::vector<ShaderSample> samples;
+	uint32_t discard_count = 0;
 
 	ShaderSlotRange constant_buffer_slots{};
 	ShaderSlotRange resource_slots{};
@@ -89,19 +105,17 @@ struct ShaderBindings
 
 struct OriginalShaderInfo;
 
-bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, std::string *shader_model, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out = NULL, bool link = true);
-void save_shader_regex_cache_bin(UINT64 hash, const wchar_t *shader_type, vector<BYTE> *bytecode);
+std::string disassemble_shader_regex(const void *data, size_t size);
+bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, const std::string &shader_model,
+		std::span<const BYTE> bytecode, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out = nullptr);
 bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash);
-// For the shader of a D3D12 game, which there is no assembly text of for a
-// pattern to match: links the groups that name any shader model of its type
-// ("vs", "ps", ...) and either have no patterns or say with dx12_match_* keys
-// what the shader has to declare, which it does. True if there was one.
 struct Dx12ShaderInfo;
-bool link_shader_regex_groups_dx12(const Dx12ShaderInfo *shader);
-// For a shader there is only a list of declarations of, written the way the
-// D3D11 disassembler would: links the groups of its type ("vs", "ps", ...)
-// whose patterns all match that and replace nothing.
-bool link_shader_regex_groups_declared(const char *shader_type, UINT64 hash, std::string *declarations);
+struct ShaderRegexLinks {
+	bool linked = false;
+	bool classified = false;
+};
+ShaderRegexLinks link_shader_regex_groups(const char *stage, UINT64 hash, const std::string *declarations,
+	const Dx12ShaderInfo *dx12 = nullptr);
 
 // Works out and applies the ShaderRegex outcome for one shader registered in
 // G->mReloadedShaders: links the command lists of the matched groups to its
@@ -143,6 +157,13 @@ void drop_stale_shader_regex_results();
 typedef std::set<std::string> ShaderRegexTemps;
 typedef std::set<std::string> ShaderRegexModels;
 
+struct ShaderRegexScratch {
+	std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)> data{nullptr, pcre2_match_data_free};
+	std::vector<PCRE2_UCHAR> output;
+
+	pcre2_match_data *match_data(pcre2_code *pattern);
+};
+
 class ShaderRegexPattern {
 public:
 	pcre2_code *regex;
@@ -161,10 +182,9 @@ public:
 
 	bool compile(std::string *pattern);
 	bool named_group_overlaps(ShaderRegexTemps &other_set);
-	bool matches(std::string *asm_text) const;
-	bool patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps);
+	bool matches(const std::string &text, ShaderRegexScratch &scratch) const;
 	// With the temps already substituted in that
-	bool patch_with(std::string *asm_text, const std::string &replace) const;
+	bool patch_with(std::string *asm_text, const std::string &replace, ShaderRegexScratch &scratch) const;
 };
 
 // $temp and ${temp} in a replacement
@@ -203,6 +223,39 @@ struct DxilDeclaration {
 
 bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaration);
 
+struct MaterialSlots {
+	std::array<uint64_t, 2> words{};
+	auto operator<=>(const MaterialSlots &) const = default;
+	bool any() const { return words[0] || words[1]; }
+	void include(unsigned slot) { words[slot / 64] |= 1ull << (slot % 64); }
+	bool contains(unsigned slot) const { return words[slot / 64] & (1ull << (slot % 64)); }
+};
+
+struct ShimStageState;
+MaterialSlots ActiveMaterialSlots(const ShimStageState &pixel);
+
+struct PixelMapPatch {
+	unsigned ini, index, mask, input, channel;
+	float id, threshold;
+	enum class Kind { LegacyCutout, Cutout, Emission, ColorShift, Sample } kind = Kind::LegacyCutout;
+	bool hsv = false;
+	bool blend = false;
+	unsigned target = 0;
+	int bloom_target = -1;
+	unsigned sample_index = 0;
+	bool bias_only = false;
+	static constexpr unsigned sample_limit = 32;
+	unsigned sample_key() const { return sample_index + (bias_only ? 0 : sample_limit); }
+	bool targets_sample() const { return kind == Kind::Sample || kind == Kind::ColorShift; }
+	bool signal = false;
+	unsigned bloom_index() const { return index + 1 + hsv; }
+	unsigned signal_index() const { return bloom_index() + (bloom_target >= 0); }
+	bool supports_outputs(const void *bytecode, size_t size, bool dxil) const;
+	bool automatic_uv() const { return kind != Kind::LegacyCutout && kind != Kind::Sample && input == 0; }
+};
+std::optional<PixelMapPatch> ParseCutoutPatch(const std::vector<std::string> &pattern,
+	const std::vector<std::string> &replacement, const ShaderRegexDeclarations &declarations);
+
 struct DxilAtlas;
 
 class ShaderRegexGroup {
@@ -218,12 +271,16 @@ public:
 	// alone.
 	ShaderRegexPatterns spirv_patterns;
 	std::vector<SpirvDeclaration> spirv_declarations;
+	std::optional<unsigned> spirv_material_slot;
+	std::optional<unsigned> spirv_sample_key;
+	std::optional<unsigned> spirv_color_sample;
 
 	// DxilPattern* subsections rewrite the DXC disassembly of a D3D12 game's
 	// DXIL shader. InsertDeclarations may add shader resources in space 0.
 	ShaderRegexPatterns dxil_patterns;
 	std::vector<DxilDeclaration> dxil_declarations;
 	std::shared_ptr<const DxilAtlas> dxil_atlas;
+	std::optional<PixelMapPatch> pixel_map;
 
 	ShaderRegexDeclarations declarations;
 	ShaderRegexModels shader_models;
@@ -252,9 +309,9 @@ public:
 		int when_reg = -1, when_component = 0;
 	} vk_material;
 
-	// Of the lines it was made of: what a Vulkan shader it patched and that
-	// is kept on disk was patched by (vk/SpirvPatchCache.h)
+	// Section contents, including subsections, for the SPIR-V and DXIL patch caches.
 	uint32_t text_hash;
+	uint64_t dx11_hash = 0;
 
 	CommandList command_list;
 	CommandList post_command_list;
@@ -262,9 +319,11 @@ public:
 	std::shared_ptr<RunLinkedCommandList> post_link;
 
 	bool spirv() const { return !spirv_patterns.empty(); }
-	bool dxil() const { return dxil_atlas || !dxil_patterns.empty(); }
-	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch);
+	bool dxil() const { return pixel_map || dxil_atlas || !dxil_patterns.empty(); }
+	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch, UINT texcoord,
+		std::span<const std::string> samples) const;
 	void link_command_lists_and_filter_index(UINT64 shader_hash);
+	bool declaration_only() const;
 	bool dx12_matches(const Dx12ShaderInfo *shader) const;
 
 	ShaderRegexGroup() :
@@ -285,7 +344,10 @@ extern ShaderRegexGroups shader_regex_groups;
 // subsections are not
 extern bool shader_regex_d3d_groups;
 extern bool shader_regex_dxil_groups;
-extern std::vector<ShaderRegexGroup*> shader_regex_group_index;
+extern bool material_effects;
+uint64_t MaterialSampleMask(const ShaderBindings &bindings);
+bool PatchMaterialDxbc(const Dx12ShaderInfo &shader, std::vector<const ShaderRegexGroup*> &groups, std::vector<BYTE> &bytecode);
+void index_shader_regex_groups(uint32_t settings);
 
 // This hash is of all ShaderRegex sections and is used to determine if a
 // cached shader is still valid and to avoid discarding regex patched shaders:

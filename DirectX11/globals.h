@@ -447,10 +447,6 @@ enum class AsyncQueryType
 	COUNTER,
 };
 
-struct ShaderModelCacheEntry {
-	std::string shaderModel;
-};
-
 enum class InputDisableScope: int8_t {
 	INVALID = -1,
 	NONE    = 0,
@@ -558,6 +554,7 @@ struct Globals
 
 	ShaderHashType shader_hash_type;
 	bool extended_rendering;
+	unsigned pending_dxil_access_stages = 0;
 	bool dx12_dump_hashes;
 	bool dx12_debug_layer;
 	bool dx12_dred;
@@ -574,11 +571,13 @@ struct Globals
 	bool dx12_note_written_variables;
 	UINT dx12_defer_upload_hash;
 	bool vk_dump_hashes;
+	bool vk_native_backend;
 	bool vk_buffers_first;
 	bool vk_cache_patched_shaders;
 	bool vk_draw_bound;
 	bool vk_share_textures;
 	bool vk_share_textures_set = false;
+	bool dx12_cache_patched_shaders;
 	bool track_region_hashes;
 	DataCacheBindFlags cache_resource_data = (DataCacheBindFlags)0;
 	bool track_implicit_index_buffers;
@@ -603,12 +602,14 @@ struct Globals
 	bool track_texture_subresources = false;
 	int EXPORT_HLSL;		// 0=off, 1=HLSL only, 2=HLSL+OriginalASM, 3= HLSL+OriginalASM+recompiledASM
 	bool EXPORT_SHADERS, EXPORT_FIXED, EXPORT_BINARY, CACHE_SHADERS, SCISSOR_DISABLE;
+	bool strict_shader_cache = false;
 	int track_texture_updates;
 	bool match_lower_mip_textures;
 	bool assemble_signature_comments;
 	bool disassemble_undecipherable_custom_data;
 	bool patch_cb_offsets;
 	int recursive_include;
+	unsigned shader_precompile_limit;
 	uint32_t ZBufferHashToInject;
 	DecompilerSettings decompiler_settings;
 	bool DumpUsage;
@@ -649,6 +650,7 @@ struct Globals
 	bool gForceDetectColorSpace;
 	bool share_duplicate_resources;
 	bool prefetch_resource_files;
+	bool cache_wic_textures = false;
 
 	CRITICAL_SECTION mCriticalSection;
 
@@ -729,8 +731,6 @@ struct Globals
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 	std::array<std::vector<const FuzzyMatchResourceDesc *>, D3D11_RESOURCE_DIMENSION_TEXTURE3D + 1> fuzzy_texture_overrides_by_dimension;
 	CRITICAL_SECTION resource_creation_overrides_lock;
-
-	std::unordered_map<UINT64, ShaderModelCacheEntry> mShaderModelCache;
 
 	CRITICAL_SECTION mShaderBindingsLock;
 	std::unordered_map<UINT64, ShaderBindings> mShaderBindingsCache;
@@ -867,10 +867,12 @@ struct Globals
 		dx12_note_written_variables(true),
 		dx12_defer_upload_hash(1),
 		vk_dump_hashes(false),
+		vk_native_backend(false),
 		vk_buffers_first(false),
 		vk_cache_patched_shaders(true),
 		vk_draw_bound(true),
 		vk_share_textures(true),
+		dx12_cache_patched_shaders(true),
 		track_region_hashes(false),
 		track_implicit_index_buffers(false),
 		any_override_byte_width(false),
