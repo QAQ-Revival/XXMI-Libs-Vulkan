@@ -19,8 +19,10 @@ struct Dx12Transition {
 	LONG state;
 };
 
-struct Dx12RootConstant {
-	UINT parameter, offset, value;
+struct Dx12IndirectConstants {
+	static const GUID key;
+	UINT64 mask;
+	bool compute;
 };
 
 // Wraps every kind of list that is recorded through ID3D12GraphicsCommandList:
@@ -55,7 +57,6 @@ public:
 	UINT mResets;
 
 	Dx12CmdState mState;
-	std::vector<Dx12RootConstant> mComputeConstants;
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.
@@ -124,6 +125,17 @@ public:
 	// They only become true when the list is executed, which is when the
 	// queue hands them to the resource tracker, each time it is.
 	std::vector<Dx12Transition> mTransitions;
+	size_t mAfterAliasing = 0;
+	// Only explicit transitions are cached. Current output bindings can
+	// change without adding a barrier.
+	struct TextureStates {
+		ID3D12Resource *resource;
+		size_t scanned;
+		UINT epoch;
+		UINT recorded;
+		LONG states[2];
+	} mTextureStates[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+	const TextureStates &TextureTransitions(ID3D12Resource *resource, UINT planes, bool placed);
 	// The same for what the copies it records write to buffers
 	Dx12ListBufferWrites mBufferWrites;
 	// Uploads to textures whose hash is worked out when the list is first
@@ -133,13 +145,17 @@ public:
 	bool mDHashAliasingBarrier = false;
 	void DHashAliasingBarrier();
 	struct TextureWrite {
+		enum class Kind { Copy, Discard, Clear };
 		ID3D12Resource *resource;
 		UINT mip;
 		DHashRect dst;
 		ID3D12Resource *copy_source = nullptr;
 		UINT src_mip = 0;
 		DHashRect src{};
+		Kind kind = Kind::Copy;
 	};
+	void RecordTextureOutput(ID3D12Resource *resource, UINT mip, bool cleared);
+	void RecordUavClear(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, UINT count);
 	void RecordTextureWrite(const TextureWrite &write);
 	std::vector<TextureWrite> mDHashWrites;
 

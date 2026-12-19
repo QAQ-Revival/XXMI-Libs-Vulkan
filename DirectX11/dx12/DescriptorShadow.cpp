@@ -1,14 +1,15 @@
 #include "DescriptorShadow.h"
 
 #include "ResourceTracker.h"
+#include <cmath>
 
-static void write_slot(D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT8 kind, ID3D12Resource *resource,
+static Dx12DescriptorSlot *write_slot(D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT8 kind, ID3D12Resource *resource,
 		DXGI_FORMAT format, UINT dimension, UINT64 offset, UINT size)
 {
 	Dx12DescriptorSlot *slot = Dx12SlotsFromCpuHandle(dest, 1);
 
 	if (!slot)
-		return;
+		return nullptr;
 
 	slot->resource = resource;
 	slot->offset = offset;
@@ -16,6 +17,7 @@ static void write_slot(D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT8 kind, ID3D12Resou
 	slot->format = (UINT16)format;
 	slot->kind = kind;
 	slot->dimension = (UINT8)dimension;
+	return slot;
 }
 
 void Dx12ShadowConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
@@ -44,14 +46,15 @@ void Dx12ShadowShaderResourceView(ID3D12Resource *resource, const D3D12_SHADER_R
 	    || desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY))
 		Dx12MarkCubeTexture(resource);
 
-	write_slot(dest, DX12_VIEW_SRV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+	auto *slot = write_slot(dest, DX12_VIEW_SRV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
 		desc ? desc->ViewDimension : 0, offset, size);
-	if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
-		if (auto *slot = Dx12SlotsFromCpuHandle(dest, 1)) {
-			slot->texture.first_mip = desc->Texture2D.MostDetailedMip;
-			slot->texture.component_mapping = desc->Texture2D.PlaneSlice || desc->Texture2D.ResourceMinLODClamp != 0
-				? 0 : desc->Shader4ComponentMapping;
-		}
+	if (slot && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+		const auto &view = desc->Texture2D;
+		slot->texture.first_mip = UINT16(view.MostDetailedMip);
+		if (view.ResourceMinLODClamp != 0)
+			slot->texture.min_mip = view.ResourceMinLODClamp > 0 && view.ResourceMinLODClamp < D3D12_REQ_MIP_LEVELS
+				? UINT16(std::ceil(view.ResourceMinLODClamp)) : D3D12_REQ_MIP_LEVELS;
+		slot->texture.component_mapping = view.PlaneSlice ? 0 : desc->Shader4ComponentMapping;
 	}
 }
 
@@ -65,20 +68,50 @@ void Dx12ShadowUnorderedAccessView(ID3D12Resource *resource, const D3D12_UNORDER
 		size = desc->Buffer.NumElements;
 	}
 
-	write_slot(dest, DX12_VIEW_UAV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+	auto *slot = write_slot(dest, DX12_VIEW_UAV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
 		desc ? desc->ViewDimension : 0, offset, size);
+	if (slot && desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
+		slot->target = {UINT16(desc->Texture2D.MipSlice), 0, 1, UINT16(desc->Texture2D.PlaneSlice)};
 }
 
 void Dx12ShadowRenderTargetView(ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
-	write_slot(dest, DX12_VIEW_RTV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+	auto *slot = write_slot(dest, DX12_VIEW_RTV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
 		desc ? desc->ViewDimension : 0, 0, 0);
+	if (!slot || !desc)
+		return;
+	switch (desc->ViewDimension) {
+	case D3D12_RTV_DIMENSION_TEXTURE2D:
+		slot->target = { (UINT16)desc->Texture2D.MipSlice, 0, 1, (UINT16)desc->Texture2D.PlaneSlice };
+		break;
+	case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
+		slot->target = { (UINT16)desc->Texture2DArray.MipSlice, (UINT16)desc->Texture2DArray.FirstArraySlice,
+			(UINT16)desc->Texture2DArray.ArraySize, (UINT16)desc->Texture2DArray.PlaneSlice };
+		break;
+	case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
+		slot->target = { 0, (UINT16)desc->Texture2DMSArray.FirstArraySlice, (UINT16)desc->Texture2DMSArray.ArraySize, 0 };
+		break;
+	}
 }
 
 void Dx12ShadowDepthStencilView(ID3D12Resource *resource, const D3D12_DEPTH_STENCIL_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)
 {
-	write_slot(dest, DX12_VIEW_DSV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
-		desc ? desc->ViewDimension : 0, 0, 0);
+	auto *slot = write_slot(dest, DX12_VIEW_DSV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+		desc ? desc->ViewDimension : 0, 0, desc ? desc->Flags : 0);
+	if (!slot || !desc)
+		return;
+	switch (desc->ViewDimension) {
+	case D3D12_DSV_DIMENSION_TEXTURE2D:
+		slot->target = { (UINT16)desc->Texture2D.MipSlice, 0, 1, 0 };
+		break;
+	case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
+		slot->target = { (UINT16)desc->Texture2DArray.MipSlice, (UINT16)desc->Texture2DArray.FirstArraySlice,
+			(UINT16)desc->Texture2DArray.ArraySize, 0 };
+		break;
+	case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
+		slot->target = { 0, (UINT16)desc->Texture2DMSArray.FirstArraySlice, (UINT16)desc->Texture2DMSArray.ArraySize, 0 };
+		break;
+	}
 }
 
 static void copy_slots(D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src, UINT count)

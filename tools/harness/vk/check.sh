@@ -1,9 +1,11 @@
 #!/bin/bash
-# check.sh [tests] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [d3d11] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
+# check.sh [tests] [game-targets] [blend] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [d3d11] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   game-targets  condition the mesh override on the active framebuffer
+#   blend  check custom blend factors, game state restoration and patched shaders
 #   material a displaced texture is classified, replaced and restored across command lists
 #   rounding the conditional triangle must match test_plain only when the
 #          final frame switches to upward rounding with unchanged draw inputs.
@@ -67,7 +69,7 @@
 #          times, and with Reflex markers): $frames and FRAME_NUMBER have to
 #          go up once per frame of the game, and the last picture has to be
 #          that of a run without generated presents
-#   native-draw  vertex-less draws into mod render targets, compared with D3D12
+#   native-draw  mod render targets and repeated UAV-only draws on both backends
 #   native resource creation, copies, clears and staging reads in [Constants],
 #          checked against the expected values on both shim backends
 #   video  filter_leak with its texture a type = Video one (../video/case/frames.mp4,
@@ -148,6 +150,27 @@ run_tests() {
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
 	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+run_game_targets() {
+	local plain=../case/tests/test_plain.ini want got original missing queried
+	cp "$plain" Mods/test.ini || return 1
+	want=$(picture --pool)
+	original=$(picture --pool --nodll)
+	sed 's/^if \$enable_mods$/if dll_game_targets \&\& !dll_game_texture_copy \&\& o0 !== null \&\& o0->Width > 0 \&\& o1 === null/' "$plain" >Mods/test.ini || return 1
+	got=$(picture --pool)
+	queried=$(picture --pool --occlusion)
+	sed 's/^if \$enable_mods$/if o0 === null/' "$plain" >Mods/test.ini || return 1
+	missing=$(picture --pool)
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	if [ "$got" = "$want" ] && [ "$queried" = "$want" ] && [ "$missing" = "$original" ] && [ "$want" != "$original" ] &&
+		echo "$got" | grep -q "^middle.*checksum.*exit 0$" &&
+		echo "$missing" | grep -q "^middle.*checksum.*exit 0$"; then
+		echo "same  game-targets: $got"
+	else
+		echo "DIFF  game-targets: populated [$got] during query [$queried] expected [$want], missing [$missing] expected [$original]"
+		return 1
+	fi
 }
 
 run_material() {
@@ -496,13 +519,19 @@ run_queues() {
 }
 
 run_native() {
-	local fixture=${1:-resources} group=resource-check backend dir
+	local fixture=${1:-resources} group=resource-check backend dir got
 	[ "$fixture" = draw ] && group=draw-check
 	for backend in d3d12 native; do
 		dir="$here/run/$group/$backend"
 		bash "$here/setup.sh" "run/$group/$backend" "$here/run/d3d11.dll" Rendering.vk_backend="$backend" Logging.log_level=debug || return 1
-		cp "$here/case/tests/native_$fixture.ini" "$dir/Mods/test.ini" || return 1
 		if [ "$fixture" = draw ]; then
+			cp "$here/case/tests/test_crossib.ini" "$dir/Mods/test.ini" || return 1
+			got=$(cd "$dir" && picture --pool --extra-target)
+			if [[ "$got" != *"exit 0" ]] || ! grep -Eqf "$here/case/tests/test_crossib.want" <<<"$got"; then
+				echo "DIFF crossib $backend: $got"
+				return 1
+			fi
+			echo "same crossib $backend: $got"
 			cp "$here"/case/tests/native_draw_*.hlsl "$dir/Mods/" || return 1
 		else
 			cp "$here/case/tests/native_read.hlsl" "$dir/Mods/" || return 1
@@ -529,6 +558,7 @@ pixels = rgba[128:128 + height * pitch]
 texture.write_bytes(rgba[:128] + bytes(len(pixels)) + rgba[128 + len(pixels):])
 PY
 		fi
+		cp "$here/case/tests/native_$fixture.ini" "$dir/Mods/test.ini" || return 1
 		: > "$dir/d3d11_log.txt" || return 1
 		(cd "$dir" && timeout 115 ./harness.exe --pool --frames 2 --min-seconds 0) || return 1
 		python - "$dir/d3d11_log.txt" "$backend" "$dir/values.txt" "$fixture" <<'PY' || return 1
@@ -685,9 +715,11 @@ PY
 	done
 }
 
-for what in ${@:-tests material rounding postdraw fg upload lowmip filter d3d11 bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
+for what in ${@:-tests game-targets blend material rounding postdraw fg upload lowmip filter d3d11 bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
+	game-targets) run_game_targets || ok=0 ;;
+	blend) python -I ../check_blend.py || ok=0 ;;
 	material) run_material || ok=0 ;;
 	rounding) run_rounding || ok=0 ;;
 	postdraw) run_postdraw ;;

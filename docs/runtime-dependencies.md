@@ -35,45 +35,12 @@ Without one of them only its feature is missing, and the log says so.
 * A release without `runtime-dependencies.json`, or with a `schema` above the one the launcher knows, is taken to need `dxcompiler.dll` and `dxil.dll`, as releases did before the manifest.
 * A file a later release no longer lists is removed when that release is installed.
 
-### Optional material profiles for launchers
+### Mod dependencies
 
-Look for the separate `material-profiles.json` asset in the **same release**
-as the runtime. Profiles are INI data and are independent of the DLL list in
-`runtime-dependencies.json`. Older releases may have no profile manifest.
-For manual installation see [RabbitFX material profiles](INSTALLATION.md#rabbitfx-material-profiles).
-
-| Schema 1 field | Meaning |
-| --- | --- |
-| `schema` | Integer `1` |
-| `dllSha256` | SHA-256 of the exact release `d3d11.dll` |
-| `profiles[]` | One entry per supported importer |
-| `profiles[].importer` | Uppercase importer ID such as `EFMI` |
-| `profiles[].asset` | Release asset name `NativeMaterials-<importer>.zip` |
-| `profiles[].size`, `profiles[].sha256` | Byte count and SHA-256 of the complete ZIP |
-| `profiles[].files[]` | Each file has a relative `path`, uncompressed byte `size` and `sha256` |
-
-Digests are lowercase hexadecimal over the file bytes. Paths use forward slashes.
-The DLL reads the INIs through its ordinary include mechanism. It does not
-require the manifest on disk. A launcher can use the following installation sequence.
-
-1. Verify the release tag, manifest, ZIP and DLL against the same build
-   provenance. Require the DLL digest to match `dllSha256` before managing
-   files automatically. Skip automatic profile installation on an absent or
-   unsupported schema, unknown importer or custom DLL mismatch.
-2. Select exactly one entry for the importer. Verify the asset name, size
-   and digest before unpacking. Require exactly the listed files, with no
-   duplicates, links or extra entries. Schema 1 uses only
-   `NativeMaterials/{RabbitFXProfiles,TexturePolicy,<importer>}.ini`.
-   Check each file's size and digest before installation. Preserve the UTF-8
-   bytes when writing the files.
-3. Stage outside enabled INI folders. Install the directory under `Mods`
-   or under a managed root such as `Core` with
-   `include_recursive = Core\NativeMaterials` in `[Include]`. Use only one
-   location. Check for existing manual installations and leave user modifications
-   intact. Track ownership and hashes of managed files separately.
-4. Switch the complete set with the runtime while the game is closed. Retain
-   the previous set for rollback and remove only unchanged launcher-owned files
-   on uninstall. Reloading INIs alone is supported through F10.
+Install the runtime from the matching release. The launcher can skip
+material profile discovery and extraction. When upgrading, preserve
+user-installed mods and restore any original DX11 providers that were
+disabled for the old profile. See [the migration steps](INSTALLATION.md#dx11-mods-on-dx12-and-vulkan).
 
 ## Releasing
 
@@ -94,27 +61,17 @@ If a run fails or leaves a tag without its draft or required assets, re-run the 
 
 If `master` moves while a release is waiting to be planned or tagged, start a new **Release** run from `master`. A retry for a tag that was already created uses its original commit.
 
-Each annotated release tag records the ZIP assets selected from the latest published release when the tag was created. Uploads and draft checks use that tag's list. If a source asset is deleted before it reaches the draft, a retry reports the failed download for the recorded asset.
-
-The `NativeMaterials-*.zip` names are reserved. The build runs
-`python tools/package_materials.py release` after staging the DLL. It regenerates
-these archives and `material-profiles.json` from the tagged source before
-attestation. After each upload, the workflow compares the size and SHA-256
-of every uploaded asset with the staged file. For pending drafts with
-`tools/material-importers.json` in the tagged source, release planning
-checks the downloaded manifest against the tag's importer list and the
-uploaded DLL and profile ZIP digests. A mismatch blocks the next release.
-Other ZIP assets continue to follow the recorded carry-over list.
+The workflow uploads only the runtime files listed above. It does not copy ZIP archives from previous releases. Install [shader providers as ordinary mods](INSTALLATION.md#dx11-mods-on-dx12-and-vulkan).
 
 The `release.yml` workflow signs from `master` and attests the tag name through the `xxmi-release-tag` subject. Deploy a Nahida Desktop version that verifies this provenance before publishing the first release built by `release.yml`. The **Release workflow dispatch only** Actions policy for the old workflow also blocks `push` runs when a tag points to a historical commit with the old trigger.
 
 ### Resetting an unfinished release
 
-GitHub Actions allows reruns for [30 days after the initial run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs). Use this procedure when that window has closed or an unfinished tag has no recorded ZIP list.
+GitHub Actions allows reruns for [30 days after the initial run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs). Use this procedure when that window has closed.
 
 1. In **Releases**, confirm the version has either a draft or no release, and in **Actions**, confirm there is no active run for that release. If the release was published, keep its tag and use the next release for any changes.
 2. Check for higher release version tags. If any exist, compare the later drafts or published releases and their release notes with the changes intended for the unfinished version. Resolve any omissions through a later draft or a follow-up release before deciding whether to remove the older tag. Continue with the reset below only when there are no later release tags.
 3. Record the tag, its commit SHA and its annotation. Save any draft notes or assets you need. Delete the draft in **Releases** if it exists, then [delete only the unpublished tag](https://docs.github.com/en/get-started/using-git/pushing-commits-to-a-remote-repository#deleting-a-remote-branch-or-tag) from the fork. For example, if `origin` points to this fork and the unfinished tag is `v2.1.1`, run `git push origin --delete refs/tags/v2.1.1`.
-4. Start **Release** from `master`. The workflow recalculates the version and notes from the current history and records the ZIP assets for the new tag. Check the new draft before publishing it.
+4. Start **Release** from `master`. The workflow recalculates the version and notes from the current history. Check the new draft before publishing it.
 
 A new library goes into `Dependencies` and into the manifest in the same commit as the code that loads it.

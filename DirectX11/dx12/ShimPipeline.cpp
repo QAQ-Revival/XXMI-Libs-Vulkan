@@ -415,6 +415,8 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 		return Dx12ShimNullSrv(shader->srv_dimension[slot], 0, handle);
 
 	ShimView *view = ShimViewOf(srv);
+	if (view && view->incomplete())
+		return false;
 	if (game && view && view->resource->foreign && view->resource->skin_va) {
 		UINT64 bytes;
 		ID3D12Resource *source = Dx12ScopeSkinSource(view->resource->skin_va, &bytes);
@@ -437,7 +439,24 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 			return false;
 	}
 	const auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-	if (game && view && !game->TransitionView(view, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+	if (game && view && view->resource->foreign) {
+		auto *texture = static_cast<ShimShaderResourceView*>(srv);
+		const auto &desc = texture->mDesc;
+		if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Texture2D.MostDetailedMip || texture->dhash_min_mip ||
+		    !texture->dhash_component_mapping || view->resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+			return false;
+		auto *native = game->TransitionGameTexture(view->resource11, state);
+		if (!native)
+			return false;
+		D3D12_SHADER_RESOURCE_VIEW_DESC read = {};
+		read.Format = desc.Format;
+		read.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		read.Texture2D.MipLevels = 1;
+		read.Shader4ComponentMapping = texture->dhash_component_mapping;
+		dx12_shim->device->CreateShaderResourceView(native, &read, handle);
+		return true;
+	}
+	if (game && view && !game->TransitionView(view, state))
 		return false;
 	if (!view || (!game && !Dx12ShimTransitionView(view, state))) {
 		// Not one to try again for, so whatever reads it goes on with
@@ -488,7 +507,7 @@ static const ShimShader* uav_shader(const ShimShader *const *shaders, UINT slot)
 // they refer to on the way. A pending write or failed rename leaves the draw
 // or dispatch for later, since a null view would give different results.
 static bool bind_tables(const ShimState *state, const RootKey *key, const ShimShader *const *shaders,
-		UINT64 uav_used, bool compute, Dx12GameListResources *game = nullptr)
+		UINT64 uav_used, bool compute, Dx12GameListResources *game, const ShimView *overwrite = nullptr)
 {
 	ID3D12GraphicsCommandList *list = game ? game->list->mOrig : Dx12ShimList();
 	ID3D11UnorderedAccessView *const *uavs = compute ? state->cs_uavs : state->om_uavs;
@@ -509,10 +528,10 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 	});
 
 	if (game) {
-		if (views && !Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+		if (views && !Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 				views, &cpu, &gpu, &game_heaps[game_heap_count++]))
 			return false;
-		if (sampler_count && !Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+		if (sampler_count && !Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 				sampler_count, &sampler_cpu, &sampler_gpu, &game_heaps[game_heap_count++]))
 			return false;
 	} else {
@@ -528,11 +547,21 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 		ShimView *view = ShimViewOf(uavs[uav_slot]);
 		if (!view)
 			continue;
+		if (view != overwrite && view->incomplete())
+			return false;
+		if (view == overwrite && view->resource->desc.MipLevels == 1 && view->resource->desc.DepthOrArraySize == 1) {
+			auto *resource = view->resource;
+			if (!(game ? game->Transition(resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)
+			           : Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)))
+				return false;
+			uav_views[uav_slot] = view;
+			continue;
+		}
 		bool retry = false;
 		if (game ? game->TransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 		         : Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, UINT_MAX, &retry))
 			uav_views[uav_slot] = view;
-		else if (game || retry)
+		else if (game || retry || view == overwrite)
 			return false;
 	}
 
@@ -549,6 +578,9 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 			if (game) {
 				dx12_shim->device->CopyDescriptors(1, &sampler_cpu, &registers, registers, samplers, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 				tables[count] = sampler_gpu;
+				const auto bytes = registers * dx12_shim->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+				sampler_cpu.ptr += bytes;
+				sampler_gpu.ptr += bytes;
 			} else {
 				tables[count] = Dx12ShimSamplerTable(samplers, registers);
 			}
@@ -697,7 +729,7 @@ static void copy_depth_stencil(D3D11_DEPTH_STENCIL_DESC *dst, const D3D11_DEPTH_
 	dst->BackFace = src->BackFace;
 }
 
-static D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type(D3D11_PRIMITIVE_TOPOLOGY topology)
+D3D12_PRIMITIVE_TOPOLOGY_TYPE Dx12ShimTopologyType(D3D11_PRIMITIVE_TOPOLOGY topology)
 {
 	switch (topology) {
 	case D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED:
@@ -718,10 +750,13 @@ static D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type(D3D11_PRIMITIVE_TOPOLOGY topo
 	return D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
 }
 
-static bool is_strip(D3D11_PRIMITIVE_TOPOLOGY topology)
+D3D12_INDEX_BUFFER_STRIP_CUT_VALUE Dx12ShimStripCut(D3D11_PRIMITIVE_TOPOLOGY topology, DXGI_FORMAT format)
 {
-	return topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
-	    || topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ || topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+	if (topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP || topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+	    || topology == D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ || topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ)
+		return format == DXGI_FORMAT_R16_UINT
+			? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+	return D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
 }
 
 static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineKey *key,
@@ -766,15 +801,7 @@ static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineK
 	}
 	desc.SampleMask = key->sample_mask;
 
-	desc.RasterizerState.FillMode = (D3D12_FILL_MODE)key->rasterizer.FillMode;
-	desc.RasterizerState.CullMode = (D3D12_CULL_MODE)key->rasterizer.CullMode;
-	desc.RasterizerState.FrontCounterClockwise = key->rasterizer.FrontCounterClockwise;
-	desc.RasterizerState.DepthBias = key->rasterizer.DepthBias;
-	desc.RasterizerState.DepthBiasClamp = key->rasterizer.DepthBiasClamp;
-	desc.RasterizerState.SlopeScaledDepthBias = key->rasterizer.SlopeScaledDepthBias;
-	desc.RasterizerState.DepthClipEnable = key->rasterizer.DepthClipEnable;
-	desc.RasterizerState.MultisampleEnable = key->rasterizer.MultisampleEnable;
-	desc.RasterizerState.AntialiasedLineEnable = key->rasterizer.AntialiasedLineEnable;
+	desc.RasterizerState = Dx12ShimRasterizer(key->rasterizer);
 
 	desc.DepthStencilState.DepthEnable = key->depth_stencil.DepthEnable;
 	desc.DepthStencilState.DepthWriteMask = (D3D12_DEPTH_WRITE_MASK)key->depth_stencil.DepthWriteMask;
@@ -814,16 +841,38 @@ static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineK
 	return pipeline;
 }
 
-bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
+D3D12_RASTERIZER_DESC Dx12ShimRasterizer(const D3D11_RASTERIZER_DESC &state)
+{
+	return { (D3D12_FILL_MODE)state.FillMode, (D3D12_CULL_MODE)state.CullMode, state.FrontCounterClockwise,
+		state.DepthBias, state.DepthBiasClamp, state.SlopeScaledDepthBias, state.DepthClipEnable,
+		state.MultisampleEnable, state.AntialiasedLineEnable, 0, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF };
+}
+
+void Dx12ShimSetViewports(ID3D12GraphicsCommandList *list, const ShimState &state, const Dx12CmdState *game)
+{
+	const UINT count = state.viewport_count ? state.viewport_count : game->viewport_count;
+	list->RSSetViewports(count, state.viewport_count ? (const D3D12_VIEWPORT*)state.viewports : game->viewports);
+	const bool clip = state.rasterizer ? static_cast<ShimRasterizerState*>(state.rasterizer)->mDesc.ScissorEnable : game != nullptr;
+	D3D12_RECT scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+	for (UINT i = 0; i < count; i++) {
+		if (!clip)
+			scissors[i] = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
+		else if (state.scissor_count)
+			scissors[i] = i < state.scissor_count ? state.scissors[i] : D3D12_RECT{ 0, 0, 0, 1 };
+		else
+			scissors[i] = game && i < game->scissor_count ? game->scissors[i] : D3D12_RECT{ 0, 0, 0, 1 };
+	}
+	list->RSSetScissorRects(count, scissors);
+}
+
+bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResources *game)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_PREPARE_DRAW);
 	static bool no_vs, no_topology, no_viewport, no_target, no_ib;
-	static const D3D12_RECT no_scissor = { 0, 0, D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MAX };
 	ID3D12GraphicsCommandList *list;
 	const ShimShader *shaders[DX12_STAGE_COUNT];
 	D3D12_CPU_DESCRIPTOR_HANDLE rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
 	D3D12_VERTEX_BUFFER_VIEW vbs[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
-	D3D12_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 	D3D12_INDEX_BUFFER_VIEW ib = {};
 	ID3D12RootSignature *signature;
 	ID3D12PipelineState *pipeline;
@@ -842,7 +891,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		log_once(&no_topology, "A mod draws without a primitive topology. Dropped.");
 		return false;
 	}
-	if (!state->viewport_count) {
+	if (!state->viewport_count && (!game || !game->list->mState.viewport_count)) {
 		log_once(&no_viewport, "A mod draws without a viewport, which needs the draw of the game it belongs to. Dropped.");
 		return false;
 	}
@@ -859,8 +908,9 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		rtvs[i] = null_rtv;
 		if (!view)
 			continue;
-		// A back buffer the game has released since
-		if (!view->resource->resource)
+		if (view->incomplete() && (Dx12DrawColorWrites(*state, false) & (1u << i)))
+			return false;
+		if (!view->resource->resource && !(game && view->resource->foreign))
 			return false;
 		rtvs[i] = view->handle;
 		key.rtv_formats[i] = view->format;
@@ -868,7 +918,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		key.samples = view->resource->desc.SampleDesc;
 	}
 	if (dsv) {
-		if (!dsv->resource->resource)
+		if (!dsv->resource->resource && !(game && dsv->resource->foreign))
 			return false;
 		key.dsv_format = dsv->format;
 		key.samples = dsv->resource->desc.SampleDesc;
@@ -892,6 +942,8 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		key.depth_stencil.DepthEnable = FALSE;
 		key.depth_stencil.StencilEnable = FALSE;
 	} else {
+		if (dsv->incomplete(Dx12DrawDepthStencilAccess(*state, false).tests))
+			return false;
 		if (dsv->read_only_planes & D3D11_DSV_READ_ONLY_DEPTH)
 			key.depth_stencil.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
 		if (dsv->read_only_planes & D3D11_DSV_READ_ONLY_STENCIL)
@@ -899,11 +951,8 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 	}
 	// The members D3D12 does not have in its pipeline description
 	key.rasterizer.ScissorEnable = FALSE;
-	key.topology = topology_type(state->topology);
-	if (is_strip(state->topology)) {
-		key.strip_cut = state->ib_format == DXGI_FORMAT_R16_UINT
-			? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
-	}
+	key.topology = Dx12ShimTopologyType(state->topology);
+	key.strip_cut = Dx12ShimStripCut(state->topology, state->ib_format);
 
 	{
 		Profiling::Spike::SelfTime pipeline_time(Profiling::Spike::CL_PREPARE_DRAW_PIPELINE);
@@ -917,8 +966,12 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		Profiling::Spike::SelfTime resources_time(Profiling::Spike::CL_PREPARE_DRAW_RESOURCES);
 		// Everything up to here was able to bail out without leaving half a
 		// draw on the list
+		auto address = [&](ID3D11Buffer *source, D3D12_RESOURCE_STATES usage) {
+			UINT size;
+			return game ? Dx12ShimGameBufferAddress(source, game->list, &size) : Dx12ShimBufferAddress(source, usage);
+		};
 		if (indexed) {
-			if (!state->ib || !(ib.BufferLocation = Dx12ShimBufferAddress(state->ib, D3D12_RESOURCE_STATE_INDEX_BUFFER))) {
+			if (!state->ib || !(ib.BufferLocation = address(state->ib, D3D12_RESOURCE_STATE_INDEX_BUFFER))) {
 				log_once(&no_ib, "A mod draws indexed without an index buffer of its own, which needs the draw of the game it belongs to. Dropped.");
 				return false;
 			}
@@ -936,7 +989,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 			ShimGetResourceDesc(state->vbs[i], &buffer);
 			if (state->vb_offsets[i] >= buffer.byte_width)
 				continue;
-			vbs[i].BufferLocation = Dx12ShimBufferAddress(state->vbs[i], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			vbs[i].BufferLocation = address(state->vbs[i], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			if (!vbs[i].BufferLocation && (ShimNotReady(ShimResourceOf(state->vbs[i])) || ShimResourceOf(state->vbs[i])->upload_pending))
 				return false;
 			if (!vbs[i].BufferLocation)
@@ -948,38 +1001,37 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		}
 
 		for (i = 0; i < key.rtv_count; i++) {
-			if (state->rtvs[i] && !Dx12ShimTransitionView(ShimViewOf(state->rtvs[i]), D3D12_RESOURCE_STATE_RENDER_TARGET))
+			auto *target = ShimViewOf(state->rtvs[i]);
+			if (!target)
+				continue;
+			if (!(game ? game->TransitionView(target, D3D12_RESOURCE_STATE_RENDER_TARGET)
+			           : Dx12ShimTransitionView(target, D3D12_RESOURCE_STATE_RENDER_TARGET)))
 				return false;
 		}
-		if (dsv && !Dx12ShimTransitionDepthStencil(dsv))
+		if (dsv && !(game ? !dsv->read_only_planes && game->TransitionView(dsv, D3D12_RESOURCE_STATE_DEPTH_WRITE)
+		                 : Dx12ShimTransitionDepthStencil(dsv)))
 			return false;
 	}
 
-	list = Dx12ShimList();
+	list = game ? game->list->mOrig : Dx12ShimList();
+	if (game)
+		Dx12ShimPin(game->list, signature);
 	list->SetGraphicsRootSignature(signature);
 	{
 		Profiling::Spike::SelfTime tables_time(Profiling::Spike::CL_PREPARE_DRAW_TABLES);
-		if (!bind_tables(state, &root, shaders, uav_used, false))
+		if (!bind_tables(state, &root, shaders, uav_used, false, game))
 			return false;
 	}
-	Dx12ShimSetPipelineState(pipeline);
+	if (game) {
+		Dx12ShimPin(game->list, pipeline);
+		list->SetPipelineState(pipeline);
+	} else
+		Dx12ShimSetPipelineState(pipeline);
 
 	list->OMSetRenderTargets(key.rtv_count, rtvs, FALSE, dsv ? &dsv->handle : NULL);
 	list->OMSetBlendFactor(state->blend_factor);
 	list->OMSetStencilRef(state->stencil_ref);
-	// D3D12_VIEWPORT is the same struct as D3D11_VIEWPORT
-	list->RSSetViewports(state->viewport_count, (const D3D12_VIEWPORT*)state->viewports);
-	if (state->rasterizer && static_cast<ShimRasterizerState*>(state->rasterizer)->mDesc.ScissorEnable) {
-		// D3D11 clips everything away for a viewport without a
-		// rectangle. An all-zero rectangle can still cover a fullscreen quad
-		// on NVIDIA. A zero width with nonzero height clips it away.
-		for (i = 0; i < state->viewport_count; i++)
-			scissors[i] = i < state->scissor_count ? state->scissors[i] : D3D12_RECT{0, 0, 0, 1};
-	} else {
-		for (i = 0; i < state->viewport_count; i++)
-			scissors[i] = no_scissor;
-	}
-	list->RSSetScissorRects(state->viewport_count, scissors);
+	Dx12ShimSetViewports(list, *state, game ? &game->list->mState : nullptr);
 
 	// The values of D3D11_PRIMITIVE_TOPOLOGY are those of D3D12's
 	list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)state->topology);
@@ -1171,7 +1223,7 @@ static void note_made(const ShimShader *shader, ID3D12RootSignature *signature, 
 	entry.made = true;
 }
 
-bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game)
+bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game, const ShimView *overwrite)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_PREPARE_DISPATCH);
 	const ShimShader *shader = ShimShaderOf(state->stages[DX12_STAGE_CS].shader);
@@ -1215,7 +1267,7 @@ bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game
 	}
 	const ShimShader *shaders[DX12_STAGE_COUNT] = {};
 	shaders[DX12_STAGE_CS] = shader;
-	if (!bind_tables(state, &entry.root, shaders, shader->uav_used, true, game))
+	if (!bind_tables(state, &entry.root, shaders, shader->uav_used, true, game, overwrite))
 		return false;
 	if (game) {
 		Dx12ShimPin(game->list, entry.pipeline);

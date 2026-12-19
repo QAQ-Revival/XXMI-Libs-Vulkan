@@ -36,16 +36,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveSubresource(ID3D12Resourc
 	mOrig->ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
-{
-	mOrig->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet, const void *pSrcData, UINT DestOffsetIn32BitValues)
-{
-	mOrig->SetGraphicsRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SOSetTargets(UINT StartSlot, UINT NumViews, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *pViews)
 {
 	mOrig->SOSetTargets(StartSlot, NumViews, pViews);
@@ -54,26 +44,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SOSetTargets(UINT StartSlot, UIN
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, D3D12_CLEAR_FLAGS ClearFlags, FLOAT Depth, UINT8 Stencil, UINT NumRects, const D3D12_RECT *pRects)
 {
 	mOrig->ClearDepthStencilView(Dx12OrigCpuHandle(DepthStencilView), ClearFlags, Depth, Stencil, NumRects, pRects);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const FLOAT ColorRGBA[ 4 ], UINT NumRects, const D3D12_RECT *pRects)
-{
-	mOrig->ClearRenderTargetView(Dx12OrigCpuHandle(RenderTargetView), ColorRGBA, NumRects, pRects);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource *pResource, const UINT Values[ 4 ], UINT NumRects, const D3D12_RECT *pRects)
-{
-	mOrig->ClearUnorderedAccessViewUint(ViewGPUHandleInCurrentHeap, Dx12OrigCpuHandle(ViewCPUHandle), pResource, Values, NumRects, pRects);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE ViewGPUHandleInCurrentHeap, D3D12_CPU_DESCRIPTOR_HANDLE ViewCPUHandle, ID3D12Resource *pResource, const FLOAT Values[ 4 ], UINT NumRects, const D3D12_RECT *pRects)
-{
-	mOrig->ClearUnorderedAccessViewFloat(ViewGPUHandleInCurrentHeap, Dx12OrigCpuHandle(ViewCPUHandle), pResource, Values, NumRects, pRects);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion)
-{
-	mOrig->DiscardResource(pResource, pRegion);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginQuery(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index)

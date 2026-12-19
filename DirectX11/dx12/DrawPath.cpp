@@ -1,5 +1,6 @@
 #include "DrawPath.h"
 #include "../ShaderStats.h"
+#include "../RenderTrace.h"
 
 #include <d3dcompiler.h>
 #include <immintrin.h>
@@ -24,6 +25,7 @@
 #include "DxilPatch.h"
 #include "FrameDump.h"
 #include "HashDump.h"
+#include "PresentPass.h"
 #include "ReadbackRing.h"
 #include "ShimContext.h"
 #include "ShimDevice.h"
@@ -85,7 +87,7 @@ static UINT64 ticks()
 // -----------------------------------------------------------------------------
 // Which draws to look at
 
-// The hashes of the [ShaderOverride] sections, for the threads recording to
+// The hashes of overrides and patched shaders, for the threads recording to
 // look up without the lock of Bridge.h. Replaced as a whole when the
 // configuration changes, which waits for whoever is looking at the old one.
 typedef std::unordered_set<UINT64> HashSet;
@@ -176,12 +178,14 @@ struct Published {
 	ID3D11Resource *resource;
 	ID3D11ShaderResourceView *srv;
 	ID3D11UnorderedAccessView *uav;
+	Microsoft::WRL::ComPtr<ID3D11View> target;
 
 	// What the object and its hash were made from, to notice when the
 	// address has passed on to something else
 	D3D12_RESOURCE_DESC desc;
 	UINT64 bytes;
 	bool has_data_hash;
+	bool default_target;
 	uint32_t data_hash;
 	// Textures: see Dx12ResourceInfo
 	bool hash_pending;
@@ -254,6 +258,7 @@ static void release_standin(Published *entry)
 static void release_published(Published *entry)
 {
 	release_standin(entry);
+	entry->target.Reset();
 	if (entry->srv)
 		entry->srv->Release();
 	if (entry->uav)
@@ -1661,14 +1666,14 @@ static volatile LONG64* boring_constants_slot(Dx12ShaderStage stage, UINT slot, 
 	return &boring_constants[(((UINT64)bytes | (UINT64)slot << 32 | (UINT64)stage << 40) * 0x9e3779b97f4a7c15ull) >> 56];
 }
 
+static D3D11_BUFFER_DESC constant_buffer_desc(UINT bytes)
+{
+	return { (bytes + 15) & ~15u, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE };
+}
+
 static uint32_t constant_buffer_hash(UINT bytes)
 {
-	D3D11_BUFFER_DESC desc = {};
-
-	desc.ByteWidth = bytes;
-	desc.Usage = D3D11_USAGE_DYNAMIC;
-	desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-	desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+	const auto desc = constant_buffer_desc(bytes);
 	return crc32c_hw(0, &desc, sizeof(desc));
 }
 
@@ -1683,7 +1688,9 @@ static PublishedConstants* publish_constants(Dx12ShaderStage stage, UINT slot, U
 	if (!entry->buffer) {
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
 		desc.Width = bytes;
-		entry->buffer = static_cast<ShimBuffer*>(new_game_buffer(&desc, (bytes + 255) & ~255u, D3D11_BIND_CONSTANT_BUFFER));
+		const auto logical = constant_buffer_desc(bytes);
+		entry->buffer = static_cast<ShimBuffer*>(new_game_buffer(&desc, logical.ByteWidth, logical.BindFlags));
+		entry->buffer->mDesc = logical;
 	}
 
 	if (entry->config != config_generation) {
@@ -1714,7 +1721,7 @@ static uint32_t pick_constant_buffer_hash(UINT bytes)
 	if (G->mTextureOverrideMap.count(pooled))
 		return pooled;
 
-	hash = constant_buffer_hash((bytes + 15) & ~15u);
+	hash = constant_buffer_hash(bytes);
 	return G->mTextureOverrideMap.count(hash) ? hash : pooled;
 }
 
@@ -1758,6 +1765,7 @@ struct ChangedParameter {
 	UINT parameter;
 	D3D12_ROOT_PARAMETER_TYPE type;
 	// Tables: where the copy with the mod's descriptors is
+	UINT size;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu;
 	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
 };
@@ -1795,6 +1803,11 @@ struct SkinIndexDraw {
 struct Dx12DrawScope {
 	Dx12GraphicsCommandList *list;
 	bool compute;
+	struct Targets {
+		Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+		Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+	};
+	std::optional<Targets> targets;
 	bool confirm_skin;
 	bool skin_vb0_replaced;
 	bool skin_vb0_for_game;
@@ -1803,7 +1816,7 @@ struct Dx12DrawScope {
 	std::vector<SkinIndexDraw> deferred_skin_draws;
 	std::vector<SkinIndexDraw> submitted_skin_draws;
 	std::vector<SkinBindingSource> skin_draw_bindings;
-	enum class PostSkin { Inactive, Active, Failed } post_skin;
+	enum class GameList { Inactive, Active, Failed } game_list;
 	// Set for a dispatch that skins: compute as far as the list goes, a
 	// draw as far as the engine does
 	const SkinDispatch *skin;
@@ -2175,9 +2188,13 @@ ID3D11Buffer* Dx12ScopeIndexBuffer(DXGI_FORMAT *format)
 	return static_cast<ShimBuffer*>(entry->resource);
 }
 
+static UINT constant_buffer_bytes(const Dx12ShaderInfo *shader, UINT slot)
+{
+	return shader && slot < DX12_CB_SIZES ? shader->cb_bytes[slot] : 0;
+}
+
 ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot)
 {
-	const Dx12ShaderInfo *shader;
 	Dx12ResourceInfo info;
 	ID3D12Resource *resource;
 	Dx12DescriptorSlot view;
@@ -2189,14 +2206,13 @@ ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot)
 		return VkScopeConstantBuffer(stage, slot);
 	if (scope->compute != (stage == DX12_STAGE_CS))
 		return NULL;
-	shader = scope->pipeline->shaders[stage];
 	// The shader is what says how much of what is at the address is the
 	// buffer
-	if (!shader || slot >= DX12_CB_SIZES || !shader->cb_bytes[slot])
+	bytes = constant_buffer_bytes(scope->pipeline->shaders[stage], slot);
+	if (!bytes)
 		return NULL;
 	if (!scope->signature || !Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view) || !view.offset)
 		return NULL;
-	bytes = shader->cb_bytes[slot];
 
 	PublishedConstants *entry = publish_constants(stage, slot, bytes);
 	buffer = entry->buffer;
@@ -2206,7 +2222,7 @@ ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot)
 	// read, and on having been written already
 	buffer->r.foreign_va = 0;
 	if (Dx12FindBuffer(view.offset, &resource, &offset) && Dx12GetResourceInfo(resource, &info)
-	    && info.heap_type == D3D12_HEAP_TYPE_UPLOAD && info.desc.Width - offset >= buffer->mDesc.ByteWidth)
+	    && info.heap_type == D3D12_HEAP_TYPE_UPLOAD && info.desc.Width - offset >= ((buffer->mDesc.ByteWidth + 255) & ~255u))
 		buffer->r.foreign_va = view.offset;
 	return buffer;
 }
@@ -2257,9 +2273,16 @@ static Published* publish_register(Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE
 		return NULL;
 	// A root descriptor has an address for a resource, which says too
 	// little about it to be of use to a mod
-	if (!scope->signature || !Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, type, slot, view) || !view->resource)
+	const auto kind = type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? DX12_VIEW_UAV : DX12_VIEW_SRV;
+	if (!scope->signature || !Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, type, slot, view)
+	    || view->kind != kind || !view->resource)
 		return NULL;
 	return publish_resource(view->resource);
+}
+
+static bool srv_may_be_declared(const Dx12ShaderInfo *shader, UINT slot)
+{
+	return !shader || !shader->reflected || shader->unbounded_srv || slot >= 128 || (shader->srv[slot / 64] & (1ull << (slot % 64)));
 }
 
 static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12DescriptorSlot *view)
@@ -2269,7 +2292,7 @@ static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12Descri
 	// every shader it is used with. Past what this one declares the game
 	// need not have written anything, and what is there is left from
 	// other draws.
-	if (shader && shader->reflected && !shader->unbounded_srv && slot < 128 && !(shader->srv[slot / 64] & (1ull << (slot % 64))))
+	if (!srv_may_be_declared(shader, slot))
 		return NULL;
 
 	if (stage != DX12_STAGE_PS || slot >= SCOPE_PIXEL_SRVS)
@@ -2289,7 +2312,7 @@ static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12Descri
 	}
 	// A volatile descriptor can be rewritten while the scope is open.
 	const Dx12DescriptorSlot *descriptor = scope->pixel_srvs[slot];
-	if (!descriptor || descriptor->kind == DX12_VIEW_NONE || !descriptor->resource)
+	if (!descriptor || descriptor->kind != DX12_VIEW_SRV || !descriptor->resource)
 		return NULL;
 	*view = *descriptor;
 	return publish_resource(view->resource);
@@ -2358,7 +2381,7 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 	if (!view.dimension && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
 		view.format = entry->desc.Format;
 		view.dimension = entry->desc.DepthOrArraySize == 1 ? D3D12_SRV_DIMENSION_TEXTURE2D : D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-		view.texture = {0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+		view.texture = {0, 0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
 		view.size = entry->desc.MipLevels;
 	}
 
@@ -2370,6 +2393,7 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 	if (srv && (srv->mDesc.Format != (DXGI_FORMAT)view.format || srv->mDesc.ViewDimension != (D3D11_SRV_DIMENSION)view.dimension
 	    || (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D && (srv->mDesc.Texture2D.MostDetailedMip != view.texture.first_mip
 		|| srv->dhash_component_mapping != view.texture.component_mapping
+		|| srv->dhash_min_mip != view.texture.min_mip
 		|| srv->mDesc.Texture2D.MipLevels != view.size)))) {
 		entry->srv->Release();
 		entry->srv = NULL;
@@ -2382,6 +2406,7 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 		srv->mDesc.ViewDimension = (D3D11_SRV_DIMENSION)view.dimension;
 		if (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
 			srv->dhash_component_mapping = view.texture.component_mapping;
+			srv->dhash_min_mip = view.texture.min_mip;
 			srv->mDesc.Texture2D.MostDetailedMip = view.texture.first_mip;
 			srv->mDesc.Texture2D.MipLevels = view.size;
 		}
@@ -2391,16 +2416,119 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 	return entry->srv;
 }
 
-ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(UINT slot)
+template <class View, class Desc>
+static View *game_target(const Dx12DescriptorSlot &view, const Desc &desc, Microsoft::WRL::ComPtr<View> &cached)
 {
+	if (!view.resource || view.target.plane)
+		return nullptr;
+	auto *entry = publish_resource(view.resource);
+	Microsoft::WRL::ComPtr<ID3D11Resource> buffer;
+	if (!entry) {
+		buffer.Attach(Dx12ShimBackBuffer());
+		if (!buffer || ShimResourceOf(buffer.Get())->resource != view.resource)
+			return nullptr;
+	} else if (entry->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+		return nullptr;
+
+	auto *resource = entry ? entry->resource : buffer.Get();
+	constexpr bool color = std::is_same_v<View, ID3D11RenderTargetView>;
+	if (entry && entry->target && ShimViewOf(entry->target.Get())->kind == (color ? ShimView::RTV : ShimView::DSV)) {
+		auto *target = static_cast<View*>(entry->target.Get());
+		Desc previous;
+		if (view.dimension)
+			target->GetDesc(&previous);
+		if (view.dimension ? !memcmp(&desc, &previous, sizeof(desc)) : entry->default_target) {
+			cached = target;
+			return cached.Get();
+		}
+	}
+	if constexpr (color)
+		dx12_shim->shim_device->CreateRenderTargetView(resource, view.dimension ? &desc : nullptr, &cached);
+	else
+		dx12_shim->shim_device->CreateDepthStencilView(resource, view.dimension ? &desc : nullptr, &cached);
+	if (entry) {
+		if (cached) {
+			auto *target = ShimViewOf(cached.Get());
+			if constexpr (color)
+				dx12_shim->device->CreateRenderTargetView(view.resource, &target->desc12.rtv, target->handle);
+			else
+				dx12_shim->device->CreateDepthStencilView(view.resource, &target->desc12.dsv, target->handle);
+		}
+		entry->target = cached;
+		entry->default_target = !view.dimension;
+	}
+	return cached.Get();
+}
+
+ID3D11RenderTargetView* Dx12ScopeRenderTarget(UINT slot)
+{
+	if (!scope)
+		return VkScopeRenderTarget(slot);
+	const auto &state = scope->list->mState;
+	if (scope->compute || slot >= state.render_target_count)
+		return nullptr;
+	if (!scope->targets)
+		scope->targets.emplace();
+	auto &cached = scope->targets->rtvs[slot];
+	if (cached)
+		return cached.Get();
+	const auto &view = state.render_targets[slot];
+	if (view.kind != DX12_VIEW_RTV)
+		return nullptr;
+	D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+	desc.Format = (DXGI_FORMAT)view.format;
+	desc.ViewDimension = (D3D11_RTV_DIMENSION)view.dimension;
+	if (desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY)
+		desc.Texture2DMSArray = {view.target.slice, view.target.slices};
+	else
+		desc.Texture2DArray = {view.target.mip, view.target.slice, view.target.slices};
+	return game_target(view, desc, cached);
+}
+
+ID3D11DepthStencilView* Dx12ScopeDepthStencil()
+{
+	if (!scope)
+		return VkScopeDepthStencil();
+	const auto &state = scope->list->mState;
+	if (scope->compute || !state.has_depth_stencil)
+		return nullptr;
+	if (!scope->targets)
+		scope->targets.emplace();
+	auto &cached = scope->targets->dsv;
+	if (cached)
+		return cached.Get();
+	const auto &view = state.depth_stencil;
+	if (view.kind != DX12_VIEW_DSV)
+		return nullptr;
+	D3D11_DEPTH_STENCIL_VIEW_DESC desc = {};
+	desc.Format = (DXGI_FORMAT)view.format;
+	desc.ViewDimension = (D3D11_DSV_DIMENSION)view.dimension;
+	desc.Flags = view.size;
+	if (desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMSARRAY)
+		desc.Texture2DMSArray = {view.target.slice, view.target.slices};
+	else
+		desc.Texture2DArray = {view.target.mip, view.target.slice, view.target.slices};
+	return game_target(view, desc, cached);
+}
+
+ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(Dx12ShaderStage stage, UINT slot)
+{
+	if (!scope || scope->compute != (stage == DX12_STAGE_CS))
+		return nullptr;
+	const auto *shader = scope->pipeline->shaders[stage];
+	if (stage == DX12_STAGE_PS && (!shader || (shader->reflected && !shader->unmasked &&
+	    slot < 64 && !(shader->uav & (1ull << slot)))))
+		return nullptr;
 	Dx12DescriptorSlot view;
-	Published *entry = publish_register(DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view);
-	ShimUnorderedAccessView *uav;
-
+	Published *entry = publish_register(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view);
 	if (!entry)
-		return NULL;
+		return nullptr;
+	if (!view.dimension && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+		view.format = entry->desc.Format;
+		view.dimension = entry->desc.DepthOrArraySize > 1 ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY : D3D12_UAV_DIMENSION_TEXTURE2D;
+	}
 
-	uav = static_cast<ShimUnorderedAccessView*>(entry->uav);
+	auto *uav = static_cast<ShimUnorderedAccessView*>(entry->uav);
 	if (uav && (uav->mDesc.Format != (DXGI_FORMAT)view.format || uav->mDesc.ViewDimension != (D3D11_UAV_DIMENSION)view.dimension)) {
 		entry->uav->Release();
 		entry->uav = NULL;
@@ -2805,55 +2933,84 @@ static void restore_list()
 	scope->variant = NULL;
 }
 
-bool Dx12ScopeBeginPostSkinDispatch()
+bool Dx12ScopeBeginPipelineChange()
 {
-	if (!Dx12ScopePostSkinReady())
+	if (!Dx12ScopeGameListReady())
 		return false;
 	if (scope->list->mState.graphics.signature && !Dx12ListRootSignature(scope->list, false)) {
-		Dx12ScopeUnsupported("to dispatch after skinning with an unknown graphics root signature");
-		Dx12ScopePostSkinFailed();
+		Dx12ScopeUnsupported("to change pipelines with an unknown graphics root signature");
+		Dx12ScopeGameListFailed();
 		return false;
 	}
 	if (scope->list->mState.compute.signature && !Dx12ListRootSignature(scope->list, true)) {
-		Dx12ScopeUnsupported("to dispatch after skinning with an unknown compute root signature");
-		Dx12ScopePostSkinFailed();
+		Dx12ScopeUnsupported("to change pipelines with an unknown compute root signature");
+		Dx12ScopeGameListFailed();
 		return false;
 	}
 	restore_list();
 	return true;
 }
 
-void Dx12ScopeEndPostSkinDispatch()
+static void restore_root_constants(ID3D12GraphicsCommandList *list, const Dx12RootArguments &arguments,
+		const Dx12RootParameter &parameter, UINT index, bool compute)
+{
+	auto mask = arguments.constants_set & parameter.constant_mask(0, parameter.constant_count);
+	while (mask) {
+		const UINT first = std::countr_zero(mask);
+		const UINT count = std::countr_one(mask >> first);
+		const UINT offset = first - parameter.constant_offset;
+		if (compute)
+			list->SetComputeRoot32BitConstants(index, count, arguments.constants + first, offset);
+		else
+			list->SetGraphicsRoot32BitConstants(index, count, arguments.constants + first, offset);
+		mask &= ~parameter.constant_mask(offset, count);
+	}
+}
+
+void Dx12ScopeRestorePipeline(bool compute)
 {
 	const auto &game = scope->list->mState;
 	auto *list = scope->list->mOrig;
-	list->SetComputeRootSignature(game.compute.signature);
-	restore_heaps();
-	const auto *signature = Dx12ListRootSignature(scope->list, true);
-	for (UINT i = 0; signature && i < signature->parameters.size() && i < DX12_MAX_ROOT_ARGUMENTS; i++) {
-		auto type = signature->parameters[i].type;
-		if (type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && (game.compute.set & (1ull << i)))
-			set_root_argument(list, true, type, i, game.compute.values[i]);
+	const auto &args = compute ? game.compute : game.graphics;
+	if (args.signature) {
+		if (compute)
+			list->SetComputeRootSignature(args.signature);
+		else
+			list->SetGraphicsRootSignature(args.signature);
 	}
-	if (signature) {
-		for (const auto &constant : scope->list->mComputeConstants)
-			list->SetComputeRoot32BitConstant(constant.parameter, constant.value, constant.offset);
+	restore_heaps();
+	const auto *signature = Dx12ListRootSignature(scope->list, compute);
+	for (UINT i = 0; signature && i < signature->parameters.size() && i < DX12_MAX_ROOT_ARGUMENTS; i++) {
+		const auto &parameter = signature->parameters[i];
+		if (parameter.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+			restore_root_constants(list, args, parameter, i, compute);
+		else if (parameter.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && (args.set & (1ull << i)))
+			set_root_argument(list, compute, parameter.type, i, args.values[i]);
 	}
 	list->SetPipelineState(game.pipeline);
 }
 
+static const D3D12_SHADER_VISIBILITY visibilities[DX12_STAGE_COUNT] = {
+	D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_GEOMETRY,
+	D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN, D3D12_SHADER_VISIBILITY_ALL,
+};
 static const Dx12ShaderStage graphics_stages[] = { DX12_STAGE_VS, DX12_STAGE_PS, DX12_STAGE_GS, DX12_STAGE_HS, DX12_STAGE_DS };
 static const Dx12ShaderStage compute_stages[] = { DX12_STAGE_CS };
 
-static void copy_blend_state(D3D12_BLEND_DESC *dst, const D3D11_BLEND_DESC *src)
+static D3D12_BLEND_DESC draw_blend_state(const ShimBlendState &state)
 {
-	dst->AlphaToCoverageEnable = src->AlphaToCoverageEnable;
-	dst->IndependentBlendEnable = src->IndependentBlendEnable;
+	const auto &src = state.mDesc;
+	const auto &inherit = state.mInherit;
+	const auto &pipeline = *scope->pipeline;
+	const auto *game = pipeline.blend_offset && !pipeline.creation.empty()
+		? reinterpret_cast<const D3D12_BLEND_DESC*>(pipeline.creation.data() + pipeline.blend_offset) : nullptr;
+	D3D12_BLEND_DESC dst{};
+	dst.AlphaToCoverageEnable = game && inherit.AlphaToCoverageEnable ? game->AlphaToCoverageEnable : src.AlphaToCoverageEnable;
+	dst.IndependentBlendEnable = game && inherit.IndependentBlendEnable ? game->IndependentBlendEnable : src.IndependentBlendEnable;
 	for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
-		const D3D11_RENDER_TARGET_BLEND_DESC &from = src->RenderTarget[i];
-		D3D12_RENDER_TARGET_BLEND_DESC &to = dst->RenderTarget[i];
+		const auto &from = src.RenderTarget[i];
+		auto &to = dst.RenderTarget[i];
 		to.BlendEnable = from.BlendEnable;
-		to.LogicOpEnable = FALSE;
 		to.SrcBlend = (D3D12_BLEND)from.SrcBlend;
 		to.DestBlend = (D3D12_BLEND)from.DestBlend;
 		to.BlendOp = (D3D12_BLEND_OP)from.BlendOp;
@@ -2862,7 +3019,29 @@ static void copy_blend_state(D3D12_BLEND_DESC *dst, const D3D11_BLEND_DESC *src)
 		to.BlendOpAlpha = (D3D12_BLEND_OP)from.BlendOpAlpha;
 		to.LogicOp = D3D12_LOGIC_OP_NOOP;
 		to.RenderTargetWriteMask = from.RenderTargetWriteMask;
+		if (!game)
+			continue;
+		const auto &original = game->RenderTarget[game->IndependentBlendEnable ? i : 0];
+		const auto &mask = inherit.RenderTarget[i];
+		if (mask.BlendEnable) {
+			to.BlendEnable = original.BlendEnable;
+			to.LogicOpEnable = original.LogicOpEnable;
+			to.LogicOp = original.LogicOp;
+		}
+		if (mask.RenderTargetWriteMask)
+			to.RenderTargetWriteMask = original.RenderTargetWriteMask;
+		if (original.BlendEnable && mask.BlendOp) {
+			to.SrcBlend = original.SrcBlend;
+			to.DestBlend = original.DestBlend;
+			to.BlendOp = original.BlendOp;
+		}
+		if (original.BlendEnable && mask.BlendOpAlpha) {
+			to.SrcBlendAlpha = original.SrcBlendAlpha;
+			to.DestBlendAlpha = original.DestBlendAlpha;
+			to.BlendOpAlpha = original.BlendOpAlpha;
+		}
 	}
+	return dst;
 }
 
 static void copy_depth_stencil_state(D3D12_DEPTH_STENCIL_DESC *dst, const D3D11_DEPTH_STENCIL_DESC *src)
@@ -2921,10 +3100,6 @@ static UINT declared_in_range(const Dx12RootRange *range, const Dx12ShaderInfo *
 // signature. False if that has no end.
 static bool table_size(UINT parameter, UINT *size, UINT *static_end)
 {
-	static const D3D12_SHADER_VISIBILITY visibilities[DX12_STAGE_COUNT] = {
-		D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_GEOMETRY,
-		D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN, D3D12_SHADER_VISIBILITY_ALL,
-	};
 	const Dx12RootSignatureInfo *signature = scope->signature;
 	const Dx12ShaderStage *stages = scope->compute ? compute_stages : graphics_stages;
 	size_t stage_count = scope->compute ? ARRAYSIZE(compute_stages) : ARRAYSIZE(graphics_stages);
@@ -3011,7 +3186,7 @@ static bool side_alloc(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_D
 	return true;
 }
 
-bool Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
+bool Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap)
 {
 	if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -3087,6 +3262,8 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 
 	for (const ChangedParameter &existing : scope->parameters) {
 		if (existing.parameter == location->parameter) {
+			if (location->offset >= existing.size)
+				return NULL;
 			descriptor->ptr = existing.cpu.ptr + (SIZE_T)location->offset * heap->mIncrement;
 			return descriptor;
 		}
@@ -3116,6 +3293,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 
 	changed.parameter = location->parameter;
 	changed.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	changed.size = size;
 	scope->parameters.push_back(changed);
 
 	descriptor->ptr = changed.cpu.ptr + (SIZE_T)location->offset * heap->mIncrement;
@@ -3306,8 +3484,7 @@ static void bind_changed_tables()
 // Sets the graphics root signature, an extended one of the game's or NULL for
 // the game's own, with what the game had set for its parameters: changing the
 // root signature leaves none of them set. Not what a mod changed: called with
-// none changed, or before they are set back. Root constants are not recorded,
-// but no root signature that has any is extended (Dx12ExtendRootSignature).
+// none changed, or before they are set back.
 static void use_root_signature(ID3D12RootSignature *signature)
 {
 	const Dx12CmdState *game = &scope->list->mState;
@@ -3327,6 +3504,10 @@ static void use_root_signature(ID3D12RootSignature *signature)
 		D3D12_ROOT_PARAMETER_TYPE type = info->parameters[i].type;
 		UINT64 value = arguments->values[i];
 
+		if (type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+			restore_root_constants(list, *arguments, info->parameters[i], (UINT)i, false);
+			continue;
+		}
 		if (!(arguments->set & (1ull << i)))
 			continue;
 		if (type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
@@ -3452,11 +3633,8 @@ static bool patch_added_textures(const UINT64 *added, UINT64 *textures)
 	return textures[0] || textures[1];
 }
 
-// The patch of the game's shader of the stage that the draw is made with, or
-// NULL, and the SRVs it added. One that adds textures is only used where the
-// mod binds one of them. Unbound, they read zeros on D3D11, for which such a
-// patch has to give the game's result, and the draws no mod looks at keep
-// going through the filter.
+// A translated effect may read IniParams and use an unbound texture as
+// an optional mask. Keep the SRV bits for null descriptor setup in that case.
 static const Dx12ShaderInfo* patched_game_shader(const ShimState *mod, Dx12ShaderStage stage, UINT64 *textures)
 {
 	const ShimStageState *bound = &mod->stages[stage];
@@ -3472,7 +3650,7 @@ static const Dx12ShaderInfo* patched_game_shader(const ShimState *mod, Dx12Shade
 	patched = DxilGameShader(scope->pipeline->shaders[stage], DxilPatchUse::Draw, &added, materials);
 	if (!patched && base_patch && materials.any())
 		patched = DxilGameShader(scope->pipeline->shaders[stage], DxilPatchUse::Draw, &added);
-	if (!patched || !patch_added_textures(added, textures))
+	if (!patched || !patch_added_textures(added, textures) || patched->optional_patch_textures)
 		return patched;
 	for (word = 0; word < ARRAYSIZE(bound->srv_mask); word++) {
 		if (bound->srv_mask[word] & (UINT)(textures[word / 2] >> (word % 2 * 32)))
@@ -3496,7 +3674,7 @@ bool Dx12ScopeCanBindSampler(wchar_t shader_type, UINT slot)
 	default: return false;
 	}
 	if (Dx12LocateRegister(scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, slot, &location)
-	    || Dx12HasStaticSampler(scope->signature, stage, slot))
+	    || Dx12HasStaticSampler(scope->signature, stage, slot).value_or(true))
 		return false;
 	const ShimShader *mod_shader = mod_shader_form(dx12_shim->shim_context->mState, stage);
 	if (mod_shader && (mod_shader->sampler_used & 1u << slot))
@@ -3540,11 +3718,96 @@ static bool write_game_acceleration_structures(Dx12ShaderStage stage, const Shim
 	return true;
 }
 
+static bool patch_srv_descriptor(Dx12ShaderStage stage, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE *descriptor)
+{
+	Dx12RegisterLocation location;
+	if (!locate(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, &location) || !location.table)
+		return false;
+	if (scope->signature->parameters[location.parameter].visibility == D3D12_SHADER_VISIBILITY_ALL) {
+		for (auto other : graphics_stages) {
+			const auto *reader = scope->shaders[other];
+			if (other != stage && reader && (reader->unmasked || srv_may_be_declared(reader, slot)))
+				return false;
+		}
+	}
+	return table_descriptor(&location, descriptor) != nullptr;
+}
+
+static bool write_added_srv(const ShimState *mod, Dx12ShaderStage stage, UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
+{
+	const auto &bound = mod->stages[stage];
+	const auto *shader = scope->shaders[stage];
+	const BYTE dimension = shader ? shader->srv_dimension[slot] : 0;
+	if (dimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE && (bound.srv_mask[slot / 32] & (1u << (slot % 32)))) {
+		const auto *view = ShimViewOf(bound.srvs[slot]);
+		if (view && dimension && view->desc12.srv.ViewDimension != dimension)
+			return false;
+		if (view && !view->resource->foreign && view->handle.ptr && Dx12ShimUseOnGameList(view->resource, scope->list)) {
+			dx12_shim->device->CopyDescriptorsSimple(1, descriptor, view->handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+			return true;
+		}
+	}
+	return Dx12ShimNullSrv(dimension, shader ? shader->srv_buffer[slot] : 0, descriptor);
+}
+
+static bool write_raw_read(const ShimState *mod, unsigned uav, D3D12_CPU_DESCRIPTOR_HANDLE descriptor)
+{
+	auto *view = ShimViewOf(mod->om_uavs[uav]);
+	D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
+	desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	desc.Format = DXGI_FORMAT_R32_UINT;
+	desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	desc.Buffer.NumElements = 1;
+	if (view && (!view->raw_words(desc.Buffer.FirstElement, desc.Buffer.NumElements) ||
+	    !ShimUploadShadow(view->resource, desc.Buffer.FirstElement * 4, desc.Buffer.NumElements * 4) ||
+	    !Dx12ShimUseOnGameList(view->resource, scope->list)))
+		return false;
+	dx12_shim->device->CreateShaderResourceView(view ? view->resource->resource : nullptr, &desc, descriptor);
+	return true;
+}
+
+static bool bind_raw_store(const ShimState *mod, unsigned slot, D3D12_CPU_DESCRIPTOR_HANDLE descriptor,
+	std::optional<Dx12GameListResources> &writes)
+{
+	auto *view = ShimViewOf(mod->om_uavs[slot]);
+	if (!view)
+		return Dx12ShimNullUav(D3D12_UAV_DIMENSION_BUFFER, DX12_BUFFER_RAW, descriptor);
+	auto *resource = view->resource;
+	D3D12_UNORDERED_ACCESS_VIEW_DESC desc = {};
+	desc.Format = DXGI_FORMAT_R32_TYPELESS;
+	desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+	desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+	if (scope->list->mInRenderPass || !resource->resource || !(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+	    !view->raw_words(desc.Buffer.FirstElement, desc.Buffer.NumElements))
+		return false;
+	// Renaming a backing cannot resolve simultaneous input and output bindings.
+	if (ShimResourceOf(mod->ib) == resource || std::ranges::contains(mod->vbs, resource, ShimResourceOf))
+		return false;
+	for (auto stage : graphics_stages) {
+		const auto &bound = mod->stages[stage];
+		if (bound.cb_mask && std::ranges::contains(bound.cbs, resource, ShimResourceOf))
+			return false;
+		for (unsigned word = 0; word < ARRAYSIZE(bound.srv_mask); ++word)
+			for (auto mask = bound.srv_mask[word]; mask; mask &= mask - 1)
+				if (ShimViewOf(bound.srvs[word * 32 + std::countr_zero(mask)])->resource == resource)
+					return false;
+	}
+	for (auto mask = mod->om_uav_mask & ~(1ull << slot); mask; mask &= mask - 1)
+		if (ShimViewOf(mod->om_uavs[std::countr_zero(mask)])->resource == resource)
+			return false;
+	if (!writes)
+		writes.emplace(scope->list);
+	if (!writes->Transition(resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+		return false;
+	dx12_shim->device->CreateUnorderedAccessView(resource->resource, nullptr, &desc, descriptor);
+	return true;
+}
+
 // A shader of the mod's reads zeros where the mod set none, as under D3D11,
 // and not the game's texture the table has there. Only for those and the
 // registers patches added: the game's shaders keep their own textures where a
 // mod sets none.
-static bool apply_unbound_shader_resources(const ShimState *mod)
+static bool apply_shader_resources(const ShimState *mod, std::optional<Dx12GameListResources> &writes)
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE descriptor;
 	Dx12RegisterLocation location;
@@ -3583,13 +3846,39 @@ static bool apply_unbound_shader_resources(const ShimState *mod)
 
 		if (!(scope->patched_stages & 1u << stage))
 			continue;
+		auto stores = scope->shaders[stage]->uav;
+		if (scope->extension.signature)
+			stores &= ~scope->extension.extra.uav[stage];
+		for (; stores; stores &= stores - 1) {
+			slot = std::countr_zero(stores);
+			if (stage != DX12_STAGE_PS || !locate(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &location) || !location.table)
+				return false;
+			if (scope->signature->parameters[location.parameter].visibility == D3D12_SHADER_VISIBILITY_ALL) {
+				for (auto other : graphics_stages) {
+					const auto *shader = scope->shaders[other];
+					if (stage != other && shader && (!shader->reflected || shader->unmasked || (shader->uav & (1ull << slot))))
+						return false;
+				}
+			}
+			if (!table_descriptor(&location, &descriptor) || !bind_raw_store(mod, slot, descriptor, writes))
+				return false;
+		}
+		for (auto [uav, srv] : scope->shaders[stage]->raw_reads) {
+			if (scope->extension.signature && (scope->extension.extra.srv[stage][srv / 64] & (1ull << (srv % 64))))
+				continue;
+			if (!patch_srv_descriptor(stage, srv, &descriptor) || !write_raw_read(mod, uav, descriptor))
+				return false;
+		}
 		for (word = 0; word < ARRAYSIZE(mod->stages[stage].srv_mask); word++) {
-			mask = (UINT)(textures[word / 2] >> (word % 2 * 32)) & ~mod->stages[stage].srv_mask[word];
+			UINT64 required = textures[word / 2];
+			if (scope->extension.signature)
+				required &= ~scope->extension.extra.srv[stage][word / 2];
+			mask = (UINT)(required >> (word % 2 * 32));
 			for (; _BitScanForward(&bit, mask); mask &= mask - 1) {
 				slot = word * 32 + bit;
-				if (locate(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, &location) && location.table
-				    && table_descriptor(&location, &descriptor)
-				    && !Dx12ShimNullSrv(scope->shaders[stage]->srv_dimension[slot], scope->shaders[stage]->srv_buffer[slot], descriptor))
+				if (std::ranges::contains(scope->shaders[stage]->raw_reads, slot, &Dx12RawRead::srv))
+					continue;
+				if (!patch_srv_descriptor(stage, slot, &descriptor) || !write_added_srv(mod, stage, slot, descriptor))
 					return false;
 			}
 		}
@@ -3669,21 +3958,12 @@ static UINT count_bits(UINT64 bits)
 // registers of the mod's shaders the game's has nothing for, in the order of
 // Dx12ExtendedSignature, with what the mod has bound there and null views for
 // the rest. False if there is no room for them.
-static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE *tables)
+static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE *tables, std::optional<Dx12GameListResources> &writes)
 {
 	const Dx12ExtendedSignature *extension = &scope->extension;
 	D3D12_CONSTANT_BUFFER_VIEW_DESC desc;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu;
 	UINT size, reg;
-
-	// A null UAV is safe on a game list. A bound one is not yet: its
-	// writes and subsequent shim commands need to be ordered together.
-	for (Dx12ShaderStage stage : graphics_stages) {
-		for (reg = 0; reg < 64; reg++) {
-			if ((extension->extra.uav[stage] & 1ull << reg) && reg < SHIM_UAV_SLOTS && mod->om_uavs[reg])
-				return false;
-		}
-	}
 
 	for (Dx12ShaderStage stage : graphics_stages) {
 		const ShimStageState *bound = &mod->stages[stage];
@@ -3708,16 +3988,19 @@ static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE
 		}
 		for (reg = 0; reg < SHIM_SRV_SLOTS; reg++) {
 			const Dx12ShaderInfo *shader = scope->shaders[stage];
-			BYTE dimension = shader ? shader->srv_dimension[reg] : 0;
-			const ShimView *view = NULL;
 
 			if (!(extension->extra.srv[stage][reg / 64] & 1ull << reg % 64))
 				continue;
-			if (dimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE && (bound->srv_mask[reg / 32] & 1u << reg % 32))
-				view = ShimViewOf(bound->srvs[reg]);
-			if (view && !view->resource->foreign && view->handle.ptr && Dx12ShimUseOnGameList(view->resource, scope->list))
-				dx12_shim->device->CopyDescriptorsSimple(1, cpu, view->handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-			else if (!Dx12ShimNullSrv(dimension, shader ? shader->srv_buffer[reg] : 0, cpu))
+			if (shader && !shader->raw_reads.empty()) {
+				auto binding = std::ranges::find(shader->raw_reads, reg, &Dx12RawRead::srv);
+				if (binding != shader->raw_reads.end()) {
+					if (!write_raw_read(mod, binding->uav, cpu))
+						return false;
+					cpu.ptr += dx12_shim_view_increment;
+					continue;
+				}
+			}
+			if (!write_added_srv(mod, stage, reg, cpu))
 				return false;
 			cpu.ptr += dx12_shim_view_increment;
 		}
@@ -3725,7 +4008,10 @@ static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE
 			if (!(extension->extra.uav[stage] & 1ull << reg))
 				continue;
 			const Dx12ShaderInfo *shader = scope->shaders[stage];
-			if (!Dx12ShimNullUav(shader ? shader->uav_dimension[reg] : 0, shader ? shader->uav_buffer[reg] : 0, cpu))
+			if (stage == DX12_STAGE_PS && (scope->patched_stages & 1u << stage)) {
+				if (!bind_raw_store(mod, reg, cpu, writes))
+					return false;
+			} else if (mod->om_uavs[reg] || !Dx12ShimNullUav(shader ? shader->uav_dimension[reg] : 0, shader ? shader->uav_buffer[reg] : 0, cpu))
 				return false;
 			cpu.ptr += dx12_shim_view_increment;
 		}
@@ -4462,31 +4748,78 @@ static UINT64 skin_output_bytes(UINT64 va)
 	return output ? (UINT64)output->vertices * output->stride : 0;
 }
 
-Dx12GraphicsCommandList* Dx12ScopePostSkinList(const ShimResource *resource)
+Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource)
 {
 	if (!scope || scope->compute)
 		return nullptr;
-	if (scope->post_skin == Dx12DrawScope::PostSkin::Inactive && resource && ((resource->foreign && resource->skin_va)
-	    || resource->post_skin_frame == (UINT64)G->frame_no.load() + 1))
-		scope->post_skin = Dx12DrawScope::PostSkin::Active;
-	return scope->post_skin != Dx12DrawScope::PostSkin::Inactive ? scope->list : nullptr;
+	if (resource && scope->game_list == Dx12DrawScope::GameList::Inactive) {
+		const bool game_input = resource->foreign && (resource->skin_va || resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
+		if (game_input || resource->game_write_frame == (UINT64)G->frame_no.load() + 1)
+			scope->game_list = Dx12DrawScope::GameList::Active;
+	}
+	return scope->game_list != Dx12DrawScope::GameList::Inactive ? scope->list : nullptr;
 }
 
-bool Dx12ScopePostSkinReady()
+Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderStage index)
 {
-	if (scope->post_skin == Dx12DrawScope::PostSkin::Failed)
+	if (auto *list = Dx12ScopeGameList())
+		return list;
+	const auto &stage = state.stages[index];
+	const auto *shader = ShimShaderOf(stage.shader);
+	if (!shader)
+		return nullptr;
+	for (UINT mask = shader->cbv_used; mask; mask &= mask - 1) {
+		if (auto *list = Dx12ScopeGameList(ShimResourceOf(stage.cbs[std::countr_zero(mask)])))
+			return list;
+	}
+	for (UINT word = 0; word < ARRAYSIZE(shader->srv_used); word++) {
+		for (UINT64 mask = shader->srv_used[word]; mask; mask &= mask - 1) {
+			UINT slot = word * 64 + std::countr_zero(mask);
+			const auto *view = ShimViewOf(stage.srvs[slot]);
+			if (!view)
+				continue;
+			if (auto *list = Dx12ScopeGameList(view->resource))
+				return list;
+		}
+	}
+	const bool compute = index == DX12_STAGE_CS;
+	const auto &uavs = compute ? state.cs_uavs : state.om_uavs;
+	for (UINT64 mask = shader->uav_used & (compute ? state.cs_uav_mask : state.om_uav_mask); mask; mask &= mask - 1) {
+		const auto *view = ShimViewOf(uavs[std::countr_zero(mask)]);
+		if (auto *list = Dx12ScopeGameList(view->resource))
+			return list;
+	}
+	return nullptr;
+}
+
+bool Dx12ScopeGameListReady()
+{
+	if (scope->game_list == Dx12DrawScope::GameList::Failed)
 		return false;
-	if (scope->list->mInRenderPass) {
-		Dx12ScopeUnsupported("to run post-skinning copies or dispatches inside a render pass");
-		Dx12ScopePostSkinFailed();
+	if (scope->list->mInRenderPass || scope->list->mBundle) {
+		Dx12ScopeUnsupported("to change targets, copy or dispatch inside a native render pass or bundle");
+		Dx12ScopeGameListFailed();
 		return false;
 	}
 	return true;
 }
 
-void Dx12ScopePostSkinFailed()
+void Dx12ScopeGameListFailed()
 {
-	scope->post_skin = Dx12DrawScope::PostSkin::Failed;
+	scope->game_list = Dx12DrawScope::GameList::Failed;
+}
+
+void Dx12ScopeFailedUavs(ID3D11UnorderedAccessView *const *uavs, UINT64 used, bool on_game_list)
+{
+	for (; used; used &= used - 1) {
+		auto *view = ShimViewOf(uavs[std::countr_zero(used)]);
+		if (!view)
+			continue;
+		if (!view->resource->foreign && view->resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+			view->set_incomplete(true);
+		else if (on_game_list)
+			Dx12ScopeGameListFailed();
+	}
 }
 
 ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes)
@@ -5474,6 +5807,7 @@ static void shader_info_of_mod(const ShimShader *shader, Dx12ShaderInfo *info)
 	memcpy(info->uav_dimension, shader->uav_dimension, min(sizeof(info->uav_dimension), sizeof(shader->uav_dimension)));
 	memcpy(info->uav_buffer, shader->uav_buffer, min(sizeof(info->uav_buffer), sizeof(shader->uav_buffer)));
 	info->targets = shader->targets;
+	info->target_mask = shader->target_mask;
 	info->bytecode = shader->bytecode.data();
 }
 
@@ -5542,14 +5876,9 @@ static void note_custom_shader_failure(UINT stages, const char *why)
 	Dx12DumpNote("%s\n", text);
 }
 
-static bool extra_sampler(Dx12ShaderStage stage, UINT reg, D3D12_STATIC_SAMPLER_DESC *out)
+static bool extra_sampler(Dx12ShaderStage stage, UINT reg, const ShimState *mod, D3D12_STATIC_SAMPLER_DESC *out)
 {
-	static const D3D12_SHADER_VISIBILITY visibility[] = {
-		D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_GEOMETRY,
-		D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN,
-	};
-	const ShimState *mod = dx12_shim->shim_context->mState;
-	const ShimSamplerState *sampler = reg < SHIM_SAMPLER_SLOTS ? static_cast<const ShimSamplerState*>(mod->stages[stage].samplers[reg]) : NULL;
+	const ShimSamplerState *sampler = mod && reg < SHIM_SAMPLER_SLOTS ? static_cast<const ShimSamplerState*>(mod->stages[stage].samplers[reg]) : NULL;
 	D3D11_SAMPLER_DESC desc = {};
 	if (sampler) {
 		desc = sampler->mDesc;
@@ -5581,21 +5910,22 @@ static bool extra_sampler(Dx12ShaderStage stage, UINT reg, D3D12_STATIC_SAMPLER_
 	out->MinLOD = desc.MinLOD;
 	out->MaxLOD = desc.MaxLOD;
 	out->ShaderRegister = reg;
-	out->ShaderVisibility = visibility[stage];
+	out->ShaderVisibility = visibilities[stage];
 	return true;
 }
 
-// The game's root signature extended for the registers of the mod's shaders of
-// the stages that it has nothing for, made once for each set of shaders. NULL
-// if it has something for all of them, or it cannot be extended for them.
+// Only the extra registers and static samplers affect serialization. The shader
+// key skips register resolution on repeat draws, independently of the layout limit.
 static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc *variant, UINT stages,
-		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool preparing)
+		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool *can_prepare)
 {
+	const bool preparing = can_prepare != nullptr;
 	static bool too_many;
-	auto *extended = &signature->extended;
+	auto &extended = signature->extended;
 	Dx12ExtendedSignature entry = {};
 	Dx12RegisterLocation location;
 	bool missing = false;
+	bool original = false;
 	UINT64 key = 0;
 	UINT reg;
 
@@ -5605,9 +5935,11 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 			for (reg = 0; reg < SHIM_SAMPLER_SLOTS; reg++) {
 				D3D12_STATIC_SAMPLER_DESC sampler;
 				if (!(variant->shaders[stage]->samplers & 1u << reg)
-				    || Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, &location))
+				    || Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, &location)
+				    || Dx12HasStaticSampler(signature, stage, reg).value_or(false))
 					continue;
-				if (preparing || !extra_sampler(stage, reg, &sampler))
+				// Predict the unbound default. A bound sampler changes the key.
+				if (!extra_sampler(stage, reg, preparing ? nullptr : dx12_shim->shim_context->mState, &sampler))
 					return NULL;
 				entry.samplers.push_back(sampler);
 				key = (key * 0x9e3779b97f4a7c15ull) ^ fnv_64_buf(&sampler, sizeof(sampler));
@@ -5618,25 +5950,20 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 	// The worker may only use immutable signature data and this cache.
 	static std::mutex extension_lock;
 	std::lock_guard guard(extension_lock);
-	size_t used = 0;
-	for (Dx12ExtendedSignature &existing : *extended) {
-		if (existing.key == key) {
-			if (!preparing)
-				existing.prepared = false;
-			return existing.signature ? &existing : NULL;
-		}
-		used += !existing.prepared;
-	}
-	// An unused prediction must not take a slot away from a later draw.
-	if (preparing && extended->size() >= 64)
-		return NULL;
-	if (used >= 64) {
-		log_once(&too_many, "Too many sets of shaders of mods to extend a root signature of the game for. Not extended for more.");
-		return NULL;
+	constexpr size_t layout_limit = 64;
+	constexpr size_t lookup_count = 2 * layout_limit;
+	auto &lookups = signature->extension_lookup;
+	if (lookups.empty())
+		lookups.resize(lookup_count);
+	auto &lookup = lookups[key % lookup_count];
+	if (lookup.valid && lookup.key == key) {
+		if (preparing)
+			*can_prepare = lookup.original;
+		else if (lookup.extension)
+			lookup.extension->prepared = false;
+		return lookup.extension;
 	}
 
-	entry.key = key;
-	entry.prepared = preparing;
 	for (Dx12ShaderStage stage : graphics_stages) {
 		const Dx12ShaderInfo *shader = stages & 1u << stage ? variant->shaders[stage] : NULL;
 
@@ -5644,81 +5971,121 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 			continue;
 		if (!shader->reflected)
 			goto unextended;
-		for (reg = 0; reg < 64; reg++) {
-			if (shader->uav & 1ull << reg && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, reg, &location)) {
-				// A patched game shader has no UAV dimension information yet.
-				if (!shader->uav_dimension[reg])
-					goto unextended;
-				entry.extra.uav[stage] |= 1ull << reg;
+		auto missing_registers = [&](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT64 registers, UINT base = 0) {
+			UINT64 extra = 0;
+			for (; registers; registers &= registers - 1) {
+				const UINT bit = std::countr_zero(registers);
+				if (!Dx12LocateRegister(signature, stage, type, base + bit, &location))
+					extra |= 1ull << bit;
 			}
-			if (shader->cbv & 1ull << reg && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, &location))
-				entry.extra.cbv[stage] |= 1ull << reg;
+			return extra;
+		};
+		entry.extra.uav[stage] = missing_registers(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shader->uav);
+		for (auto mask = entry.extra.uav[stage]; mask; mask &= mask - 1)
+			if (!shader->uav_dimension[std::countr_zero(mask)])
+				goto unextended;
+		entry.extra.cbv[stage] = missing_registers(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shader->cbv);
+		// Root constants occupy b registers but cannot be resolved as CBV descriptors.
+		if (entry.extra.cbv[stage]) {
+			for (const auto &parameter : signature->parameters) {
+				if (parameter.constant_count && !parameter.space && parameter.reg < 64 &&
+				    (parameter.visibility == D3D12_SHADER_VISIBILITY_ALL || parameter.visibility == visibilities[stage]))
+					entry.extra.cbv[stage] &= ~(1ull << parameter.reg);
+			}
 		}
-		for (reg = 0; reg < 128; reg++) {
-			if (shader->srv[reg / 64] & 1ull << reg % 64 && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &location))
-				entry.extra.srv[stage][reg / 64] |= 1ull << reg % 64;
-		}
+		for (UINT word = 0; word < std::size(shader->srv); ++word)
+			entry.extra.srv[stage][word] = missing_registers(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shader->srv[word], word * 64);
 		missing |= entry.extra.cbv[stage] || entry.extra.srv[stage][0] || entry.extra.srv[stage][1] || entry.extra.uav[stage];
 	}
-	if (missing || !entry.samplers.empty())
-		Dx12ExtendRootSignature(signature, device, &entry);
+	if (missing || !entry.samplers.empty()) {
+		size_t used = 0;
+		for (auto &existing : extended) {
+			if (existing == entry) {
+				if (!preparing)
+					existing.prepared = false;
+				lookup = {key, &existing, false, true};
+				return &existing;
+			}
+			used += !existing.prepared;
+		}
+		if (preparing && extended.size() >= layout_limit)
+			return NULL;
+		if (!preparing && used >= layout_limit) {
+			log_once(&too_many, "Too many distinct root signature extensions.");
+			goto unextended;
+		}
+		auto &invalid = signature->invalid_layouts;
+		if (std::ranges::find(invalid, entry) != invalid.end())
+			goto unextended;
+		const HRESULT hr = Dx12ExtendRootSignature(signature, device, &entry);
+		if (hr == S_OK) {
+			entry.prepared = preparing;
+			extended.push_back(std::move(entry));
+			lookup = {key, &extended.back(), false, true};
+			return lookup.extension;
+		}
+		if (hr == E_INVALIDARG) {
+			// Invalid layouts survive shader-key eviction without using a successful extension slot.
+			if (invalid.size() == layout_limit)
+				invalid.erase(invalid.begin());
+			invalid.push_back(std::move(entry));
+		} else if (hr == S_FALSE)
+			original = true;
+		else
+			return NULL;
+	} else
+		original = true;
 unextended:
-	if (preparing && !entry.signature)
-		return NULL;
-	extended->push_back(entry);
-	return extended->back().signature ? &extended->back() : NULL;
+	if (preparing)
+		*can_prepare = original;
+	else
+		lookup = {key, nullptr, original, true};
+	return NULL;
 }
 
 void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild *owner)
 {
 	Dx12PipelineVariantDesc variant{};
 	UINT stages = 0;
-	bool compatible = true, needs_extension = false;
-	auto signature = Dx12FindRootSignature(info->root_signature);
 	for (auto stage : graphics_stages) {
-		const auto *shader = info->shaders[stage];
 		const UINT64 *added;
-		const auto *replacement = DxilGameShader(shader, DxilPatchUse::Prepare, &added);
+		const auto *replacement = DxilGameShader(info->shaders[stage], DxilPatchUse::Prepare, &added);
 		if (!replacement)
 			continue;
 		UINT64 textures[2];
-		if (patch_added_textures(added, textures) || replacement->samplers != shader->samplers || replacement->uav != shader->uav)
-			compatible = false;
-		else if (added[0] || added[1]) {
-			Dx12RegisterLocation location;
-			needs_extension |= !signature || !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-				G->IniParamsReg, &location);
-		}
+		if (!replacement->optional_patch_textures && patch_added_textures(added, textures))
+			continue;
 		variant.shaders[stage] = replacement;
 		stages |= 1u << stage;
 	}
-	if (!stages || !compatible)
+	if (!stages)
 		return;
 
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device))))
 		return;
-	if (needs_extension) {
-		if (!signature)
-			return;
-		if (auto extension = extension_for(&variant, stages, signature, device.Get(), true))
+	if (auto signature = Dx12FindRootSignature(info->root_signature)) {
+		bool original = false;
+		if (auto extension = extension_for(&variant, stages, signature, device.Get(), &original)) {
 			variant.root_signature = extension->signature;
-		if (!variant.root_signature)
+			variant.root_hash = extension->blob_hash;
+		} else if (!original)
 			return;
-	}
+	} else if (info->root_signature)
+		return;
 	bool retry = false;
 	variant.quiet = true;
 	Dx12PipelineVariant(info, device.Get(), &variant, nullptr, retry, true);
 }
 
+enum class PipelineMode { ExtendSignature, OriginalSignature, OriginalShaders };
+
 // An input layout of a mod is what the engine set that is not the game's, and
 // shaders of a mod are what it set for a draw of its own. On D3D12 either
 // takes the game's pipeline state made again with them, which is set on the
 // list until the next draw wants another or the scope closes. The game's own
-// draw is never made with a mod's shaders. With extend, a pipeline with those
-// that the game's root signature has nothing for some registers of is made
-// with that extended for them, see scope->extension.
-static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
+// draw is never made with a mod's shaders.
+static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mode, const Dx12VariantTargets *targets)
 {
 	ID3D12GraphicsCommandList *list = scope->list->mOrig;
 	const Dx12ExtendedSignature *extension = NULL;
@@ -5742,16 +6109,31 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 		wanted.element_count = (UINT)layout->mElements.size();
 	}
 	if (!scope->compute && mod->blend) {
-		copy_blend_state(&wanted.blend, &static_cast<const ShimBlendState*>(mod->blend)->mDesc);
+		const auto &blend = *static_cast<const ShimBlendState*>(mod->blend);
+		wanted.blend = draw_blend_state(blend);
 		wanted.blend_override = true;
 		wanted.sample_mask = mod->sample_mask;
-		wanted.sample_mask_override = true;
+		wanted.sample_mask_override = !blend.mInheritSamples;
 	}
 	if (!scope->compute && mod->depth_stencil) {
 		copy_depth_stencil_state(&wanted.depth_stencil, &static_cast<const ShimDepthStencilState*>(mod->depth_stencil)->mDesc);
 		wanted.depth_stencil_override = true;
 	}
-	if (mod_draw && !scope->compute && !scope->skin) {
+	wanted.targets = targets;
+	if (!scope->compute && mod->topology != D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED) {
+		const auto &game = scope->list->mState;
+		const auto format = mod->ib && !ShimResourceOf(mod->ib)->foreign ? mod->ib_format : game.index_buffer.Format;
+		wanted.strip_cut = Dx12ShimStripCut(mod->topology, format);
+		if (mod->topology != game.topology || wanted.strip_cut)
+			wanted.topology = Dx12ShimTopologyType(mod->topology);
+	}
+	if (targets && targets->depth == DXGI_FORMAT_UNKNOWN) {
+		wanted.depth_stencil_override = true;
+		wanted.depth_stencil.DepthEnable = FALSE;
+		wanted.depth_stencil.StencilEnable = FALSE;
+	}
+	const bool replace_shaders = mode != PipelineMode::OriginalShaders && !scope->compute && !scope->skin;
+	if (mod_draw && replace_shaders) {
 		for (Dx12ShaderStage stage : graphics_stages) {
 			const ShimShader *shader = mod_shader_form(mod, stage);
 
@@ -5777,7 +6159,7 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 			wanted.shaders[stage] = &scope->mod_shaders[stage];
 			stages |= 1u << stage;
 		}
-	} else if (!scope->compute && !scope->skin) {
+	} else if (replace_shaders) {
 		for (Dx12ShaderStage stage : graphics_stages) {
 			const Dx12ShaderInfo *patched = patched_game_shader(mod, stage, scope->patched_srvs[stage]);
 
@@ -5818,19 +6200,25 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 		}
 	}
 
+	if (mode == PipelineMode::OriginalSignature && (patched_stages & 1u << DX12_STAGE_PS) && wanted.shaders[DX12_STAGE_PS]->uav) {
+		wanted.shaders[DX12_STAGE_PS] = nullptr;
+		patched_stages &= ~(1u << DX12_STAGE_PS);
+	}
 	variant_stages = stages | patched_stages;
-	if (variant_stages && extend && scope->signature)
-		extension = extension_for(&wanted, variant_stages, scope->signature, dx12_shim->device, false);
-	if (extension)
+	if (variant_stages && mode == PipelineMode::ExtendSignature && scope->signature)
+		extension = extension_for(&wanted, variant_stages, scope->signature, dx12_shim->device, nullptr);
+	if (extension) {
 		wanted.root_signature = extension->signature;
+		wanted.root_hash = extension->blob_hash;
+	}
 
 	// A state the game's pipeline cannot be made with costs the mod its
 	// states, not its shaders or layout. Only the second try's failure is
 	// noted, as that is the shaders' or layout's.
-	wanted.quiet = (wanted.blend_override || wanted.depth_stencil_override)
+	wanted.quiet = !targets && (wanted.blend_override || wanted.depth_stencil_override)
 		&& (wanted.elements || variant_stages || wanted.removed_stages);
 	bool retry_patch = false;
-	if (wanted.elements || variant_stages || wanted.removed_stages || wanted.blend_override || wanted.depth_stencil_override)
+	if (wanted.targets || wanted.topology || wanted.elements || variant_stages || wanted.removed_stages || wanted.blend_override || wanted.depth_stencil_override)
 		variant = Dx12PipelineVariant(scope->pipeline, dx12_shim->device, &wanted, &why, retry_patch);
 	if (!variant && wanted.quiet) {
 		wanted.blend_override = wanted.sample_mask_override = wanted.depth_stencil_override = false;
@@ -5842,7 +6230,7 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 		}
 	}
 	if (retry_patch)
-		return apply_pipeline(mod, mod_draw, extend);
+		return apply_pipeline(mod, mod_draw, mode, targets);
 	scope->blend_overridden = variant && wanted.blend_override;
 	scope->depth_stencil_overridden = variant && wanted.depth_stencil_override;
 	if (variant && extension)
@@ -5883,43 +6271,71 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 	scope->variant = variant;
 }
 
+static bool apply_bound_resources(const ShimState *mod, std::optional<Dx12GameListResources> &resources)
+{
+	const auto *stages = scope->compute ? compute_stages : graphics_stages;
+	const size_t stage_count = scope->compute ? ARRAYSIZE(compute_stages) : ARRAYSIZE(graphics_stages);
+	for (auto stage : std::span(stages, stage_count)) {
+		const auto &bound = mod->stages[stage];
+		for (UINT word = 0; word < ARRAYSIZE(bound.srv_mask); ++word) {
+			auto mask = bound.srv_mask[word];
+			for (; mask; mask &= mask - 1) {
+				const auto slot = word * 32 + std::countr_zero(mask);
+				const auto *view = ShimViewOf(bound.srvs[slot]);
+				const auto *resource = view->resource;
+				const bool incomplete = view->incomplete();
+				if ((incomplete || (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+				    && !resource->foreign && scope->shaders[stage] && srv_may_be_declared(scope->shaders[stage], slot)) {
+					if (incomplete || scope->list->mInRenderPass || scope->list->mBundle)
+						return false;
+					if (!resources)
+						resources.emplace(scope->list);
+					const auto state = scope->compute ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+						: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+					if (!resources->TransitionView(view, state))
+						return false;
+				}
+				// Patch-only slots must pass the shared-table check before any descriptor is written.
+				if ((scope->patched_stages & (1u << stage)) && (scope->patched_srvs[stage][slot / 64] & (1ull << (slot % 64))))
+					continue;
+				apply_shader_resource(stage, slot, bound.srvs[slot]);
+			}
+		}
+		for (auto mask = bound.cb_mask; mask; mask &= mask - 1)
+			apply_constant_buffer(stage, std::countr_zero(mask), &bound);
+	}
+	return true;
+}
+
 // Makes the next draw or dispatch on the list use what the mod has bound in
 // place of what the game has, as far as that can be done. Whatever an earlier
 // call left on the list goes first: the mod may have unbound it since.
-static void apply_overrides(bool mod_draw)
+static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> &writes, const Dx12VariantTargets *targets = nullptr)
 {
 	const ShimState *mod = dx12_shim->shim_context->mState;
 	const Dx12CmdState *game = &scope->list->mState;
-	const Dx12ShaderStage *stages = scope->compute ? compute_stages : graphics_stages;
-	size_t stage_count = scope->compute ? ARRAYSIZE(compute_stages) : ARRAYSIZE(graphics_stages);
 	ID3D12GraphicsCommandList *list = scope->list->mOrig;
 	D3D12_GPU_DESCRIPTOR_HANDLE extra_tables[DX12_STAGE_COUNT];
 	D3D12_VERTEX_BUFFER_VIEW vb;
 	D3D12_INDEX_BUFFER_VIEW ib;
 	SkinOutput *first_output = NULL;
-	UINT slot, size, word, mask;
+	UINT slot, size, mask;
 	unsigned long bit;
-	size_t i;
 
 	restore_overrides();
 	// Before the bindings, which go by the shaders of the draw
 	scope->custom_failed = false;
-	apply_pipeline(mod, mod_draw, true);
-	if (scope->blend_overridden) {
-		list->OMSetBlendFactor(mod->blend_factor);
-		scope->blend_factor_changed = true;
-	}
-	if (scope->depth_stencil_overridden) {
-		list->OMSetStencilRef(mod->stencil_ref);
-		scope->stencil_ref_changed = true;
-	}
-	if (scope->extension.signature && !write_extra_tables(mod, extra_tables)) {
+	apply_pipeline(mod, mod_draw, PipelineMode::ExtendSignature, targets);
+	if (scope->extension.signature && !write_extra_tables(mod, extra_tables, writes)) {
 		static bool no_room;
 
 		log_once(&no_room, "Descriptors for registers of a mod's shaders the game's root signature has nothing for were unavailable, or a writable UAV was bound. The draw was made with the game's shaders.");
-		stats.custom_draws--;
-		stats.custom_extended--;
-		apply_pipeline(mod, mod_draw, false);
+		writes.reset();
+		if (scope->custom_stages) {
+			stats.custom_draws--;
+			stats.custom_extended--;
+		}
+		apply_pipeline(mod, mod_draw, PipelineMode::OriginalSignature, targets);
 	}
 	// With the game's heaps and tables the draw reads all it would have,
 	// but for what a mod binds through a table
@@ -5931,9 +6347,12 @@ static void apply_overrides(bool mod_draw)
 		scope->side_impossible = true;
 		// Those are in the side heap as well
 		if (scope->extension.signature) {
-			stats.custom_draws--;
-			stats.custom_extended--;
-			apply_pipeline(mod, mod_draw, false);
+			writes.reset();
+			if (scope->custom_stages) {
+				stats.custom_draws--;
+				stats.custom_extended--;
+			}
+			apply_pipeline(mod, mod_draw, PipelineMode::OriginalSignature, targets);
 		}
 	}
 	use_root_signature(scope->extension.signature);
@@ -5942,32 +6361,41 @@ static void apply_overrides(bool mod_draw)
 			list->SetGraphicsRootDescriptorTable(scope->extension.parameters[stage], extra_tables[stage]);
 	}
 
-	for (i = 0; i < stage_count; i++) {
-		const ShimStageState *bound = &mod->stages[stages[i]];
-
-		for (word = 0; word < ARRAYSIZE(bound->srv_mask); word++) {
-			for (mask = bound->srv_mask[word]; _BitScanForward(&bit, mask); mask &= mask - 1)
-				apply_shader_resource(stages[i], word * 32 + bit, bound->srvs[word * 32 + bit]);
+	bool ready = apply_bound_resources(mod, writes);
+	if (ready && (scope->custom_stages || scope->patched_stages) && !apply_shader_resources(mod, writes)) {
+		writes.reset();
+		if (scope->custom_stages) {
+			stats.custom_draws--;
+			stats.custom_extended -= scope->extension.signature != nullptr;
+			stats.custom_failed++;
 		}
-		for (mask = bound->cb_mask; _BitScanForward(&bit, mask); mask &= mask - 1)
-			apply_constant_buffer(stages[i], bit, bound);
-	}
-	if ((scope->custom_stages || scope->patched_stages) && !apply_unbound_shader_resources(mod)) {
-		restore_overrides();
-		use_root_signature(nullptr);
-		list->SetPipelineState(game->pipeline);
-		scope->variant = nullptr;
-		scope->extension.signature = nullptr;
-		scope->custom_stages = scope->patched_stages = 0;
+		restore_list();
 		scope->custom_failed = true;
-		for (auto stage : graphics_stages)
-			scope->shaders[stage] = scope->pipeline->shaders[stage];
-		return;
+		apply_pipeline(mod, mod_draw, PipelineMode::OriginalShaders, targets);
+		ready = apply_bound_resources(mod, writes);
+	}
+	if (!ready || (!scope->compute && !scope->variant && mod->topology != D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED
+	    && Dx12ShimTopologyType(mod->topology) != Dx12ShimTopologyType(game->topology))) {
+		writes.reset();
+		restore_list();
+		return false;
 	}
 	bind_changed_tables();
 
 	if (scope->compute)
-		return;
+		return true;
+	if (scope->blend_overridden) {
+		const auto inherit = static_cast<const ShimBlendState*>(mod->blend)->mInheritFactors;
+		FLOAT factors[4];
+		for (UINT i = 0; i < 4; ++i)
+			factors[i] = inherit & (1u << i) ? game->blend_factor[i] : mod->blend_factor[i];
+		list->OMSetBlendFactor(factors);
+		scope->blend_factor_changed = true;
+	}
+	if (scope->depth_stencil_overridden) {
+		list->OMSetStencilRef(mod->stencil_ref);
+		scope->stencil_ref_changed = true;
+	}
 
 	for (slot = 0; slot < ARRAYSIZE(mod->vbs) && slot < ARRAYSIZE(game->vertex_buffers); slot++) {
 		if (!mod->vbs[slot])
@@ -6100,6 +6528,7 @@ static void apply_overrides(bool mod_draw)
 		list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)mod->topology);
 		scope->topology_changed = true;
 	}
+	return true;
 }
 
 static void note_skin_draw_bindings(bool indexed, bool submitted = true)
@@ -6267,33 +6696,269 @@ static void note_mod_draw(bool indexed, UINT count, UINT start, bool apart = fal
 	Dx12DumpNote("%s\n", text);
 }
 
-static bool has_local_draw_targets(const ShimState &state)
+static bool has_draw_targets(const ShimState &state)
 {
-	const ShimStageState &ps = state.stages[DX12_STAGE_PS];
-	const ShimView *depth = ShimViewOf(state.dsv);
-	if (depth && depth->resource->foreign)
+	if (!state.targets_set)
 		return false;
-	if (!ps.shader && (!ps.shader_unbound || !depth))
-		return false;
+	if (state.stages[DX12_STAGE_VS].shader && (state.dsv || std::ranges::any_of(state.rtvs, [](auto *view) { return view != nullptr; })))
+		return true;
+	if (state.dsv != Dx12ScopeDepthStencil())
+		return true;
+	for (UINT i = 0; i < ARRAYSIZE(state.rtvs); ++i)
+		if (state.rtvs[i] != Dx12ScopeRenderTarget(i))
+			return true;
+	return false;
+}
 
-	bool any = depth != NULL;
-	for (auto *target : state.rtvs) {
-		const ShimView *view = ShimViewOf(target);
+static bool record_mod_draw(bool indexed, const ModDraw &draw);
+
+static bool draw_has_samples(const ShimState &mod, bool inherit_pipeline)
+{
+	const UINT mask = inherit_pipeline && (!mod.blend || static_cast<ShimBlendState*>(mod.blend)->mInheritSamples)
+		? scope->pipeline->sample_mask : mod.sample_mask;
+	if (mask & 1)
+		return true;
+	if (!mask)
+		return false;
+	const auto *view = ShimViewOf(mod.dsv);
+	if (!view) {
+		for (auto *rtv : mod.rtvs)
+			if ((view = ShimViewOf(rtv)))
+				break;
+	}
+	return !view || UINT(std::countr_zero(mask)) < view->resource->desc.SampleDesc.Count;
+}
+
+Dx12DepthStencilAccess Dx12DrawDepthStencilAccess(const ShimState &mod, bool inherit_pipeline)
+{
+	if (!draw_has_samples(mod, inherit_pipeline))
+		return {0, 0, true};
+	if (!mod.dsv)
+		return {0, 0};
+	if (mod.depth_stencil)
+		return Dx12DepthStencilAccess::From(static_cast<ShimDepthStencilState*>(mod.depth_stencil)->mDesc);
+	return inherit_pipeline ? scope->pipeline->depth_stencil : Dx12DepthStencilAccess{};
+}
+
+UINT Dx12DrawColorWrites(const ShimState &mod, bool inherit_pipeline)
+{
+	if (Dx12DrawDepthStencilAccess(mod, inherit_pipeline).blocks_color)
+		return 0;
+	const auto &ps = mod.stages[DX12_STAGE_PS];
+	UINT colors;
+	if (ps.shader) {
+		const auto *shader = inherit_pipeline ? mod_shader_form(&mod, DX12_STAGE_PS) : ShimShaderOf(ps.shader);
+		colors = shader->target_mask;
+	} else {
+		if (!inherit_pipeline || ps.shader_unbound || !Dx12ScopeHasShader(DX12_STAGE_PS))
+			return 0;
+		UINT64 added[2];
+		const auto *patched = patched_game_shader(&mod, DX12_STAGE_PS, added);
+		colors = (patched ? patched : scope->pipeline->shaders[DX12_STAGE_PS])->target_mask;
+	}
+	if (mod.blend) {
+		const auto &blend = *static_cast<ShimBlendState*>(mod.blend);
+		return colors & (inherit_pipeline ? Dx12ColorWriteMask(draw_blend_state(blend)) : Dx12ColorWriteMask(blend.mDesc));
+	}
+	return inherit_pipeline ? colors & scope->pipeline->color_writes : colors;
+}
+
+static bool draw_with_game_pipeline(const ShimState &mod, bool indexed, const ModDraw &draw)
+{
+	const auto &game = scope->list->mState;
+	if (!mod.viewport_count && !game.viewport_count)
+		return false;
+	Dx12VariantTargets targets = {};
+	if (mod.rasterizer)
+		targets.rasterizer = Dx12ShimRasterizer(static_cast<ShimRasterizerState*>(mod.rasterizer)->mDesc);
+
+	const auto *depth = ShimViewOf(mod.dsv);
+	const ShimView *first = nullptr;
+	auto compatible = [&](const ShimView *view) {
+		if (!view->handle.ptr || view->read_only_planes)
+			return false;
+		const auto &desc = view->resource->desc;
+		if (!first) {
+			first = view;
+			targets.samples = desc.SampleDesc;
+			return true;
+		}
+		const auto &other = first->resource->desc;
+		return desc.SampleDesc.Count == targets.samples.Count && desc.SampleDesc.Quality == targets.samples.Quality
+			&& max(1ull, desc.Width >> view->range.mip) == max(1ull, other.Width >> first->range.mip)
+			&& max(1u, desc.Height >> view->range.mip) == max(1u, other.Height >> first->range.mip)
+			&& view->range.slices == first->range.slices;
+	};
+	for (UINT i = 0; i < ARRAYSIZE(mod.rtvs); ++i) {
+		const auto *view = ShimViewOf(mod.rtvs[i]);
 		if (!view)
 			continue;
-		if (view->resource->foreign || !ps.shader)
+		if (i != targets.colors.NumRenderTargets || !compatible(view))
 			return false;
-		any = true;
+		if (view->incomplete() && (Dx12DrawColorWrites(mod, true) & (1u << i)))
+			return false;
+		targets.colors.RTFormats[targets.colors.NumRenderTargets++] = view->format;
 	}
-	return any;
+	if (depth) {
+		if (depth->incomplete(Dx12DrawDepthStencilAccess(mod, true).tests) || !compatible(depth))
+			return false;
+		targets.depth = depth->format;
+	}
+	if (!first || (indexed && !mod.ib && !game.index_buffer.BufferLocation))
+		return false;
+
+	Dx12GameListResources outputs(scope->list);
+	D3D12_CPU_DESCRIPTOR_HANDLE handles[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+	for (UINT i = 0; i < targets.colors.NumRenderTargets; ++i) {
+		const auto *view = ShimViewOf(mod.rtvs[i]);
+		if (!outputs.TransitionView(view, D3D12_RESOURCE_STATE_RENDER_TARGET))
+			return false;
+		handles[i] = view->handle;
+	}
+	if (depth && !outputs.TransitionView(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE))
+		return false;
+
+	std::optional<Dx12GameListResources> writes;
+	if (!apply_overrides(true, writes, &targets))
+		return false;
+	bool recorded = false;
+	if (scope->variant && !scope->custom_failed && (!indexed || !mod.ib || ShimResourceOf(mod.ib)->foreign || scope->index_replacement)) {
+		auto *list = scope->list->mOrig;
+		list->OMSetRenderTargets(targets.colors.NumRenderTargets, handles, FALSE, depth ? &depth->handle : nullptr);
+		Dx12ShimSetViewports(list, mod, &game);
+		recorded = record_mod_draw(indexed, draw);
+		if (recorded) {
+			outputs.CommitWrites();
+			if (writes)
+				writes->CommitWrites();
+		}
+	}
+	restore_list();
+	return recorded;
+}
+
+static Dx12GraphicsCommandList *draw_game_list(const ShimState &mod, bool indexed)
+{
+	if (auto *list = Dx12ScopeGameList())
+		return list;
+	for (auto *rtv : mod.rtvs)
+		if (rtv && Dx12ScopeGameList(ShimViewOf(rtv)->resource))
+			return scope->list;
+	if (mod.dsv && Dx12ScopeGameList(ShimViewOf(mod.dsv)->resource))
+		return scope->list;
+	if (indexed && mod.ib && Dx12ScopeGameList(ShimResourceOf(mod.ib)))
+		return scope->list;
+	if (mod.vbs_set)
+		for (auto *vb : mod.vbs)
+			if (vb && Dx12ScopeGameList(ShimResourceOf(vb)))
+				return scope->list;
+	for (auto stage : graphics_stages)
+		if (mod.stages[stage].shader && Dx12ScopeShaderList(mod, stage))
+			return scope->list;
+	return nullptr;
+}
+
+static bool inherits_game_pipeline(const ShimState &mod, bool indexed)
+{
+	const bool inherit_index = indexed && (!mod.ib || ShimResourceOf(mod.ib)->foreign);
+	const auto &ps = mod.stages[DX12_STAGE_PS];
+	const bool inherit_ps = !ps.shader && !ps.shader_unbound && Dx12ScopeHasShader(DX12_STAGE_PS);
+	return !mod.stages[DX12_STAGE_VS].shader || inherit_ps || inherit_index;
+}
+
+static void invalidate_draw_outputs(const ShimState &mod, bool inherit_pipeline)
+{
+	for (auto colors = Dx12DrawColorWrites(mod, inherit_pipeline); colors; colors &= colors - 1)
+		if (auto *view = ShimViewOf(mod.rtvs[std::countr_zero(colors)]))
+			view->set_incomplete(true);
+	if (auto *depth = ShimViewOf(mod.dsv))
+		depth->set_incomplete(true, Dx12DrawDepthStencilAccess(mod, inherit_pipeline).writes);
+
+	if (!mod.om_uav_mask)
+		return;
+	UINT64 used = 0;
+	for (auto stage : graphics_stages) {
+		const auto &bound = mod.stages[stage];
+		if (bound.shader) {
+			const auto *shader = inherit_pipeline ? mod_shader_form(&mod, stage) : ShimShaderOf(bound.shader);
+			used |= shader->reflected && !shader->unsupported_srv_range ? shader->uav_used : UINT64_MAX;
+		} else if (inherit_pipeline && !bound.shader_unbound) {
+			UINT64 added[2];
+			const auto *shader = patched_game_shader(&mod, stage, added);
+			if (!shader)
+				shader = scope->pipeline->shaders[stage];
+			if (shader)
+				used |= shader->reflected && !shader->unmasked ? shader->uav : UINT64_MAX;
+		}
+	}
+	Dx12ScopeFailedUavs(mod.om_uavs, used & mod.om_uav_mask, true);
+}
+
+static bool draw_apart(const ShimState &mod, bool indexed, const ModDraw &draw, bool inherit_pipeline)
+{
+	if (inherit_pipeline || !mod.viewport_count)
+		scope->game_list = Dx12DrawScope::GameList::Active;
+	auto draw_custom = [&](Dx12GameListResources *resources) {
+		if (!dx12_shim->shim_context->DrawApart(indexed, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance, resources))
+			return false;
+		stats.mod_draws++;
+		if (G->dx12_dump_hashes)
+			note_mod_draw(indexed, draw.count, draw.start, true);
+		return true;
+	};
+	auto *recording = draw_game_list(mod, indexed);
+	if (!recording)
+		return draw_custom(nullptr);
+	if (!Dx12ScopeBeginPipelineChange())
+		return false;
+	const auto &state = recording->mState;
+	D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT], depth = {};
+	for (UINT i = 0; i < state.render_target_count; i++) {
+		auto *view = ShimViewOf(Dx12ScopeRenderTarget(i));
+		if (!view)
+			return false;
+		targets[i] = view->handle;
+	}
+	if (state.has_depth_stencil) {
+		auto *view = ShimViewOf(Dx12ScopeDepthStencil());
+		if (!view)
+			return false;
+		depth = view->handle;
+	}
+
+	bool recorded;
+	if (inherit_pipeline)
+		recorded = draw_with_game_pipeline(mod, indexed, draw);
+	else {
+		Dx12GameListResources resources(recording);
+		recorded = draw_custom(&resources);
+		Dx12ScopeRestorePipeline(false);
+	}
+	auto *list = recording->mOrig;
+	list->OMSetRenderTargets(state.render_target_count, targets, FALSE, state.has_depth_stencil ? &depth : nullptr);
+	list->OMSetBlendFactor(state.blend_factor);
+	if (state.stencil_ref == state.back_stencil_ref)
+		list->OMSetStencilRef(state.stencil_ref);
+	else
+		list->OMSetFrontAndBackStencilRef(state.stencil_ref, state.back_stencil_ref);
+	list->RSSetViewports(state.viewport_count, state.viewports);
+	list->RSSetScissorRects(state.scissor_count, state.scissors);
+	list->IASetPrimitiveTopology(state.topology);
+	if (!inherit_pipeline && mod.vbs_set)
+		list->IASetVertexBuffers(0, ARRAYSIZE(state.vertex_buffers), state.vertex_buffers);
+	if (!inherit_pipeline && indexed)
+		list->IASetIndexBuffer(state.index_buffer.BufferLocation ? &state.index_buffer : nullptr);
+	return recorded;
 }
 
 bool Dx12CanBatchDraws()
 {
-	if (!scope || scope->compute || scope->confirm_skin || scope->post_skin != Dx12DrawScope::PostSkin::Inactive ||
+	if (!scope || scope->compute || scope->confirm_skin || scope->game_list != Dx12DrawScope::GameList::Inactive ||
 			G->dx12_dump_hashes || !scope->pipeline->shaders_known)
 		return false;
 	const auto &mod = *dx12_shim->shim_context->mState;
+	if (has_draw_targets(mod))
+		return false;
 	for (auto stage : graphics_stages) {
 		const auto *shader = scope->pipeline->shaders[stage];
 		if (mod.stages[stage].shader || mod.stages[stage].shader_unbound || (shader && (!shader->reflected || shader->has_uav)))
@@ -6319,11 +6984,35 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw)
 
 void Dx12ScopeDrawBatch(bool indexed, std::span<const ModDraw> draws)
 {
+	ShaderStats::mod_batches.add();
 	if (indexed && dx12_shim->shim_context->mState->ib_unbound)
 		return;
-	apply_overrides(true);
-	for (const auto &draw : draws)
-		record_mod_draw(indexed, draw);
+	std::optional<Dx12GameListResources> writes;
+	if (!apply_overrides(true, writes))
+		return;
+	bool recorded = false;
+	for (const auto &draw : draws) {
+		if (writes && recorded) {
+			D3D12_RESOURCE_BARRIER barrier = {};
+			barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			scope->list->mOrig->ResourceBarrier(1, &barrier);
+		}
+		recorded |= record_mod_draw(indexed, draw);
+	}
+	if (writes && recorded)
+		writes->CommitWrites();
+}
+
+static void begin_material_callbacks(MaterialDrawCallbacks &callbacks, DrawCallInfo &info)
+{
+	if (!MaterialCallbacksPending())
+		return;
+	const auto *shader = scope->pipeline->shaders[DX12_STAGE_PS];
+	if (!shader || !shader->dxil)
+		return;
+	const auto materials = ActiveMaterialSlots(dx12_shim->shim_context->mState->stages[DX12_STAGE_PS]);
+	if (materials.count)
+		DxilBeginMaterialCallbacks(shader, materials, callbacks, info);
 }
 
 void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
@@ -6336,6 +7025,7 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 		return;
 	}
 
+	ShaderStats::mod_batches.add();
 	if (scope->skin) {
 		if (indexed)
 			Dx12ScopeUnsupported("to draw with an index buffer where the game skins a mesh");
@@ -6351,24 +7041,33 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	// D3D11 reads every index as 0 without an index buffer, which draws
 	// nothing. The game's is still bound to its list here and would draw
 	// the game's mesh.
-	if (scope->post_skin == Dx12DrawScope::PostSkin::Failed || (indexed && mod->ib_unbound))
+	if (scope->game_list == Dx12DrawScope::GameList::Failed || (indexed && mod->ib_unbound))
 		return;
 
-	if (mod->stages[DX12_STAGE_VS].shader && has_local_draw_targets(*mod)) {
-		if (dx12_shim->shim_context->DrawApart(indexed, count, instances, start, base_vertex, start_instance)) {
-			stats.mod_draws++;
-			if (G->dx12_dump_hashes)
-				note_mod_draw(indexed, count, start, true);
-		} else {
+	if (has_draw_targets(*mod)) {
+		// Ordinary zero-count draws can still pin resources on the game list.
+		if (!count || !instances)
+			return;
+		const bool inherit_pipeline = inherits_game_pipeline(*mod, indexed);
+		if (!draw_apart(*mod, indexed, {count, instances, start, base_vertex, start_instance}, inherit_pipeline)) {
+			invalidate_draw_outputs(*mod, inherit_pipeline);
 			Dx12ScopeUnsupported("to draw to the mod's own render targets with the current bindings");
 		}
 		return;
 	}
 
-	apply_overrides(true);
+	const ModDraw args{count, instances, start, base_vertex, start_instance};
+	auto info = args.call_info(indexed);
+	MaterialDrawCallbacks callbacks;
+	begin_material_callbacks(callbacks, info);
+	if (info.skip || (indexed && mod->ib_unbound))
+		return;
+	std::optional<Dx12GameListResources> writes;
+	if (!apply_overrides(true, writes))
+		return;
 	const bool track_skin_draw = indexed && count && instances && scope->confirm_skin && scope->index_replacement && mod->skin_ib.override;
 	const SkinIndexDraw draw = { mod->skin_ib.override, scope->index_replacement, mod->ib_format, count, instances, start, base_vertex, start_instance };
-	if (track_skin_draw && defer_skin_index_draw()) {
+	if (track_skin_draw && !writes && defer_skin_index_draw()) {
 		scope->deferred_skin_draws.push_back(draw);
 		return;
 	}
@@ -6377,8 +7076,10 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	static const bool draw_with_game_shaders_instead = true;
 	if (scope->custom_failed && !draw_with_game_shaders_instead)
 		return;
-	if (!record_mod_draw(indexed, {count, instances, start, base_vertex, start_instance}))
+	if (!record_mod_draw(indexed, args))
 		return;
+	if (writes)
+		writes->CommitWrites();
 	if (track_skin_draw && (scope->skin_vb0_for_game
 	    || (scope->skin_vb0_replaced && !ShimResourceOf(mod->vbs[0])->skin_va && matches_pending_skin_index(true))))
 		scope->submitted_skin_draws.push_back(draw);
@@ -6417,7 +7118,7 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	opened->deferred_skin_draws.clear();
 	opened->submitted_skin_draws.clear();
 	opened->skin_draw_bindings.clear();
-	opened->post_skin = Dx12DrawScope::PostSkin::Inactive;
+	opened->game_list = Dx12DrawScope::GameList::Inactive;
 	opened->skin = NULL;
 	opened->skin_draw_override = nullptr;
 	opened->direct_skin_draw = false;
@@ -6486,6 +7187,7 @@ static void close_scope()
 	restore_list();
 	dx12_skin_variable_tracking = false;
 	scope->inferred_skin_variables.clear();
+	scope->targets.reset();
 	scope = NULL;
 	Dx12CloseForeignScope();
 }
@@ -6625,10 +7327,46 @@ static bool register_guard(CommandListExpression *expression, const CommandListC
 	return true;
 }
 
+// Linked callbacks invalidate only their own override. Reload destroys the
+// overrides together with the expressions referenced by the guards.
+static bool shader_draw_checks(ShaderOverride &shader, CommandListCheckedSlots &slots)
+{
+	if (!shader.draw_checks) {
+		RenderTrace::Span analysis("Shader.DrawChecks", UINT64(&shader));
+		auto checks = std::make_unique<ShaderOverride::DrawChecks>();
+		checks->only_checks = CommandListOnlyChecksTextureOverrides(&shader.command_list, &checks->slots)
+			&& CommandListOnlyChecksTextureOverrides(&shader.post_command_list, &checks->slots);
+		shader.draw_checks = std::move(checks);
+	}
+	if (!shader.draw_checks->only_checks)
+		return false;
+	const auto &extra = shader.draw_checks->slots;
+	// When combined lists might exceed a limit, keep the original analysis
+	// which can coalesce duplicate slots and select alternate branch guards.
+	if (slots.cb_count + extra.cb_count > std::size(slots.cbs)
+			|| slots.texture_count + extra.texture_count > std::size(slots.textures)
+			|| slots.guard_count + extra.guard_count > std::size(slots.guards)
+			|| slots.assignment_count + extra.assignment_count > std::size(slots.assignments))
+		return CommandListOnlyChecksTextureOverrides(&shader.command_list, &slots)
+			&& CommandListOnlyChecksTextureOverrides(&shader.post_command_list, &slots);
+	slots.vbs |= extra.vbs;
+	slots.ib |= extra.ib;
+	std::copy_n(extra.cbs, extra.cb_count, slots.cbs + slots.cb_count);
+	std::copy_n(extra.textures, extra.texture_count, slots.textures + slots.texture_count);
+	std::copy_n(extra.guards, extra.guard_count, slots.guards + slots.guard_count);
+	std::copy_n(extra.assignments, extra.assignment_count, slots.assignments + slots.assignment_count);
+	slots.cb_count += extra.cb_count;
+	slots.texture_count += extra.texture_count;
+	slots.guard_count += extra.guard_count;
+	slots.assignment_count += extra.assignment_count;
+	return true;
+}
+
 // With the lock held
 // The hashes are of the shaders the engine is told of, by stage and 0 for
 // none
-static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, bool patched_shader = false)
+static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, const Dx12PipelineInfo *graphics = nullptr,
+		bool patched_shader = false)
 {
 	CommandListCheckedSlots slots = {};
 	bool only_checks = !patched_shader;
@@ -6647,29 +7385,34 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, bool p
 		if (found == G->mShaderOverrideMap.end())
 			continue;
 		if (found->second.depth_filter != DepthBufferFilter::NONE
-		    || !CommandListOnlyChecksTextureOverrides(&found->second.command_list, &slots)
-		    || !CommandListOnlyChecksTextureOverrides(&found->second.post_command_list, &slots)) {
+		    || !shader_draw_checks(found->second, slots)) {
 			only_checks = false;
 			break;
 		}
 	}
 
+	filter->cb_count = 0;
 	for (i = 0; only_checks && i < slots.cb_count; i++) {
 		if (!Dx12ShaderStageFromType(slots.cbs[i].shader_type, &stage) || slots.cbs[i].slot > 255) {
 			only_checks = false;
 			break;
 		}
-		filter->cbs[i].stage = (BYTE)stage;
-		filter->cbs[i].slot = (BYTE)slots.cbs[i].slot;
+		const UINT slot = slots.cbs[i].slot;
+		if (graphics && (stage == DX12_STAGE_CS || !constant_buffer_bytes(graphics->shaders[stage], slot)))
+			continue;
+		filter->cbs[filter->cb_count++] = { (BYTE)stage, (BYTE)slot };
 	}
 
+	filter->texture_count = 0;
 	for (i = 0; only_checks && i < slots.texture_count; i++) {
 		if (!Dx12ShaderStageFromType(slots.textures[i].shader_type, &stage) || slots.textures[i].slot > 255) {
 			only_checks = false;
 			break;
 		}
-		filter->textures[i].stage = (BYTE)stage;
-		filter->textures[i].slot = (BYTE)slots.textures[i].slot;
+		const UINT slot = slots.textures[i].slot;
+		if (graphics && (stage == DX12_STAGE_CS || !srv_may_be_declared(graphics->shaders[stage], slot)))
+			continue;
+		filter->textures[filter->texture_count++] = { (BYTE)stage, (BYTE)slot };
 	}
 
 	filter->guards_zero = filter->guards_nonzero = 0;
@@ -6691,8 +7434,6 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, bool p
 	filter->only_checks = only_checks;
 	filter->vbs = slots.vbs;
 	filter->ib = slots.ib;
-	filter->cb_count = (BYTE)slots.cb_count;
-	filter->texture_count = (BYTE)slots.texture_count;
 	filter->override_generation = G->shader_override_generation;
 	InterlockedExchange(&filter->generation, (LONG)config_generation);
 }
@@ -6708,14 +7449,15 @@ static void work_out_filter(const Dx12PipelineInfo *pipeline, const Dx12ShaderIn
 	pipeline->filter.dxil_patched_stages = 0;
 	for (Dx12ShaderStage stage : graphics_stages) {
 		hashes[stage] = shaders[stage] ? shaders[stage]->hash : 0;
-		if (pipeline->shaders[DX12_STAGE_CS] || !shader_regex_dxil_groups || !shaders[stage]
-		    || !DxilGameShader(shaders[stage], DxilPatchUse::Draw, &added))
+		if (pipeline->shaders[DX12_STAGE_CS] || !shader_regex_dxil_groups || !shaders[stage])
+			continue;
+		const auto *patched = DxilGameShader(shaders[stage], DxilPatchUse::Draw, &added);
+		if (!patched)
 			continue;
 		pipeline->filter.dxil_patched_stages |= 1u << stage;
-		// One that adds no texture changes every draw of the shader
-		patched_shader |= !patch_added_textures(added, textures);
+		patched_shader |= patched->optional_patch_textures || !patch_added_textures(added, textures);
 	}
-	work_out_filter(&pipeline->filter, hashes, patched_shader);
+	work_out_filter(&pipeline->filter, hashes, pipeline->shaders[DX12_STAGE_CS] ? nullptr : pipeline, patched_shader);
 }
 
 void Dx12WorkOutFilter(Dx12DrawFilter *filter, const UINT64 *shader_hashes)
@@ -7096,9 +7838,6 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	const Dx12CmdState *game = &list->mState;
 	const Dx12RootSignatureInfo *signature;
 	Dx12DrawFilter worked_out;
-	DrawMemoKey memo_key;
-	DrawStamps stamps;
-	UINT memo_buffers = 0;
 	unsigned long slot;
 	LONG64 word;
 	UINT vbs, i;
@@ -7123,24 +7862,28 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 	if (reason != SLOW_NOT)
 		return reason;
 
-	stamps.count = 0;
-	stamps.total = 0;
-	stamps.whole = true;
-	stamps.buffers.count = 0;
-	stamps.buffers.complete = true;
-
 	signature = Dx12ListRootSignature(list, false);
 	if (signature && ini_params_reach_shaders(signature))
 		return SLOW_INI_PARAMS;
 
-	{
+	const UINT checked_vbs = worked_out.vbs & pipeline->vb_slots;
+	const bool check_ib = worked_out.ib && game->index_buffer.BufferLocation;
+	if (checked_vbs || check_ib) {
 		Profiling::Spike::SampledScope spike_buffers(Profiling::Spike::DX12_FILTER_BUFFERS);
+		DrawMemoKey memo_key;
+		DrawStamps stamps;
+		UINT memo_buffers = 0;
+		stamps.count = 0;
+		stamps.total = 0;
+		stamps.whole = true;
+		stamps.buffers.count = 0;
+		stamps.buffers.complete = true;
 
 		// What is not there is not looked up, see the Dx12Scope functions
 		memo_key.ib = game->index_buffer;
-		memo_key.ib_asked = worked_out.ib && game->index_buffer.BufferLocation;
+		memo_key.ib_asked = check_ib;
 		memo_key.vb_slots = 0;
-		for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
+		for (vbs = checked_vbs; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 			if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 				continue;
 			if (memo_buffers == DRAW_MEMO_BUFFERS) {
@@ -7159,7 +7902,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 			Profiling::Spike::reason(12, L"draws whose buffers the draw memo answered for");
 		} else {
 			Profiling::Spike::reason(13, L"draws whose buffers the draw memo did not answer for");
-			for (vbs = worked_out.vbs & pipeline->vb_slots; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
+			for (vbs = checked_vbs; _BitScanForward(&slot, vbs); vbs &= vbs - 1) {
 				if (slot >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[slot].BufferLocation)
 					continue;
 				reason = buffer_is_boring(&list->mBufferWrites, game->vertex_buffers[slot].BufferLocation,
@@ -7168,7 +7911,7 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 				if (reason != SLOW_NOT)
 					return reason;
 			}
-			if (worked_out.ib && game->index_buffer.BufferLocation
+			if (check_ib
 			    && buffer_is_boring(&list->mBufferWrites, game->index_buffer.BufferLocation, game->index_buffer.SizeInBytes,
 					PUBLISHED_INDEX_BUFFER, 0, NULL, &stamps) != SLOW_NOT)
 				return SLOW_IB;
@@ -7177,31 +7920,25 @@ static SlowReason draw_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		}
 	}
 
+	if (!worked_out.cb_count && !worked_out.texture_count)
+		return SLOW_NOT;
 	Profiling::Spike::SampledScope spike_views(Profiling::Spike::DX12_FILTER_VIEWS);
 	for (i = 0; i < worked_out.cb_count; i++) {
 		Dx12ShaderStage stage = (Dx12ShaderStage)worked_out.cbs[i].stage;
-		const Dx12ShaderInfo *shader = stage == DX12_STAGE_CS ? NULL : pipeline->shaders[stage];
 		UINT cb = worked_out.cbs[i].slot;
 
-		if (!shader || cb >= DX12_CB_SIZES || !shader->cb_bytes[cb])
-			continue;
-		auto cached = boring_constants_slot(stage, cb, shader->cb_bytes[cb], &word);
+		auto cached = boring_constants_slot(stage, cb, pipeline->shaders[stage]->cb_bytes[cb], &word);
 		if (*cached != word && (!signature || (signature->cbv_registers[stage] & (1u << cb))))
 			return SLOW_CB;
 	}
 
 	// What the engine is not shown is left out as it is there, see
 	// Dx12ScopeShaderResource
-	for (i = 0; i < worked_out.texture_count; i++) {
+	for (i = 0; signature && i < worked_out.texture_count; i++) {
 		Dx12ShaderStage stage = (Dx12ShaderStage)worked_out.textures[i].stage;
-		const Dx12ShaderInfo *shader = pipeline->shaders[stage];
 		UINT reg = worked_out.textures[i].slot;
 		Dx12DescriptorSlot view;
 
-		if (stage == DX12_STAGE_CS || !signature)
-			continue;
-		if (shader && shader->reflected && !shader->unbounded_srv && reg < 128 && !(shader->srv[reg / 64] & (1ull << (reg % 64))))
-			continue;
 		if (!Dx12ResolveRegister(game, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &view) || !view.resource)
 			continue;
 		if (!texture_is_boring(view.resource))
@@ -7282,11 +8019,12 @@ static void prime_filter(const Dx12PipelineInfo *pipeline)
 		Dx12ScopeIndexBuffer(&format);
 	for (i = 0; i < filter->cb_count; i++) {
 		Dx12ShaderStage stage = (Dx12ShaderStage)filter->cbs[i].stage;
-		const Dx12ShaderInfo *shader = stage == DX12_STAGE_CS ? NULL : pipeline->shaders[stage];
 		UINT cb = filter->cbs[i].slot;
 
-		if (shader && cb < DX12_CB_SIZES && shader->cb_bytes[cb])
-			publish_constants(stage, cb, shader->cb_bytes[cb]);
+		if (stage == DX12_STAGE_CS)
+			continue;
+		if (UINT bytes = constant_buffer_bytes(pipeline->shaders[stage], cb))
+			publish_constants(stage, cb, bytes);
 	}
 	for (i = 0; i < filter->texture_count; i++)
 		Dx12ScopeShaderResource((Dx12ShaderStage)filter->textures[i].stage, filter->textures[i].slot);
@@ -7412,7 +8150,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	SlowReason reason;
 	int stage;
 
-	if (!pipeline)
+	if (!pipeline || pipeline->shaders[DX12_STAGE_CS])
 		return false;
 	{
 		Profiling::Spike::Scope spike_filter(Profiling::Spike::DX12_FILTER);
@@ -7469,6 +8207,9 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	open_scope(&scope_storage, list, pipeline, false);
 
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, hashes);
+	std::optional<MaterialDrawCallbacks> callbacks;
+	if (!c.call_info.skip && !(indexed && dx12_shim->shim_context->mState->ib_unbound))
+		begin_material_callbacks(callbacks.emplace(), c.call_info);
 	if (G->analyse_frame)
 		Dx12FrameDumpDraw(list, pipeline, indexed, count, instances, start, base_vertex, start_instance);
 	if (timed)
@@ -7488,18 +8229,21 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	if (!skip_draw) {
 		Profiling::Spike::Scope spike_apply(Profiling::Spike::DX12_APPLY);
 		bool deferred = false;
-		if (scope->post_skin == Dx12DrawScope::PostSkin::Failed)
+		std::optional<Dx12GameListResources> writes;
+		if (scope->game_list == Dx12DrawScope::GameList::Failed)
 			restore_list();
-		else {
-			apply_overrides(false);
-			deferred = indexed && count && instances && defer_skin_index_draw();
+		else if (apply_overrides(false, writes)) {
+			deferred = !writes && indexed && count && instances && defer_skin_index_draw();
 		}
 		draw_game();
+		if (writes)
+			writes->CommitWrites();
 		if (!deferred && scope->confirm_skin && count && instances)
 			note_skin_draw_bindings(indexed);
 	}
 	if (timed)
 		times[3] = ticks();
+	callbacks.reset();
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
 	const auto &submitted = scope->submitted_skin_draws;
 	if (skip_draw && !index_unbound && (!indexed || list->mState.index_buffer.BufferLocation)
@@ -7628,7 +8372,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 
 	ran = dx12_shim->hacker_context->Dx12BeforeDispatch(&c, pipeline->shaders[DX12_STAGE_CS]->hash);
 	if (ran) {
-		apply_overrides(false);
+		std::optional<Dx12GameListResources> writes;
+		apply_overrides(false, writes);
 		list->mOrig->Dispatch(x, y, z);
 	}
 	dx12_shim->hacker_context->Dx12AfterDispatch(&c);
@@ -7691,12 +8436,16 @@ static void log_selected_shaders()
 // here, so the ones it has made pipelines of since the last frame are linked
 // up now.
 static size_t regex_linked_shaders;
+static HashSet patches_without_callbacks;
+static bool patches_changed;
 static LONGLONG regex_config_ready;
 
 void Dx12DrawPathConfigReloaded()
 {
 	refresh_skin_state();
 	regex_linked_shaders = 0;
+	patches_changed |= !patches_without_callbacks.empty();
+	patches_without_callbacks.clear();
 	DxilForgetOldPatches();
 	regex_config_ready = shader_regex_dxil_groups ? ShaderStats::now() : 0;
 	Dx12PrepareExistingPipelines();
@@ -7775,7 +8524,11 @@ static void link_shader_regex()
 		return;
 
 	for (const Dx12ShaderInfo *shader : found) {
-		link_shader_regex_groups(dx12_stage_names[shader->stage], shader->hash, shader->declarations, shader);
+		auto matches = DxilMatchedGroups(shader);
+		auto links = link_shader_regex_groups(dx12_stage_names[shader->stage], shader->hash, shader->declarations, shader, matches);
+		// Callback-free patches have no ShaderOverride to select this pipeline.
+		if (!matches.empty() && !links.linked)
+			patches_changed |= patches_without_callbacks.insert(shader->hash).second;
 
 		// The engine is shown a dispatch that skins as a draw with this
 		// shader for its vertex shader, see Dx12Dispatch
@@ -7869,10 +8622,11 @@ void Dx12DrawPathFrameEnded()
 		reported_epoch = dx12_shim_epoch;
 	}
 
-	if (seen_override_generation != G->shader_override_generation) {
+	if (patches_changed || seen_override_generation != G->shader_override_generation) {
+		patches_changed = false;
 		seen_override_generation = G->shader_override_generation;
 
-		hashes = new HashSet();
+		hashes = new HashSet(patches_without_callbacks);
 		for (const auto &entry : G->mShaderOverrideMap)
 			hashes->insert(entry.first);
 

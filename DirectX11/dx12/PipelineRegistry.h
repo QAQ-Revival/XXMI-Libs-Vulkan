@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <deque>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,13 +43,23 @@ enum : UINT16 {
 UINT16 Dx12BufferBinding(D3D_SHADER_INPUT_TYPE type, D3D_RESOURCE_RETURN_TYPE component, UINT stride);
 enum class ShaderResourceType : uint8_t;
 
+struct Dx12RawRead {
+	unsigned uav, srv;
+};
+
+// Returns the target count, with all slots marked writable if the signature is missing.
+UINT Dx12ReadPixelTargets(const void *bytecode, size_t size, UINT &mask);
+
 // One per distinct bytecode, never freed
 struct Dx12ShaderInfo {
+	struct DxilPatchState *patch_state = nullptr;
 	UINT64 hash;
 	Dx12ShaderStage stage;
 	UINT32 size;
 	// DXIL (shader model 6) as opposed to the DXBC that D3D11 also takes
 	bool dxil;
+	bool optional_patch_textures = false;
+	std::span<const Dx12RawRead> raw_reads;
 	// Whether the registers below could be read from the shader: PSV0
 	// for DXIL, RDEF for DXBC
 	bool reflected;
@@ -79,6 +91,7 @@ struct Dx12ShaderInfo {
 	UINT32 cb_bytes[DX12_CB_SIZES];
 	// How many render targets a pixel shader writes
 	UINT32 targets;
+	UINT target_mask = 0xff;
 	DxilInputRows input_rows;
 	DxilTargetIds target_ids;
 	// A copy of the shader as the game gave it, size bytes. Only kept
@@ -105,6 +118,13 @@ struct Dx12RootParameter {
 	// Root descriptors and constants
 	UINT reg;
 	UINT space;
+	UINT constant_offset = 0, constant_count = 0;
+	UINT64 constant_mask(UINT offset, UINT count) const
+	{
+		if (!count || offset >= constant_count || count > constant_count - offset)
+			return 0;
+		return (UINT64_MAX >> (D3D12_MAX_ROOT_COST - count)) << (constant_offset + offset);
+	}
 	// Descriptor tables
 	std::vector<Dx12RootRange> ranges;
 };
@@ -115,17 +135,23 @@ struct Dx12ExtraRegisters {
 	UINT64 srv[DX12_STAGE_COUNT][2];
 	UINT64 cbv[DX12_STAGE_COUNT];
 	UINT64 uav[DX12_STAGE_COUNT];
+
+	bool operator==(const Dx12ExtraRegisters &) const = default;
+};
+
+struct Dx12ExtensionLayout {
+	Dx12ExtraRegisters extra;
+	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+
+	bool operator==(const Dx12ExtensionLayout &other) const;
 };
 
 // The game's root signature with a descriptor table more for each stage that
 // has extra registers: the b registers of the stage in ascending order, then
 // its t registers, then its u registers, one descriptor each
-struct Dx12ExtendedSignature {
-	UINT64 key;
+struct Dx12ExtendedSignature : Dx12ExtensionLayout {
+	UINT64 blob_hash;
 	bool prepared;
-	Dx12ExtraRegisters extra;
-	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
-	// NULL where none is needed or it could not be made. Referenced.
 	ID3D12RootSignature *signature;
 	// The root parameter of the table of each stage, -1 for none
 	int parameters[DX12_STAGE_COUNT];
@@ -154,20 +180,26 @@ struct Dx12RootSignatureInfo {
 	// something for, with the register it was worked out for. 0 if it
 	// has not been.
 	mutable volatile LONG ini_params = 0;
-	mutable bool static_samplers_read = false;
+	mutable INIT_ONCE static_samplers_once = INIT_ONCE_STATIC_INIT;
 	mutable UINT static_samplers[DX12_STAGE_COUNT] = {};
 	// A draw keeps a pointer while the preparation worker can append another entry.
 	mutable std::deque<Dx12ExtendedSignature> extended;
+	mutable std::vector<Dx12ExtensionLayout> invalid_layouts;
+	// Shader combinations can outnumber layouts. Evicting a lookup never releases a signature.
+	struct ExtensionLookup {
+		UINT64 key;
+		Dx12ExtendedSignature *extension;
+		bool original;
+		bool valid;
+	};
+	mutable std::vector<ExtensionLookup> extension_lookup;
 
 	~Dx12RootSignatureInfo();
 };
 
-// Makes extended->signature from info and extended->extra, and sets
-// extended->parameters. Not where info has root constants, which a command
-// list does not record and so cannot be set again after the root signature
-// is changed, or where D3D12 refuses it.
-bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended);
-bool Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg);
+// S_FALSE means the original signature already covers the requested layout.
+HRESULT Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended);
+std::optional<bool> Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg);
 
 struct Dx12InputElement {
 	std::string semantic;
@@ -204,8 +236,59 @@ struct Dx12DrawFilter {
 	UINT dxil_patched_stages;
 };
 
+struct Dx12DepthStencilAccess {
+	UINT tests = D3D12_CLEAR_FLAG_DEPTH;
+	UINT writes = D3D12_CLEAR_FLAG_DEPTH;
+	bool blocks_color = false;
+
+	static Dx12DepthStencilAccess From(const auto &desc)
+	{
+		Dx12DepthStencilAccess access = {0, 0};
+		access.blocks_color = desc.DepthEnable && (D3D12_COMPARISON_FUNC)desc.DepthFunc == D3D12_COMPARISON_FUNC_NEVER;
+		if (desc.DepthEnable && !access.blocks_color) {
+			access.tests |= D3D12_CLEAR_FLAG_DEPTH;
+			if (desc.DepthWriteMask)
+				access.writes |= D3D12_CLEAR_FLAG_DEPTH;
+		}
+		if (desc.StencilEnable) {
+			access.tests |= D3D12_CLEAR_FLAG_STENCIL;
+			auto writes_stencil = [&](const decltype(desc.FrontFace) &face) {
+				if constexpr (requires { desc.StencilWriteMask; }) {
+					if (!desc.StencilWriteMask)
+						return false;
+				} else if (!face.StencilWriteMask)
+					return false;
+				const auto func = (D3D12_COMPARISON_FUNC)face.StencilFunc;
+				if (func != D3D12_COMPARISON_FUNC_ALWAYS && (D3D12_STENCIL_OP)face.StencilFailOp != D3D12_STENCIL_OP_KEEP)
+					return true;
+				if (func == D3D12_COMPARISON_FUNC_NEVER)
+					return false;
+				const bool depth_can_fail = desc.DepthEnable && (D3D12_COMPARISON_FUNC)desc.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS;
+				return (depth_can_fail && (D3D12_STENCIL_OP)face.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP)
+					|| (!access.blocks_color && (D3D12_STENCIL_OP)face.StencilPassOp != D3D12_STENCIL_OP_KEEP);
+			};
+			if (writes_stencil(desc.FrontFace) || writes_stencil(desc.BackFace))
+				access.writes |= D3D12_CLEAR_FLAG_STENCIL;
+		}
+		return access;
+	}
+};
+
+inline UINT Dx12ColorWriteMask(const auto &blend)
+{
+	UINT mask = 0;
+	for (UINT i = 0; i < ARRAYSIZE(blend.RenderTarget); ++i)
+		if (blend.RenderTarget[blend.IndependentBlendEnable ? i : 0].RenderTargetWriteMask)
+			mask |= 1u << i;
+	return mask;
+}
+
 struct Dx12PipelineInfo {
 	const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT];
+	Dx12DepthStencilAccess depth_stencil;
+	UINT color_writes = 0xff;
+	UINT sample_mask = UINT_MAX;
+	size_t blend_offset = 0;
 	// Whether those are all the shaders it has. Not so with a mesh shader,
 	// or where the description could not be read to its end.
 	bool shaders_known = true;
@@ -261,7 +344,17 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline);
 // What a pipeline of the game is made again with. Where nothing is given the
 // game's is kept.
+struct Dx12VariantTargets {
+	D3D12_RT_FORMAT_ARRAY colors;
+	DXGI_SAMPLE_DESC samples;
+	DXGI_FORMAT depth;
+	D3D12_RASTERIZER_DESC rasterizer;
+};
+
 struct Dx12PipelineVariantDesc {
+	const Dx12VariantTargets *targets;
+	D3D12_PRIMITIVE_TOPOLOGY_TYPE topology;
+	D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
 	// An input layout of a mod, hashed by the caller
 	UINT64 layout_hash;
 	const D3D12_INPUT_ELEMENT_DESC *elements;
@@ -273,6 +366,7 @@ struct Dx12PipelineVariantDesc {
 	// In place of the game's root signature, for registers of the mod's
 	// shaders the game's has nothing for (Dx12ExtendRootSignature)
 	ID3D12RootSignature *root_signature;
+	UINT64 root_hash;
 	// Output-merger state set by a CustomShader on the shim context
 	bool blend_override;
 	D3D12_BLEND_DESC blend;

@@ -25,6 +25,7 @@
 #include "../profiling.h"
 #include "../ShaderCache.h"
 #include "../ShaderStats.h"
+#include "../RenderTrace.h"
 
 const char *const dx12_stage_names[DX12_STAGE_COUNT] = { "vs", "ps", "gs", "hs", "ds", "cs" };
 
@@ -103,21 +104,28 @@ static bool same_string(Blob blob, UINT32 a, UINT32 b)
 // The output signature: a count, 4 bytes that are not used, and an element for
 // each output that starts with the offset of its semantic name. OSG1, which
 // DXIL has, puts a stream number before that and is 8 bytes longer.
-static UINT32 count_targets(Blob part, bool wide)
+UINT Dx12ReadPixelTargets(const void *bytecode, size_t size, UINT &mask)
 {
 	static const char name[] = "SV_Target";
-	UINT32 count, offset, i, targets = 0;
-	size_t size = wide ? 32 : 24;
-
-	if (!read32(part, 0, &count) || count > 64)
+	Blob container = { (const BYTE*)bytecode, size }, part;
+	const bool wide = find_part(container, "OSG1", &part);
+	mask = 0xff;
+	UINT32 count, offset, index, targets = 0, slots = 0;
+	if ((!wide && !find_part(container, "OSGN", &part)) || !read32(part, 0, &count) || count > 64)
 		return 0;
 
-	for (i = 0; i < count; i++) {
-		if (!read32(part, 8 + i * size + (wide ? 4 : 0), &offset))
+	for (UINT i = 0; i < count; i++) {
+		const size_t base = 8 + i * (wide ? 32 : 24) + (wide ? 4 : 0);
+		if (!read32(part, base, &offset) || offset >= part.size || !read32(part, base + 4, &index))
 			return 0;
-		if (offset < part.size && part.size - offset >= sizeof(name) && !_stricmp((const char*)part.data + offset, name))
+		if (part.size - offset >= sizeof(name) && !_strnicmp((const char*)part.data + offset, name, sizeof(name))) {
+			if (index >= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
+				return 0;
+			slots |= 1u << index;
 			targets++;
+		}
 	}
+	mask = slots;
 	return targets;
 }
 
@@ -447,6 +455,7 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 }
 
 struct GameShader : Dx12ShaderInfo {
+	DxilPatchState patch;
 	ShaderBindings declared;
 	std::string text;
 };
@@ -688,6 +697,7 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		return existing;
 
 	auto *info = new GameShader();
+	info->patch_state = &info->patch;
 	info->hash = hash;
 	info->stage = stage;
 	info->size = (UINT32)bytecode->BytecodeLength;
@@ -704,12 +714,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 			}
 		}
 	}
-	if (stage == DX12_STAGE_PS) {
-		if (find_part(container, "OSG1", &part))
-			info->targets = count_targets(part, true);
-		else if (find_part(container, "OSGN", &part))
-			info->targets = count_targets(part, false);
-	}
+	if (stage == DX12_STAGE_PS)
+		info->targets = Dx12ReadPixelTargets(container.data, container.size, info->target_mask);
 	{
 		Dx12ShaderTimer timer(dx12_shader_stats.reflection);
 		ShaderSamplers samplers;
@@ -793,6 +799,7 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 	info->flags = (D3D12_ROOT_SIGNATURE_FLAGS)signature_flags;
 	range_size = version >= 2 ? 24 : 20;
 
+	UINT constants = 0;
 	info->parameters.resize(count);
 	for (i = 0, pos = offset; i < count; i++, pos += 12) {
 		Dx12RootParameter *parameter = &info->parameters[i];
@@ -806,6 +813,13 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 		if (type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
 			if (!read32(rts, payload, &parameter->reg) || !read32(rts, (size_t)payload + 4, &parameter->space))
 				return false;
+			if (type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+				if (!read32(rts, (size_t)payload + 8, &parameter->constant_count) ||
+				    parameter->constant_count > D3D12_MAX_ROOT_COST - constants)
+					return false;
+				parameter->constant_offset = constants;
+				constants += parameter->constant_count;
+			}
 			continue;
 		}
 
@@ -855,8 +869,7 @@ static void signature_destroyed(void *object)
 	if (i != signatures.end()) {
 		info = i->second;
 		signatures.erase(i);
-		if (std::any_of(info->extended.begin(), info->extended.end(),
-				[](const Dx12ExtendedSignature &entry) { return entry.signature != NULL; })) {
+		if (!info->extended.empty()) {
 			// WARP can hold its root-signature lock while releasing private data.
 			schedule_release = retired_signatures.empty();
 			retired_signatures.push_back(info);
@@ -956,10 +969,8 @@ const Dx12RootSignatureInfo* Dx12FindRootSignature(ID3D12RootSignature *signatur
 
 Dx12RootSignatureInfo::~Dx12RootSignatureInfo()
 {
-	for (Dx12ExtendedSignature &made : extended) {
-		if (made.signature)
-			made.signature->Release();
-	}
+	for (Dx12ExtendedSignature &made : extended)
+		made.signature->Release();
 }
 
 // -----------------------------------------------------------------------------
@@ -1097,6 +1108,9 @@ static HRESULT serialize_extended(const Desc *game, VersionedSerializer serializ
 	}
 	if (parameters.size() > DX12_MAX_ROOT_ARGUMENTS)
 		return E_INVALIDARG;
+	// Recreating an unchanged signature can retain the original in its own extension cache.
+	if (parameters.size() == game->NumParameters && samplers.size() == game->NumStaticSamplers)
+		return S_FALSE;
 
 	desc.NumParameters = (UINT)parameters.size();
 	desc.pParameters = parameters.data();
@@ -1106,45 +1120,52 @@ static HRESULT serialize_extended(const Desc *game, VersionedSerializer serializ
 	return serialize(&versioned, blob, errors);
 }
 
-bool Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg)
+static BOOL CALLBACK read_static_samplers(PINIT_ONCE, void *context, void **)
 {
-	if (!info || reg >= 32)
-		return true;
-	if (!info->static_samplers_read) {
-		typedef HRESULT (WINAPI *Deserialize)(LPCVOID, SIZE_T, REFIID, void**);
-		HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-		Deserialize deserialize = d3d12 ? (Deserialize)GetProcAddress(d3d12, "D3D12CreateVersionedRootSignatureDeserializer") : NULL;
-		ID3D12VersionedRootSignatureDeserializer *decoder = NULL;
-		const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *signature = NULL;
-		if (!deserialize || FAILED(deserialize(info->blob.data(), info->blob.size(), IID_PPV_ARGS(&decoder)))
-		    || !(signature = decoder->GetUnconvertedRootSignatureDesc())) {
-			if (decoder)
-				decoder->Release();
-			return true;
+	const auto *info = static_cast<const Dx12RootSignatureInfo*>(context);
+	typedef HRESULT (WINAPI *Deserialize)(LPCVOID, SIZE_T, REFIID, void**);
+	HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+	Deserialize deserialize = d3d12 ? (Deserialize)GetProcAddress(d3d12, "D3D12CreateVersionedRootSignatureDeserializer") : NULL;
+	Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> decoder;
+	if (!deserialize || FAILED(deserialize(info->blob.data(), info->blob.size(), IID_PPV_ARGS(&decoder))))
+		return FALSE;
+	const auto *signature = decoder->GetUnconvertedRootSignatureDesc();
+	if (!signature)
+		return FALSE;
+	auto collect = [&](const auto &desc) {
+		for (UINT i = 0; i < desc.NumStaticSamplers; i++) {
+			const auto &sampler = desc.pStaticSamplers[i];
+			if (sampler.RegisterSpace || sampler.ShaderRegister >= 32)
+				continue;
+			for (UINT s = 0; s < DX12_STAGE_CS; s++)
+				if (sampler.ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL || sampler.ShaderVisibility == extra_visibility[s])
+					info->static_samplers[s] |= 1u << sampler.ShaderRegister;
 		}
-		auto collect = [&](const auto &desc) {
-			for (UINT i = 0; i < desc.NumStaticSamplers; i++) {
-				const auto &sampler = desc.pStaticSamplers[i];
-				if (sampler.RegisterSpace || sampler.ShaderRegister >= 32)
-					continue;
-				for (UINT s = 0; s < DX12_STAGE_CS; s++)
-					if (sampler.ShaderVisibility == D3D12_SHADER_VISIBILITY_ALL || sampler.ShaderVisibility == extra_visibility[s])
-						info->static_samplers[s] |= 1u << sampler.ShaderRegister;
-			}
-		};
-		switch (signature->Version) {
-		case D3D_ROOT_SIGNATURE_VERSION_1_0: collect(signature->Desc_1_0); break;
-		case D3D_ROOT_SIGNATURE_VERSION_1_1: collect(signature->Desc_1_1); break;
-		case D3D_ROOT_SIGNATURE_VERSION_1_2: collect(signature->Desc_1_2); break;
-		default: decoder->Release(); return true;
-		}
-		decoder->Release();
-		info->static_samplers_read = true;
+	};
+	switch (signature->Version) {
+	case D3D_ROOT_SIGNATURE_VERSION_1_0: collect(signature->Desc_1_0); break;
+	case D3D_ROOT_SIGNATURE_VERSION_1_1: collect(signature->Desc_1_1); break;
+	case D3D_ROOT_SIGNATURE_VERSION_1_2: collect(signature->Desc_1_2); break;
+	default: return FALSE;
 	}
+	return TRUE;
+}
+
+std::optional<bool> Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg)
+{
+	if (!info || reg >= 32 || !InitOnceExecuteOnce(&info->static_samplers_once, read_static_samplers,
+			const_cast<Dx12RootSignatureInfo*>(info), nullptr))
+		return {};
 	return !!(info->static_samplers[stage] & (1u << reg));
 }
 
-bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended)
+bool Dx12ExtensionLayout::operator==(const Dx12ExtensionLayout &other) const
+{
+	return extra == other.extra && std::ranges::equal(
+		std::as_bytes(std::span(samplers)), std::as_bytes(std::span(other.samplers)));
+}
+
+HRESULT Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended)
 {
 	static HRESULT (WINAPI *deserialize)(LPCVOID, SIZE_T, REFIID, void**);
 	static VersionedSerializer serialize;
@@ -1152,18 +1173,13 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 	ID3D12VersionedRootSignatureDeserializer *deserializer = NULL;
 	const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *game = NULL;
 	ID3DBlob *blob = NULL, *errors = NULL;
-	HRESULT hr = E_NOTIMPL;
 	int stage;
 
 	extended->signature = NULL;
 	for (stage = 0; stage < DX12_STAGE_COUNT; stage++)
 		extended->parameters[stage] = -1;
 	if (info->blob.empty())
-		return false;
-	for (const Dx12RootParameter &parameter : info->parameters) {
-		if (parameter.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
-			return false;
-	}
+		return E_INVALIDARG;
 
 	if (!loaded) {
 		// Not linked against, see Dx12ShimPipelineInit
@@ -1174,10 +1190,14 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 		loaded = true;
 	}
 	if (!deserialize || !serialize)
-		return false;
+		return E_NOTIMPL;
 
-	if (SUCCEEDED(deserialize(info->blob.data(), info->blob.size(), IID_PPV_ARGS(&deserializer)))
-	    && (game = deserializer->GetUnconvertedRootSignatureDesc()) != NULL) {
+	HRESULT hr = deserialize(info->blob.data(), info->blob.size(), IID_PPV_ARGS(&deserializer));
+	if (SUCCEEDED(hr)) {
+		game = deserializer->GetUnconvertedRootSignatureDesc();
+		hr = E_INVALIDARG;
+	}
+	if (game) {
 		switch (game->Version) {
 		case D3D_ROOT_SIGNATURE_VERSION_1_0:
 			hr = serialize_extended<D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_PARAMETER, D3D12_DESCRIPTOR_RANGE>(
@@ -1193,8 +1213,10 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 			break;
 		}
 	}
-	if (SUCCEEDED(hr))
+	if (hr == S_OK) {
+		extended->blob_hash = fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize());
 		hr = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&extended->signature));
+	}
 	if (FAILED(hr)) {
 		Dx12LogInfo("*** A root signature of the game could not be extended for registers of a mod's shaders: 0x%x %s\n", hr,
 			errors ? (const char*)errors->GetBufferPointer() : "");
@@ -1207,7 +1229,7 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 		blob->Release();
 	if (errors)
 		errors->Release();
-	return extended->signature != NULL;
+	return hr;
 }
 
 // -----------------------------------------------------------------------------
@@ -1228,41 +1250,85 @@ struct PipelineJob {
 	ComPtr<ID3D12DeviceChild> owner;
 	unsigned generation;
 	LONGLONG queued;
+	LONGLONG trace_queued;
 };
 
 std::mutex prepare_lock;
-std::deque<PipelineJob> prepare_queue;
-bool preparing_pipelines;
+struct PipelineQueue {
+	std::deque<PipelineJob> jobs;
+	bool running = false;
+};
 
+PipelineQueue shader_jobs, driver_jobs;
+
+template<bool Driver>
+void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module);
+
+// Called with prepare_lock held. A slow driver compilation must not block
+// patching shaders for unrelated draws.
+template<bool Driver>
+bool enqueue(const PipelineJob &job, unsigned limit)
+{
+	auto &queue = Driver ? driver_jobs : shader_jobs;
+	if (queue.jobs.size() >= limit) {
+		ShaderStats::queue_full.add();
+		return false;
+	}
+	if (!queue.running && !ShaderCache::submit_worker(prepare_worker<Driver>)) {
+		ShaderStats::submit_failed.add();
+		return false;
+	}
+	queue.running = true;
+	queue.jobs.push_back(job);
+	return true;
+}
+
+template<bool Driver>
 void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 {
 	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+	auto &queue = Driver ? driver_jobs : shader_jobs;
 	for (;;) {
 		PipelineJob job;
 		{
 			std::lock_guard lock(prepare_lock);
-			if (prepare_queue.empty()) {
-				preparing_pipelines = false;
+			if (queue.jobs.empty()) {
+				queue.running = false;
 				return;
 			}
-			job = std::move(prepare_queue.front());
-			prepare_queue.pop_front();
+			job = std::move(queue.jobs.front());
+			queue.jobs.pop_front();
 		}
 		ShaderStats::queue_wait.elapsed(job.queued);
 		auto info = job.info.lock();
 		if (!info)
 			continue;
+		RenderTrace::record(job.trace_queued, Driver ? "DX12.DriverQueueDelay" : "DX12.QueueDelay", UINT64(info.get()));
+		RenderTrace::Span worker(Driver ? "DX12.DriverWorker" : "DX12.Worker", UINT64(info.get()));
 		ShaderRegexConfigRead config;
 		if (job.generation != custom_shaders_generation.load() || !shader_regex_dxil_groups)
 			continue;
-		Dx12PreparePatchedPipeline(info.get(), job.owner.Get());
+		if constexpr (Driver) {
+			Dx12PreparePatchedPipeline(info.get(), job.owner.Get());
+		} else {
+			bool patched = false;
+			for (auto shader : info->shaders)
+				if (shader)
+					patched |= DxilGameShader(shader, DxilPatchUse::Prepare, nullptr) != nullptr;
+			if (patched) {
+				job.queued = ShaderStats::now();
+				job.trace_queued = RenderTrace::now();
+				std::lock_guard lock(prepare_lock);
+				enqueue<true>(job, dx12_patch_queue_limit.load());
+			}
+		}
 	}
 }
 
 bool patch_candidate(const Dx12PipelineInfo &info)
 {
 	return info.shaders_known && !info.creation.empty() && info.shaders[DX12_STAGE_VS]
-		&& info.shaders[DX12_STAGE_VS]->dxil;
+		&& info.shaders[DX12_STAGE_VS]->dxil && std::ranges::any_of(info.shaders, DxilMayPatchBase);
 }
 
 bool queue_pipeline(const std::shared_ptr<Dx12PipelineInfo> &info, ID3D12DeviceChild *owner, unsigned limit)
@@ -1270,17 +1336,9 @@ bool queue_pipeline(const std::shared_ptr<Dx12PipelineInfo> &info, ID3D12DeviceC
 	const auto generation = custom_shaders_generation.load();
 	if (info->queued_generation == generation)
 		return true;
-	if (prepare_queue.size() >= limit) {
-		ShaderStats::queue_full.add();
+	if (!enqueue<false>({info, owner, generation, ShaderStats::now(), RenderTrace::now()}, limit))
 		return false;
-	}
-	if (!preparing_pipelines && !ShaderCache::submit_worker(prepare_worker)) {
-		ShaderStats::submit_failed.add();
-		return false;
-	}
-	preparing_pipelines = true;
 	info->queued_generation = generation;
-	prepare_queue.push_back({info, owner, generation, ShaderStats::now()});
 	return true;
 }
 }
@@ -1305,9 +1363,11 @@ void Dx12PrepareExistingPipelines()
 	ReleaseSRWLockShared(&pipeline_lock);
 	std::deque<PipelineJob> stale;
 	std::lock_guard lock(prepare_lock);
-	while (!prepare_queue.empty() && prepare_queue.front().generation != custom_shaders_generation.load()) {
-		stale.push_back(std::move(prepare_queue.front()));
-		prepare_queue.pop_front();
+	for (auto queue : {&shader_jobs, &driver_jobs}) {
+		while (!queue->jobs.empty() && queue->jobs.front().generation != custom_shaders_generation.load()) {
+			stale.push_back(std::move(queue->jobs.front()));
+			queue->jobs.pop_front();
+		}
 	}
 	for (const auto &info : candidates)
 		if (!queue_pipeline(info, info->root_signature, limit))
@@ -1414,6 +1474,10 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_
 	info->shaders[DX12_STAGE_GS] = shader_info(DX12_STAGE_GS, &desc->GS);
 	info->shaders[DX12_STAGE_HS] = shader_info(DX12_STAGE_HS, &desc->HS);
 	info->shaders[DX12_STAGE_DS] = shader_info(DX12_STAGE_DS, &desc->DS);
+	info->depth_stencil = Dx12DepthStencilAccess::From(desc->DepthStencilState);
+	info->color_writes = Dx12ColorWriteMask(desc->BlendState);
+	info->blend_offset = offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, BlendState);
+	info->sample_mask = desc->SampleMask;
 	set_input_layout(info.get(), &desc->InputLayout);
 	set_input_slots_read(info.get(), &desc->VS);
 	keep_creation(info.get(), desc, sizeof(*desc), false, desc->pRootSignature);
@@ -1492,10 +1556,27 @@ static T* stream_value(BYTE *subobject)
 	return &reinterpret_cast<StreamSubobject<T>*>(subobject)->value;
 }
 
-// 0 for a subobject this code does not know
-static size_t subobject_size(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type)
+template <class T>
+static const T* stream_value(const BYTE *subobject)
 {
-#define SUBOBJECT(T) return sizeof(StreamSubobject<T>);
+	return &reinterpret_cast<const StreamSubobject<T>*>(subobject)->value;
+}
+
+// 0 for a subobject this code does not know
+static size_t subobject_size(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, BYTE *cache_key = nullptr)
+{
+	// Streams are pointer-aligned. The producer need not initialize the
+	// padding before or after each value, even for identical pipelines.
+	auto size = [cache_key]<typename T>() {
+		using Part = StreamSubobject<T>;
+		if (cache_key) {
+			constexpr auto offset = offsetof(Part, value);
+			std::fill(cache_key + sizeof(Part::type), cache_key + offset, BYTE{});
+			std::fill(cache_key + offset + sizeof(T), cache_key + sizeof(Part), BYTE{});
+		}
+		return sizeof(Part);
+	};
+#define SUBOBJECT(T) return size.operator()<T>();
 	switch (type) {
 		case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS:
 		case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS:
@@ -1581,6 +1662,17 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 			set_input_layout(info.get(), (const D3D12_INPUT_LAYOUT_DESC*)value);
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
 			signature = *(ID3D12RootSignature *const*)value;
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
+			info->blend_offset = pos + offsetof(StreamSubobject<D3D12_BLEND_DESC>, value);
+			info->color_writes = Dx12ColorWriteMask(*stream_value<D3D12_BLEND_DESC>(stream + pos));
+		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK)
+			info->sample_mask = *stream_value<UINT>(stream + pos);
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
+			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC>(stream + pos));
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC1>(stream + pos));
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC2>(stream + pos));
 		pos += size;
 	}
 	info->stream_bytes = (UINT)desc->SizeInBytes;
@@ -1630,9 +1722,29 @@ static const char* stage_list(UINT stages, char *text, size_t size)
 	return text;
 }
 
+template<class T>
+static void patch_rasterizer(T &dst, const D3D12_RASTERIZER_DESC &src)
+{
+	dst.FillMode = src.FillMode;
+	dst.CullMode = src.CullMode;
+	dst.FrontCounterClockwise = src.FrontCounterClockwise;
+	dst.DepthBias = static_cast<decltype(dst.DepthBias)>(src.DepthBias);
+	dst.DepthBiasClamp = src.DepthBiasClamp;
+	dst.SlopeScaledDepthBias = src.SlopeScaledDepthBias;
+	dst.DepthClipEnable = src.DepthClipEnable;
+	if constexpr (requires { dst.MultisampleEnable; }) {
+		dst.MultisampleEnable = src.MultisampleEnable;
+		dst.AntialiasedLineEnable = src.AntialiasedLineEnable;
+	}
+}
+
 static UINT64 variant_key(const Dx12PipelineVariantDesc *variant)
 {
 	UINT64 key = variant->layout_hash;
+	if (variant->topology)
+		key = key * 0x9e3779b97f4a7c15ull ^ (UINT64(variant->topology) << 32) ^ variant->strip_cut;
+	if (variant->targets)
+		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(variant->targets, sizeof(*variant->targets));
 	for (auto shader : variant->shaders)
 		key = key * 0x9e3779b97f4a7c15ull ^ (shader ? shader->hash : 0);
 	key = key * 0x9e3779b97f4a7c15ull ^ variant->removed_stages;
@@ -1647,6 +1759,147 @@ static UINT64 variant_key(const Dx12PipelineVariantDesc *variant)
 	if (variant->depth_stencil_override)
 		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(&variant->depth_stencil, sizeof(variant->depth_stencil));
 	return key;
+}
+
+static UINT64 adapter_identity(ID3D12Device *device)
+{
+	const auto luid = device->GetAdapterLuid();
+	static thread_local LUID last{};
+	static thread_local UINT64 identity;
+	if (last.LowPart == luid.LowPart && last.HighPart == luid.HighPart)
+		return identity;
+	last = luid;
+	ComPtr<IDXGIFactory4> factory;
+	ComPtr<IDXGIAdapter> adapter;
+	DXGI_ADAPTER_DESC desc;
+	LARGE_INTEGER version;
+	if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+			FAILED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))) ||
+			FAILED(adapter->GetDesc(&desc)) ||
+			FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version)))
+		return identity = 0;
+	const UINT hardware[] = {desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision};
+	return identity = fnv_64_buf(hardware, sizeof(hardware), version.QuadPart);
+}
+
+static std::optional<ShaderCache::File> pipeline_cache(ID3D12Device *device, const Dx12PipelineInfo *info,
+		const Dx12PipelineVariantDesc *variant, std::vector<BYTE> state)
+{
+	const auto adapter = adapter_identity(device);
+	if (!adapter)
+		return {};
+	UINT64 root = variant->root_hash;
+	if (!variant->root_signature && info->root_signature) {
+		auto signature = Dx12FindRootSignature(info->root_signature);
+		if (!signature || signature->blob.empty())
+			return {};
+		root = fnv_64_buf(signature->blob.data(), signature->blob.size());
+	}
+
+	// Hash the final descriptor with addresses replaced by their contents.
+	UINT64 code = 0, layout = 0;
+	auto shader = [&](D3D12_SHADER_BYTECODE &bytecode) {
+		if (bytecode.BytecodeLength)
+			code = fnv_64_buf(bytecode.pShaderBytecode, bytecode.BytecodeLength, code);
+		bytecode.pShaderBytecode = nullptr;
+	};
+	auto inputs = [&](D3D12_INPUT_LAYOUT_DESC &input) {
+		layout = fnv_64_buf(&input.NumElements, sizeof(input.NumElements), layout);
+		for (UINT i = 0; i < input.NumElements; i++) {
+			auto element = input.pInputElementDescs[i];
+			if (element.SemanticName)
+				layout = fnv_64_buf(element.SemanticName, strlen(element.SemanticName) + 1, layout);
+			element.SemanticName = nullptr;
+			layout = fnv_64_buf(&element, sizeof(element), layout);
+		}
+		std::memset(&input, 0, sizeof(input));
+	};
+	auto clear_padding = [](auto &field, auto *next) {
+		std::fill(reinterpret_cast<BYTE*>(&field + 1), reinterpret_cast<BYTE*>(next), BYTE{});
+	};
+	auto blend = [&](D3D12_BLEND_DESC &desc) {
+		for (auto &target : desc.RenderTarget)
+			clear_padding(target.RenderTargetWriteMask, &target + 1);
+	};
+	auto depth = [&](auto &desc) {
+		clear_padding(desc.StencilWriteMask, &desc.FrontFace);
+	};
+	if (!info->creation_stream) {
+		auto &desc = *reinterpret_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(state.data());
+		desc.pRootSignature = nullptr;
+		for (auto stage : {&desc.VS, &desc.PS, &desc.DS, &desc.HS, &desc.GS})
+			shader(*stage);
+		inputs(desc.InputLayout);
+		blend(desc.BlendState);
+		depth(desc.DepthStencilState);
+		clear_padding(desc.StreamOutput.NumEntries, &desc.StreamOutput.pBufferStrides);
+		clear_padding(desc.DepthStencilState, &desc.InputLayout);
+		clear_padding(desc.NodeMask, &desc.CachedPSO);
+		clear_padding(desc.Flags, &desc + 1);
+	} else {
+		for (size_t pos = 0; pos < state.size();) {
+			auto subobject = state.data() + pos;
+			auto type = *reinterpret_cast<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(subobject);
+			if (subobject_stage(type) != DX12_STAGE_COUNT)
+				shader(*stream_value<D3D12_SHADER_BYTECODE>(subobject));
+			else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)
+				inputs(*stream_value<D3D12_INPUT_LAYOUT_DESC>(subobject));
+			else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
+				*stream_value<ID3D12RootSignature*>(subobject) = nullptr;
+			else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT) {
+				auto &output = *stream_value<D3D12_STREAM_OUTPUT_DESC>(subobject);
+				clear_padding(output.NumEntries, &output.pBufferStrides);
+			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING) {
+				auto &views = *stream_value<D3D12_VIEW_INSTANCING_DESC>(subobject);
+				views.pViewInstanceLocations = nullptr;
+				clear_padding(views.ViewInstanceCount, &views.pViewInstanceLocations);
+				clear_padding(views.Flags, &views + 1);
+			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND)
+				blend(*stream_value<D3D12_BLEND_DESC>(subobject));
+			else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
+				depth(*stream_value<D3D12_DEPTH_STENCIL_DESC>(subobject));
+			else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+				depth(*stream_value<D3D12_DEPTH_STENCIL_DESC1>(subobject));
+			else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2) {
+				auto &desc = *stream_value<D3D12_DEPTH_STENCIL_DESC2>(subobject);
+				clear_padding(desc.FrontFace.StencilWriteMask, &desc.BackFace);
+				clear_padding(desc.BackFace.StencilWriteMask, &desc.DepthBoundsTestEnable);
+			}
+			pos += subobject_size(type, subobject);
+		}
+	}
+	return ShaderCache::File(G->SHADER_CACHE_PATH, ShaderCache::Kind::Pipeline,
+		{code, adapter, root, fnv_64_buf(state.data(), state.size(), layout), info->creation_stream, UINT(state.size())});
+}
+
+template<typename Create>
+static HRESULT create_pipeline(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
+		const std::vector<BYTE> &creation, D3D12_CACHED_PIPELINE_STATE *cached, ID3D12PipelineState **pipeline, Create create)
+{
+	std::optional<ShaderCache::File> file;
+	std::vector<BYTE> blob;
+	if (cached) {
+		RenderTrace::Span read("DX12.PipelineCache", UINT64(info));
+		file = pipeline_cache(device, info, variant, creation);
+		std::vector<uint32_t> groups;
+		if (file && file->load(blob, groups, 0) && !blob.empty())
+			*cached = {blob.data(), blob.size()};
+	}
+	const bool loaded = cached && cached->CachedBlobSizeInBytes;
+	auto start = RenderTrace::now();
+	auto hr = create();
+	if (loaded && SUCCEEDED(hr)) {
+		RenderTrace::record(start, "DX12.DriverPSO", UINT64(info), 0, "hit");
+		return hr;
+	}
+	if (loaded) {
+		*cached = {};
+		hr = create();
+	}
+	RenderTrace::record(start, "DX12.DriverPSO", UINT64(info), 0, loaded ? "retry" : file ? "miss" : "uncached");
+	if (SUCCEEDED(hr) && file)
+		file->save_async({}, {}, *pipeline);
+	return hr;
 }
 
 static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
@@ -1668,7 +1921,8 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 	char stages[32];
 	size_t pos, size;
 	bool has_signature = false;
-	bool changed_states = variant->blend_override || variant->sample_mask_override || variant->depth_stencil_override;
+	const bool cache = G->CACHE_SHADERS && G->dx12_cache_pipelines && G->SHADER_CACHE_PATH[0];
+	bool changed_states = variant->targets || variant->topology || variant->blend_override || variant->sample_mask_override || variant->depth_stencil_override;
 	HRESULT hr = S_OK;
 
 	for (stage = DX12_STAGE_VS; stage < DX12_STAGE_COUNT; stage = (Dx12ShaderStage)(stage + 1)) {
@@ -1711,16 +1965,33 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			desc->SampleMask = variant->sample_mask;
 		if (variant->depth_stencil_override)
 			desc->DepthStencilState = variant->depth_stencil;
+		if (variant->topology) {
+			desc->PrimitiveTopologyType = variant->topology;
+			desc->IBStripCutValue = variant->strip_cut;
+		}
+		if (const auto *targets = variant->targets) {
+			desc->NumRenderTargets = targets->colors.NumRenderTargets;
+			memcpy(desc->RTVFormats, targets->colors.RTFormats, sizeof(desc->RTVFormats));
+			desc->DSVFormat = targets->depth;
+			desc->SampleDesc = targets->samples;
+			if (targets->rasterizer.FillMode)
+				patch_rasterizer(desc->RasterizerState, targets->rasterizer);
+		}
 		desc->InputLayout.pInputElementDescs = elements;
 		desc->InputLayout.NumElements = count;
 		desc->CachedPSO = {};
 		if (!failed) {
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"a pipeline of the game with a mod's input layout");
 			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
-			hr = device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(&pipeline));
+			hr = create_pipeline(info, device, variant, creation, cache ? &desc->CachedPSO : nullptr, &pipeline,
+				[&] { return device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(&pipeline)); });
 		}
 	} else {
 		bool blend_patched = false, sample_mask_patched = false, depth_stencil_patched = false;
+		bool colors_patched = false, depth_format_patched = false, samples_patched = false, rasterizer_patched = false;
+		bool topology_patched = false, strip_cut_patched = false;
+		size_t cached_offset = SIZE_MAX;
+		const auto *targets = variant->targets;
 
 		for (pos = 0; !failed && pos < creation.size(); pos += size) {
 			BYTE *subobject = creation.data() + pos;
@@ -1743,6 +2014,30 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 				if (variant->root_signature)
 					*(ID3D12RootSignature**)value = variant->root_signature;
 				has_signature = true;
+			} else if (variant->topology && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) {
+				*stream_value<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(subobject) = variant->topology;
+				topology_patched = true;
+			} else if (variant->topology && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE) {
+				*stream_value<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(subobject) = variant->strip_cut;
+				strip_cut_patched = true;
+			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
+				*stream_value<D3D12_RT_FORMAT_ARRAY>(subobject) = targets->colors;
+				colors_patched = true;
+			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
+				*stream_value<DXGI_FORMAT>(subobject) = targets->depth;
+				depth_format_patched = true;
+			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC) {
+				*stream_value<DXGI_SAMPLE_DESC>(subobject) = targets->samples;
+				samples_patched = true;
+			} else if (targets && targets->rasterizer.FillMode && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
+				patch_rasterizer(*stream_value<D3D12_RASTERIZER_DESC>(subobject), targets->rasterizer);
+				rasterizer_patched = true;
+			} else if (targets && targets->rasterizer.FillMode && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1) {
+				patch_rasterizer(*stream_value<D3D12_RASTERIZER_DESC1>(subobject), targets->rasterizer);
+				rasterizer_patched = true;
+			} else if (targets && targets->rasterizer.FillMode && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2) {
+				patch_rasterizer(*stream_value<D3D12_RASTERIZER_DESC2>(subobject), targets->rasterizer);
+				rasterizer_patched = true;
 			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND && variant->blend_override) {
 				*stream_value<D3D12_BLEND_DESC>(subobject) = variant->blend;
 				blend_patched = true;
@@ -1763,6 +2058,7 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 				depth_stencil_patched = true;
 			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) {
 				*(D3D12_CACHED_PIPELINE_STATE*)value = {};
+				cached_offset = pos;
 			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT) {
 				D3D12_STREAM_OUTPUT_DESC *output = (D3D12_STREAM_OUTPUT_DESC*)value;
 
@@ -1780,8 +2076,25 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, variant->sample_mask);
 		if (!failed && variant->depth_stencil_override && !depth_stencil_patched)
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, variant->depth_stencil);
-		// A subobject is not made up for a stage the game's stream has
-		// none for: the stream would have to be put together again
+		if (!failed && variant->topology && !topology_patched)
+			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, variant->topology);
+		if (!failed && variant->strip_cut && !strip_cut_patched)
+			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, variant->strip_cut);
+		if (!failed && targets) {
+			if (!colors_patched)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets->colors);
+			if (!depth_format_patched && targets->depth != DXGI_FORMAT_UNKNOWN)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, targets->depth);
+			if (!samples_patched)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, targets->samples);
+			if (!rasterizer_patched && targets->rasterizer.FillMode)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, targets->rasterizer);
+			if (mod_stages & ~patched & (1u << DX12_STAGE_GS)) {
+				const auto *gs = shaders[DX12_STAGE_GS];
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE{gs->bytecode, gs->size});
+				patched |= 1u << DX12_STAGE_GS;
+			}
+		}
 		if (!failed && (mod_stages & ~patched))
 			failed = "the game's pipeline state stream has no subobject for a shader of the mod's";
 		if (!failed && variant->root_signature && !has_signature)
@@ -1789,11 +2102,17 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 		if (!failed && FAILED(device->QueryInterface(IID_PPV_ARGS(&device2))))
 			failed = "the device takes no pipeline state streams";
 		if (!failed) {
+			if (cache && cached_offset == SIZE_MAX) {
+				cached_offset = creation.size();
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, D3D12_CACHED_PIPELINE_STATE{});
+			}
 			D3D12_PIPELINE_STATE_STREAM_DESC desc = { creation.size(), creation.data() };
 
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"a pipeline of the game with a mod's input layout");
 			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
-			hr = device2->CreatePipelineState(&desc, IID_PPV_ARGS(&pipeline));
+			auto cached = cache ? stream_value<D3D12_CACHED_PIPELINE_STATE>(creation.data() + cached_offset) : nullptr;
+			hr = create_pipeline(info, device, variant, creation, cached, &pipeline,
+				[&] { return device2->CreatePipelineState(&desc, IID_PPV_ARGS(&pipeline)); });
 		}
 		if (device2)
 			device2->Release();
@@ -1866,12 +2185,15 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 			return pipeline;
 		}
 		ShaderStats::Timer wait(ShaderStats::draw_wait);
+		RenderTrace::Span waiting("DX12.PipelineWait", UINT64(info), key);
 		SleepConditionVariableSRW(&info->variant_ready, &info->variants_lock, INFINITE, 0);
 	}
 	variants.push_back({key, nullptr, true});
 	ReleaseSRWLockExclusive(&info->variants_lock);
 
+	RenderTrace::Span creation(preparing ? "DX12.PreparePSO" : "DX12.DrawPSO", UINT64(info), key);
 	auto pipeline = make_variant(info, device, variant, why_failed, retry_patch, preparing);
+	creation.result = pipeline ? "created" : retry_patch ? "retry" : "failed";
 
 	AcquireSRWLockExclusive(&info->variants_lock);
 	auto entry = std::ranges::find(variants, key, &Dx12PipelineInfo::Variant::key);

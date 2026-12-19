@@ -2,6 +2,7 @@
 // version of LockResourceCreationMode:
 #include "lock.h"
 #include "ShaderStats.h"
+#include "ShaderRegex.h"
 
 #include "CommandList.h"
 #include "CommandSimd.h"
@@ -2902,7 +2903,7 @@ static bool note_checked_slot(CheckTextureOverrideCommand *check, CommandListChe
 
 static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of_draw = false);
 static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value);
-static const std::shared_ptr<CommandListEvaluatable>& undecided_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable);
+static const std::shared_ptr<CommandListEvaluatable>& guard_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable, bool nonzero);
 
 static bool note_assignment(CommandListVariable *var, int param_idx, float DirectX::XMFLOAT4::*param_component,
 		CommandListExpression *expression, float val, CommandListCheckedSlots *slots)
@@ -2931,9 +2932,6 @@ static bool note_guard(CommandListExpression *expression, bool nonzero, CommandL
 {
 	unsigned i;
 
-	if (!expression_is_stateless(expression->evaluatable.get()))
-		return false;
-
 	for (i = 0; i < slots->guard_count; i++) {
 		if (slots->guards[i].expression == expression)
 			return slots->guards[i].nonzero == nonzero;
@@ -2960,12 +2958,6 @@ static bool branch_only_checks_texture_overrides(CommandList *pre, CommandList *
 
 static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheckedSlots *slots, unsigned depth)
 {
-	// A list of a game's draw on D3D12 or Vulkan starts with no render
-	// target, depth target or pixel shader UAV bound, and only a command
-	// that binds one would change that, which is no check. So a list that
-	// gets to be judged as only checking finds them unbound, and only the
-	// branch a condition of nothing else would take can run, see
-	// dx12_lists_see_game_targets.
 	CommandListExpression *guard = &branch->expression;
 	float known;
 	if (known_on_game_draw(branch->expression.evaluatable.get(), &known)) {
@@ -2989,7 +2981,9 @@ static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheck
 	if (if_true == if_false)
 		return true;
 
-	const std::shared_ptr<CommandListEvaluatable> &undecided = undecided_on_game_draw(branch->expression.evaluatable);
+	const auto &undecided = guard_on_game_draw(branch->expression.evaluatable, if_true);
+	if (!expression_is_stateless(undecided.get()))
+		return false;
 	if (undecided != branch->expression.evaluatable) {
 		branch->undecided_on_game_draw.evaluatable = undecided;
 		guard = &branch->undecided_on_game_draw;
@@ -2999,11 +2993,9 @@ static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheck
 
 bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandListCheckedSlots *slots, unsigned depth)
 {
-	// Bounds circular references:
-	if (depth > 8)
+	// A redirect can change the commands after the draw filter has been cached.
+	if (depth > 8 || command_list->runtime_populated)
 		return false;
-
-	command_list = command_list->ResolveCommandList();
 
 	for (auto &command : command_list->commands) {
 		CommandListCommand *cmd = command.get();
@@ -3388,6 +3380,9 @@ void DrawCommand::run(CommandListState *state)
 
 	if (dx12_override)
 		Dx12SetSkinDrawOverride(saved_override);
+
+	if (state->resolved_count && mHackerContext->IsDx12ShimContext())
+		invalidate_resolved_resources(state);
 
 	if (GpuWatch::enabled) {
 		UINT64 hashes[5];
@@ -4657,7 +4652,7 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 	for (auto &input : inherited) {
 		auto view = ShimViewOf(cs.srvs[input.slot]);
 		if (!view || view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER || view->resource->foreign
-		    || view->resource->post_skin_frame || ShimNotReady(view->resource) || !view->resource->resource
+		    || view->resource->game_write_frame || ShimNotReady(view->resource) || !view->resource->resource
 		    || view->desc12.srv.Buffer.FirstElement || view->desc12.srv.Buffer.StructureByteStride != shader.srv_buffer[input.slot]
 		    || UINT64(view->desc12.srv.Buffer.NumElements) * shader.srv_buffer[input.slot] != view->resource->byte_width) {
 			_RunCommandList(&list, state);
@@ -4867,6 +4862,18 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	if (custom_shader->blend_override) {
 		mOrigContext1->OMGetBlendState(&saved_blend, saved_blend_factor, &saved_sample_mask);
 		custom_shader->merge_blend_states(saved_blend, saved_blend_factor, saved_sample_mask, mOrigDevice1);
+		if (custom_shader->blend_override == 2 && custom_shader->blend_state && is_shim_device(mOrigDevice1)) {
+			auto *merged = static_cast<ShimBlendState*>(custom_shader->blend_state);
+			auto *outer = static_cast<ShimBlendState*>(saved_blend);
+			if (outer)
+				memcpy_masked_merge(&merged->mInherit, &outer->mInherit, &custom_shader->blend_mask, sizeof(merged->mInherit));
+			else
+				merged->mInherit = custom_shader->blend_mask;
+			for (UINT i = 0; i < 4; ++i)
+				if (custom_shader->blend_factor_merge_mask[i] && (!outer || (outer->mInheritFactors & (1u << i))))
+					merged->mInheritFactors |= 1u << i;
+			merged->mInheritSamples = custom_shader->blend_sample_mask_merge_mask && (!outer || outer->mInheritSamples);
+		}
 		mOrigContext1->OMSetBlendState(custom_shader->blend_state, custom_shader->blend_factor, custom_shader->blend_sample_mask);
 	}
 	if (custom_shader->depth_stencil_override) {
@@ -4890,8 +4897,22 @@ void RunCustomShaderCommand::run(CommandListState *state)
 		mOrigContext1->PSSetSamplers(0, 1, &custom_shader->sampler_state);
 	if (save_viewports)
 		mOrigContext1->RSGetViewports(&num_viewports, saved_viewports);
-	if (save_outputs)
-		save_om_state(mOrigContext1, &om_state);
+	// The D3D12 fallback uses the shim context without enabling direct shim commands.
+	auto *vk_state = save_outputs && VkInDrawScope() && dx12_shim && mOrigContext1 == dx12_shim->shim_context
+		? dx12_shim->shim_context->mState : nullptr;
+	std::optional<UINT> inherited_rtv_limit;
+	if (save_outputs) {
+		if (vk_state && !vk_state->targets_set) {
+			// OMGetRenderTargets exposes Vulkan framebuffer metadata. Rebinding it
+			// would turn the next offscreen draw into a draw on the game's targets.
+			inherited_rtv_limit = vk_state->game_rtv_limit;
+			om_state = {};
+			om_state.NumUAVs = ARRAYSIZE(om_state.uavs);
+			mOrigContext1->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, om_state.NumUAVs, om_state.uavs);
+		} else {
+			save_om_state(mOrigContext1, &om_state);
+		}
+	}
 
 	// Run the command lists. This should generally include a draw or
 	// dispatch call, or call out to another command list which does.
@@ -4932,6 +4953,10 @@ void RunCustomShaderCommand::run(CommandListState *state)
 		// Rebinding the outputs unbinds any t slot that views them, so a pending write has to land first:
 		flush_slot_cache(state);
 		restore_om_state(mOrigContext1, &om_state);
+		if (inherited_rtv_limit) {
+			vk_state->targets_set = false;
+			vk_state->game_rtv_limit = *inherited_rtv_limit;
+		}
 		state->mHackerContext->ForgetDrawOutputViews();
 		if (state->slot_cache)
 			state->slot_cache->OnOutputsChanged();
@@ -5285,10 +5310,15 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 			}
 		}
 
-		ShaderOverrideMap::iterator override = lookup_shaderoverride(hash);
-		if (override == G->mShaderOverrideMap.end())
-			return 0.0;
-		return override->second.filter_index != FLT_MAX ? override->second.filter_index : 1.0f;
+		const auto *override = mHackerContext->LookupShaderOverride(hash);
+		if (override && override->filter_index != FLT_MAX)
+			return override->filter_index;
+		if (shader_target.shader_type == L'p') {
+			const auto filter = MaterialCallbackFilter();
+			if (filter != FLT_MAX)
+				return filter;
+		}
+		return override ? 1.0f : 0.0f;
 	}
 
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::SHADER)
@@ -5962,6 +5992,10 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 			return 0;
 		case ParamOverrideType::DX12:
 			return dx12_shim ? 1.0f : 0.0f;
+		case ParamOverrideType::DLL_GAME_TARGETS:
+			return 1.0f;
+		case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
+			return VkModsHaveDevice() ? 0.0f : 1.0f;
 		case ParamOverrideType::DLL_SAMPLER_SLOTS:
 			// SamplerBindCommand ignores *-s# lines on D3D12 and Vulkan
 			return dx12_shim ? 0.0f : 1.0f;
@@ -7557,6 +7591,8 @@ static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::INI_PARAM:
 			case ParamOverrideType::DX12:
+			case ParamOverrideType::DLL_GAME_TARGETS:
+			case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
 			case ParamOverrideType::DLL_SAMPLER_SLOTS:
 				return true;
 			case ParamOverrideType::VARIABLE:
@@ -7640,17 +7676,6 @@ DEFINE_OPERATOR(or_operator,            "||", (lhs || rhs));
 
 // TODO: Ternary if operator
 
-static bool is_unbound_on_game_draw(const ResourceCopyTarget &target)
-{
-	if (target.type == ResourceCopyTargetType::EMPTY)
-		return true;
-	if (dx12_lists_see_game_targets || !is_static_pipeline_slot(target))
-		return false;
-	return target.type == ResourceCopyTargetType::RENDER_TARGET
-	    || target.type == ResourceCopyTargetType::DEPTH_STENCIL_TARGET
-	    || (target.type == ResourceCopyTargetType::UNORDERED_ACCESS_VIEW && target.shader_type == L'p');
-}
-
 // What the expression evaluates to in a list of a game's draw before anything
 // is bound, where that does not depend on the draw or on variables, see
 // if_only_checks_texture_overrides
@@ -7666,12 +7691,14 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 		switch (operand->type) {
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::DX12:
+			case ParamOverrideType::DLL_GAME_TARGETS:
+			case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
 			case ParamOverrideType::DLL_SAMPLER_SLOTS:
 				*value = operand->evaluate(NULL, dx12_shim->hacker_device);
 				return true;
 			case ParamOverrideType::TEXTURE:
 				if (operand->texture_filter_target.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE
-				    || !is_unbound_on_game_draw(operand->texture_filter_target))
+				    || operand->texture_filter_target.type != ResourceCopyTargetType::EMPTY)
 					return false;
 				// As process_texture_filter has it for no resource
 				*value = -0.0f;
@@ -7703,20 +7730,53 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 	return true;
 }
 
-// For an expression known_on_game_draw does not know: the part of it that tells
-// whether it is zero there, which is less than all of it where a side of && or
-// || is known, as that side cannot be the one that decides.
-static const std::shared_ptr<CommandListEvaluatable>& undecided_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable)
+static bool is_slot_test(CommandListEvaluatable *expression)
 {
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable.get());
-	float known;
+	if (auto *operand = expression->as_operand) {
+		if (operand->type != ParamOverrideType::TEXTURE)
+			return operand->type == ParamOverrideType::VALUE;
+		const auto &target = operand->texture_filter_target;
+		if (target.type == ResourceCopyTargetType::EMPTY)
+			return target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE;
+		if (!is_static_pipeline_slot(target))
+			return false;
+		switch (target.evaluation_mode) {
+		case ResourceCopyTargetEvaluationMode::RESOURCE:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_FORMAT:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_MIPS:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS:
+			return true;
+		default:
+			return false;
+		}
+	}
+	auto *op = dynamic_cast<CommandListOperator*>(expression);
+	return op && is_deterministic_operator(op) && (!op->lhs || is_slot_test(op->lhs.get())) && is_slot_test(op->rhs.get());
+}
 
-	if (!dynamic_cast<and_operatorT*>(op) && !dynamic_cast<or_operatorT*>(op))
+// A false operand proves an AND false, and a true operand proves an OR
+// true. When that selects the checks-only branch, a guard can watch just
+// that operand. If the guard stops holding the full condition must run.
+static const std::shared_ptr<CommandListEvaluatable>& guard_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable, bool nonzero)
+{
+	auto *op = dynamic_cast<CommandListOperator*>(evaluatable.get());
+	const bool is_or = dynamic_cast<or_operatorT*>(op) != nullptr;
+	if (!is_or && !dynamic_cast<and_operatorT*>(op))
 		return evaluatable;
+	float known;
 	if (known_on_game_draw(op->lhs.get(), &known))
-		return undecided_on_game_draw(op->rhs);
+		return guard_on_game_draw(op->rhs, nonzero);
 	if (known_on_game_draw(op->rhs.get(), &known))
-		return undecided_on_game_draw(op->lhs);
+		return guard_on_game_draw(op->lhs, nonzero);
+	if (is_or == nonzero) {
+		if (is_slot_test(op->rhs.get()))
+			return guard_on_game_draw(op->lhs, nonzero);
+		if (is_slot_test(op->lhs.get()))
+			return guard_on_game_draw(op->rhs, nonzero);
+	}
 	return evaluatable;
 }
 
@@ -8322,8 +8382,6 @@ static __forceinline float apply_operator(const ExpressionStep &step, float lhs,
 	return step.op->evaluate(lhs, rhs);
 }
 
-// The value of a step that is a plain operand, as the loop of evaluate() reads
-// it into the stack. Calls and operators require the evaluation loop.
 static inline const float *expression_operand(const ExpressionStep &step)
 {
 	if (step.kind == ExpressionStep::Kind::VALUE)
@@ -8392,20 +8450,19 @@ float CommandListExpression::evaluate(CommandListState *state, HackerDevice *dev
 	if (steps.empty() || !(state || device))
 		return evaluate_operand_or_call(evaluatable.get(), state, device);
 
-	// Nearly every condition a mod writes compares two plain operands, most
-	// often a variable with a constant. That needs neither the stack nor the
-	// loop:
-	float stack[MAX_EXPRESSION_STACK], lhs, rhs;
+	auto operand = [&](const ExpressionStep &step) {
+		if (const float *value = expression_operand(step))
+			return *value;
+		return step.evaluatable->evaluate(state, device);
+	};
 	if (steps.size() == 3 && steps[2].kind == ExpressionStep::Kind::BINARY) {
-		const float *right = expression_operand(steps[0]), *left = expression_operand(steps[1]);
-		if (right && left)
-			return apply_operator(steps[2], *left, *right);
+		const float right = operand(steps[0]);
+		return apply_operator(steps[2], operand(steps[1]), right);
 	}
-	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY) {
-		if (const float *right = expression_operand(steps[0]))
-			return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), *right);
-	}
+	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY)
+		return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), operand(steps[0]));
 
+	float stack[MAX_EXPRESSION_STACK], lhs, rhs;
 	size_t top = 0;
 	for (const ExpressionStep &step : steps) {
 		switch (step.kind) {
@@ -8703,6 +8760,8 @@ static bool operand_allowed_in_context(ParamOverrideType type, CommandListScope 
 		case ParamOverrideType::STEREO_ACTIVE:
 		case ParamOverrideType::STEREO_AVAILABLE:
 		case ParamOverrideType::DX12:
+		case ParamOverrideType::DLL_GAME_TARGETS:
+		case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
 		case ParamOverrideType::DLL_SAMPLER_SLOTS:
 			return true;
 	}
@@ -14029,8 +14088,7 @@ static void SetUnorderedAccessViewsBatch(CommandListState *state, wchar_t shader
 				state->mOrigContext1->CSSetUnorderedAccessViews(first, count, views, initial_counts);
 			break;
 		case L'p':
-			// Other UAV slots keep their bindings, but render targets do not:
-			// with NumRTVs = KEEP, D3D11 still unbinds every render target in a slot >= UAVStartSlot,
+			// With NumRTVs = KEEP, D3D11 still unbinds every render target in a slot >= UAVStartSlot,
 			// along with anything sharing a subresource with these views
 			// (render target, shader resource, stream output target).
 			// Binding ps-u2 therefore drops o2 and above.
@@ -15632,7 +15690,7 @@ static ID3D11Buffer *RecreateCompatibleBuffer(
 		(ini_line, src_resource, dst_resource, resource_pool, state, &new_desc, resource_ready, overwritten);
 }
 
-static DXGI_FORMAT MakeTypeless(DXGI_FORMAT fmt)
+DXGI_FORMAT MakeTypeless(DXGI_FORMAT fmt)
 {
 	switch(fmt)
 	{
@@ -16178,7 +16236,7 @@ static D3D11_SHADER_RESOURCE_VIEW_DESC* FillOutTex2DDesc(
 	view_desc->Format = MakeNonDSVFormat(format);
 
 	if (resource_desc->MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
-		if (resource_desc->ArraySize == 1) {
+		if (resource_desc->ArraySize == 6) {
 			view_desc->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
 			view_desc->TextureCube.MostDetailedMip = 0;
 			view_desc->TextureCube.MipLevels = -1;
@@ -18239,6 +18297,8 @@ void CommandProgram::draw(const Instruction &instruction, CommandListState *stat
 		VkScopeDraw(indexed_draw(draw.type), {&args, 1});
 	else
 		VkShimDraw(bindings, indexed_draw(draw.type), args.count, args.instances, args.start, args.base_vertex, args.start_instance);
+	if (state->resolved_count)
+		invalidate_resolved_resources(state);
 }
 
 // Only the draw scope under the shim lock uses this cache. The bindings are
@@ -18253,6 +18313,8 @@ bool CommandProgram::try_draw_batch(const Instruction &instruction,
 	} else if (!state->shim || !state->input_layout_overrides.empty() || !Dx12CanBatchDraws()) {
 		return false;
 	}
+	if (MaterialCallbacksPending())
+		return false;
 	auto &batch = batches[instruction.batch - 1];
 	const unsigned control = expression_control();
 	bool changed = !batch.next || batch.control != control;

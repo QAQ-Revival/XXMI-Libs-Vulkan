@@ -42,6 +42,7 @@ struct ShimState {
 
 	ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
 	ID3D11DepthStencilView *dsv;
+	UINT game_rtv_limit;
 	ID3D11BlendState *blend;
 	FLOAT blend_factor[4];
 	UINT sample_mask;
@@ -69,21 +70,26 @@ struct ShimState {
 
 	// Whether any of these slots was set since the state was last reset,
 	// which tells ShimContext::ClearState what it need not go through
-	bool samplers_set, vbs_set;
+	bool samplers_set, vbs_set, targets_set, om_uavs_set;
 	// A bit per slot of cs_uavs and om_uavs that has a view. Not kept by
 	// ShimContext::Dispatch for the views it lends the shader while it runs.
 	UINT64 cs_uav_mask, om_uav_mask;
 };
 
 bool Dx12ShimPipelineInit();
+D3D12_PRIMITIVE_TOPOLOGY_TYPE Dx12ShimTopologyType(D3D11_PRIMITIVE_TOPOLOGY topology);
+D3D12_INDEX_BUFFER_STRIP_CUT_VALUE Dx12ShimStripCut(D3D11_PRIMITIVE_TOPOLOGY topology, DXGI_FORMAT format);
+D3D12_RASTERIZER_DESC Dx12ShimRasterizer(const D3D11_RASTERIZER_DESC &state);
+struct Dx12CmdState;
+void Dx12ShimSetViewports(ID3D12GraphicsCommandList *list, const ShimState &state, const Dx12CmdState *game);
 bool Dx12ShimSupportsShaderBindings(const ShimShader *shader);
 
 // Record everything a draw or dispatch with this state needs up to the call
 // itself. They return false if it cannot be done, having said why in the log,
 // and the call has to be dropped.
-bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed);
 class Dx12GameListResources;
-bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game = nullptr);
+bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResources *game = nullptr);
+bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game = nullptr, const ShimView *overwrite = nullptr);
 
 // Under the shim lock, once a frame: after a config load, has the compute
 // pipelines of its CustomShader sections made on another thread

@@ -17,6 +17,7 @@
 #include "../HookSupport.h"
 #include "../Globals.h"
 #include "../profiling.h"
+#include "../RenderTrace.h"
 #include "../dx12/Bridge.h"
 #include "../dx12/Dxc.h"
 #include "../dx12/DrawPath.h"
@@ -34,7 +35,17 @@
 	X(DestroyPipeline) \
 	X(CreatePipelineLayout) \
 	X(DestroyPipelineLayout) \
+	X(CreateFramebuffer) \
+	X(DestroyFramebuffer) \
+	X(CreateRenderPass) \
 	X(DestroyRenderPass) \
+	X(CmdBeginRenderPass) \
+	X(CmdEndRenderPass) \
+	X(CmdEndRenderPass2) \
+	X(CmdBeginQuery) \
+	X(CmdBeginQueryIndexedEXT) \
+	X(CmdBeginTransformFeedbackEXT) \
+	X(CmdBeginConditionalRenderingEXT) \
 	X(CreateBuffer) \
 	X(DestroyBuffer) \
 	X(BindBufferMemory) \
@@ -74,6 +85,7 @@
 	X(CmdUpdateBuffer) \
 	X(CmdFillBuffer) \
 	X(CmdBindPipeline) \
+	X(CmdSetBlendConstants) \
 	X(CmdBindVertexBuffers) \
 	X(CmdBindVertexBuffers2) \
 	X(CmdBindIndexBuffer) \
@@ -374,8 +386,86 @@ static void VKAPI_CALL Hooked_vkDestroyPipelineLayout(VkDevice device, VkPipelin
 	}
 }
 
+static VkResult VKAPI_CALL Hooked_vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo *info,
+		const VkAllocationCallbacks *allocator, VkFramebuffer *framebuffer)
+{
+	auto result = next_CreateFramebuffer(device)(device, info, allocator, framebuffer);
+	if (result == VK_SUCCESS && draw_path(device) && !(info->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT))
+		VkModsFramebuffer(device, *framebuffer, info);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks *allocator)
+{
+	if (draw_path(device))
+		VkModsFramebuffer(device, framebuffer, nullptr);
+	next_DestroyFramebuffer(device)(device, framebuffer, allocator);
+}
+
+static VkResult VKAPI_CALL Hooked_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *info,
+		const VkAllocationCallbacks *allocator, VkRenderPass *pass)
+{
+	auto result = next_CreateRenderPass(device)(device, info, allocator, pass);
+	if (result == VK_SUCCESS && draw_path(device))
+		VkModsRenderPass(device, *pass, *info);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkCmdBeginRenderPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info, VkSubpassContents contents)
+{
+	if (draw_path(cmd))
+		VkModsBeginPass(cmd, *info, contents);
+	next_CmdBeginRenderPass(cmd)(cmd, info, contents);
+}
+
+static void VKAPI_CALL Hooked_vkCmdEndRenderPass(VkCommandBuffer cmd)
+{
+	if (draw_path(cmd))
+		VkModsEndPass(cmd);
+	next_CmdEndRenderPass(cmd)(cmd);
+}
+
+static void VKAPI_CALL Hooked_vkCmdEndRenderPass2(VkCommandBuffer cmd, const VkSubpassEndInfo *info)
+{
+	if (draw_path(cmd))
+		VkModsEndPass(cmd);
+	next_CmdEndRenderPass2(cmd)(cmd, info);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBeginQuery(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query, VkQueryControlFlags flags)
+{
+	if (draw_path(cmd))
+		VkModsDisablePassRestart(cmd);
+	next_CmdBeginQuery(cmd)(cmd, pool, query, flags);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBeginQueryIndexedEXT(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query,
+		VkQueryControlFlags flags, uint32_t index)
+{
+	if (draw_path(cmd))
+		VkModsDisablePassRestart(cmd);
+	next_CmdBeginQueryIndexedEXT(cmd)(cmd, pool, query, flags, index);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBeginTransformFeedbackEXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+		const VkBuffer *buffers, const VkDeviceSize *offsets)
+{
+	if (draw_path(cmd))
+		VkModsDisablePassRestart(cmd);
+	next_CmdBeginTransformFeedbackEXT(cmd)(cmd, first, count, buffers, offsets);
+}
+
+static void VKAPI_CALL Hooked_vkCmdBeginConditionalRenderingEXT(VkCommandBuffer cmd, const VkConditionalRenderingBeginInfoEXT *info)
+{
+	if (draw_path(cmd))
+		VkModsDisablePassRestart(cmd);
+	next_CmdBeginConditionalRenderingEXT(cmd)(cmd, info);
+}
+
 static void VKAPI_CALL Hooked_vkDestroyRenderPass(VkDevice device, VkRenderPass pass, const VkAllocationCallbacks *allocator)
 {
+	if (draw_path(device))
+		VkModsForgetRenderPass(device, pass);
 	if (!retain_object(&retained_render_passes, device, pass, allocator, next_DestroyRenderPass(device))) {
 		if (allocator)
 			VkModsRetirePipelineObject(VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)pass);
@@ -945,6 +1035,13 @@ static void VKAPI_CALL Hooked_vkCmdBindPipeline(VkCommandBuffer cmd, VkPipelineB
 	next_CmdBindPipeline(cmd)(cmd, bind_point, pipeline);
 }
 
+static void VKAPI_CALL Hooked_vkCmdSetBlendConstants(VkCommandBuffer cmd, const float constants[4])
+{
+	if (draw_path(cmd))
+		VkModsSetBlendConstants(cmd, constants);
+	next_CmdSetBlendConstants(cmd)(cmd, constants);
+}
+
 static void VKAPI_CALL Hooked_vkCmdBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count,
 		const VkBuffer *buffers, const VkDeviceSize *offsets)
 {
@@ -1395,6 +1492,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 		semaphore && !Dx12ShimFenceReached(value), false);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
+		RenderTrace::Span submit("Vulkan.Submit", UINT64(queue), count);
 		result = next_QueueSubmit(queue)(queue, count, driver_submits, fence);
 	}
 	bool counted = false;
@@ -1457,6 +1555,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	submits = VkGpuTimingSubmit2(queue, count, submits);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
+		RenderTrace::Span submit("Vulkan.Submit2", UINT64(queue), count);
 		result = next_QueueSubmit2(queue)(queue, count, submits, fence);
 	}
 	if (result == VK_SUCCESS && native_dispatch(queue)) {
@@ -1683,7 +1782,7 @@ static PFN_vkVoidFunction by_core_name(PFN_vkGetDeviceProcAddr get, VkDevice dev
 }
 
 static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore,
-		const char *calibrated, const VkShimFeatures *native)
+		const char *calibrated, bool native, const VkShimFeatures &features)
 {
 	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkGetDeviceProcAddr get = fnOrigGetDeviceProcAddr;
@@ -1722,6 +1821,8 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		next.CmdCopyBuffer2 = (PFN_vkCmdCopyBuffer2)get(device, "vkCmdCopyBuffer2KHR");
 	if (!next.CmdPipelineBarrier2)
 		next.CmdPipelineBarrier2 = (PFN_vkCmdPipelineBarrier2)get(device, "vkCmdPipelineBarrier2KHR");
+	if (!next.CmdEndRenderPass2)
+		next.CmdEndRenderPass2 = (PFN_vkCmdEndRenderPass2)get(device, "vkCmdEndRenderPass2KHR");
 	if (!next.CmdWaitEvents2)
 		next.CmdWaitEvents2 = (PFN_vkCmdWaitEvents2)get(device, "vkCmdWaitEvents2KHR");
 	if (!next.CmdCopyBufferToImage2)
@@ -1782,7 +1883,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 	}
 	if (slot) {
 		slot->device = device;
-		slot->native = native != nullptr;
+		slot->native = native;
 		slot->next = next;
 		slot->next_set_latency_marker = set_latency_marker;
 		MemoryBarrier();
@@ -1847,15 +1948,15 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CreateShaderModule = next.CreateShaderModule;
 		api.DestroyShaderModule = next.DestroyShaderModule;
 		api.CreateGraphicsPipelines = next.CreateGraphicsPipelines;
-		api.CreateRenderPass = (PFN_vkCreateRenderPass)get(device, "vkCreateRenderPass");
+		api.CreateRenderPass = next.CreateRenderPass;
 		api.DestroyRenderPass = next.DestroyRenderPass;
-		api.CreateFramebuffer = (PFN_vkCreateFramebuffer)get(device, "vkCreateFramebuffer");
-		api.DestroyFramebuffer = (PFN_vkDestroyFramebuffer)get(device, "vkDestroyFramebuffer");
-		api.CmdBeginRenderPass = (PFN_vkCmdBeginRenderPass)get(device, "vkCmdBeginRenderPass");
-		api.CmdEndRenderPass = (PFN_vkCmdEndRenderPass)get(device, "vkCmdEndRenderPass");
+		api.CreateFramebuffer = next.CreateFramebuffer;
+		api.DestroyFramebuffer = next.DestroyFramebuffer;
+		api.CmdBeginRenderPass = next.CmdBeginRenderPass;
+		api.CmdEndRenderPass = next.CmdEndRenderPass;
 		api.CmdSetViewport = (PFN_vkCmdSetViewport)get(device, "vkCmdSetViewport");
 		api.CmdSetScissor = (PFN_vkCmdSetScissor)get(device, "vkCmdSetScissor");
-		api.CmdSetBlendConstants = (PFN_vkCmdSetBlendConstants)get(device, "vkCmdSetBlendConstants");
+		api.CmdSetBlendConstants = next.CmdSetBlendConstants;
 		api.CmdSetStencilReference = (PFN_vkCmdSetStencilReference)get(device, "vkCmdSetStencilReference");
 		api.CmdBindIndexBuffer = next.CmdBindIndexBuffer;
 		api.CmdBindVertexBuffers = next.CmdBindVertexBuffers;
@@ -1882,7 +1983,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.GetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)vulkan_export(vulkan, "vkGetPhysicalDeviceProperties");
 		api.GetPhysicalDeviceFeatures = (PFN_vkGetPhysicalDeviceFeatures)vulkan_export(vulkan, "vkGetPhysicalDeviceFeatures");
 		api.GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)vulkan_export(vulkan, "vkGetPhysicalDeviceProperties2");
-		VkShimDevice(device, physical_device, &api, *native);
+		VkShimDevice(device, physical_device, &api, features);
 	}
 
 	if (slot && vk_mods_active) {
@@ -1901,6 +2002,8 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CreateGraphicsPipelines = next.CreateGraphicsPipelines;
 		api.DestroyPipeline = next.DestroyPipeline;
 		api.CmdBindPipeline = next.CmdBindPipeline;
+		api.CmdSetBlendConstants = next.CmdSetBlendConstants;
+		api.GetPhysicalDeviceFormatProperties = (PFN_vkGetPhysicalDeviceFormatProperties)vulkan_export(vulkan, "vkGetPhysicalDeviceFormatProperties");
 		api.CmdBindVertexBuffers = next.CmdBindVertexBuffers;
 		api.CmdBindIndexBuffer = next.CmdBindIndexBuffer;
 		api.CreateDescriptorPool = (PFN_vkCreateDescriptorPool)get(device, "vkCreateDescriptorPool");
@@ -1914,6 +2017,8 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.BindImageMemory = (PFN_vkBindImageMemory)get(device, "vkBindImageMemory");
 		api.CreateImageView = (PFN_vkCreateImageView)get(device, "vkCreateImageView");
 		api.DestroyImageView = (PFN_vkDestroyImageView)get(device, "vkDestroyImageView");
+		api.CreateBufferView = (PFN_vkCreateBufferView)get(device, "vkCreateBufferView");
+		api.DestroyBufferView = (PFN_vkDestroyBufferView)get(device, "vkDestroyBufferView");
 		api.CreateCommandPool = (PFN_vkCreateCommandPool)get(device, "vkCreateCommandPool");
 		api.DestroyCommandPool = next.DestroyCommandPool;
 		api.AllocateCommandBuffers = next.AllocateCommandBuffers;
@@ -1921,6 +2026,10 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.BeginCommandBuffer = next.BeginCommandBuffer;
 		api.EndCommandBuffer = (PFN_vkEndCommandBuffer)get(device, "vkEndCommandBuffer");
 		api.CmdPipelineBarrier = next.CmdPipelineBarrier;
+		api.CreateRenderPass = next.CreateRenderPass;
+		api.DestroyRenderPass = next.DestroyRenderPass;
+		api.CmdBeginRenderPass = next.CmdBeginRenderPass;
+		api.CmdEndRenderPass = next.CmdEndRenderPass;
 		api.CmdCopyBufferToImage = (PFN_vkCmdCopyBufferToImage)get(device, "vkCmdCopyBufferToImage");
 		api.CmdFillBuffer = (PFN_vkCmdFillBuffer)get(device, "vkCmdFillBuffer");
 		api.QueueSubmit = next.QueueSubmit;
@@ -1942,7 +2051,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.DestroyDescriptorSetLayout = next.DestroyDescriptorSetLayout;
 		api.CreateSampler = (PFN_vkCreateSampler)get(device, "vkCreateSampler");
 		api.DestroySampler = (PFN_vkDestroySampler)get(device, "vkDestroySampler");
-		VkModsDevice(device, physical_device, &api, !external_memory ? NULL
+		VkModsDevice(device, physical_device, &api, features.fragment_stores, features.independent_blend, !external_memory ? NULL
 			: (PFN_vkGetMemoryWin32HandlePropertiesKHR)get(device, "vkGetMemoryWin32HandlePropertiesKHR"),
 			!external_semaphore ? NULL
 			: (PFN_vkImportSemaphoreWin32HandleKHR)get(device, "vkImportSemaphoreWin32HandleKHR"));
@@ -2296,7 +2405,7 @@ static VkResult create_with_null_descriptor(VkPhysicalDevice physical_device, co
 
 static VkResult create_device(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkDevice *device, bool mods,
-		bool *robust, bool *null_descriptor, bool *fault, bool *checkpoints, bool *bindings)
+		bool *robust, bool *null_descriptor, bool *fault, bool *checkpoints, bool *bindings, VkShimFeatures *features = nullptr)
 {
 	PFN_vkGetPhysicalDeviceFeatures get_features = (PFN_vkGetPhysicalDeviceFeatures)vulkan_export(
 		GetModuleHandleW(L"vulkan-1.dll"), "vkGetPhysicalDeviceFeatures");
@@ -2325,6 +2434,8 @@ static VkResult create_device(VkPhysicalDevice physical_device, const VkDeviceCr
 		if (chained)
 			enabled = chained->features;
 	}
+	if (features)
+		features->independent_blend = !!enabled.independentBlend;
 	if (enabled.robustBufferAccess || !supported.robustBufferAccess
 	    || (chained && !writable(&chained->features.robustBufferAccess, sizeof(VkBool32))))
 		return create_with_null_descriptor(physical_device, info, allocator, device, diagnose, null_descriptor, fault, checkpoints, bindings);
@@ -2530,7 +2641,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 	VkShimFeatures features{};
 	auto create = [&](const VkDeviceCreateInfo *request) {
 		return native ? create_native_device(physical_device, request, allocator, device, features, &robust, &null_descriptor, &fault, &checkpoints, &bindings)
-			: create_device(physical_device, request, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+			: create_device(physical_device, request, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings, &features);
 	};
 	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::threshold)
 		calibrated = calibrated_extension(physical_device, info, &add_calibrated);
@@ -2572,7 +2683,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 		external_semaphore |= !strcmp(info->ppEnabledExtensionNames[i], VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
 		budget |= !strcmp(info->ppEnabledExtensionNames[i], VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	}
-	register_device(*device, physical_device, external_memory, external_semaphore, calibrated, native ? &features : nullptr);
+	register_device(*device, physical_device, external_memory, external_semaphore, calibrated, native, features);
 	Dx12EventNote("A Vulkan device was made: mods %s, memory shared with D3D12 %s, its fences %s",
 		vk_mods_active ? "on" : "off", external_memory ? "yes" : "NO", external_semaphore ? "yes" : "NO");
 	if (budget && vk_mods_active)
@@ -2662,6 +2773,7 @@ static PFN_vkVoidFunction instance_alias(PFN_vkVoidFunction real, Ret (VKAPI_PTR
 	X(MapMemory2, MapMemory2KHR) \
 	X(UnmapMemory2, UnmapMemory2KHR) \
 	X(CmdPipelineBarrier2KHR, CmdPipelineBarrier2) \
+	X(CmdEndRenderPass2KHR, CmdEndRenderPass2) \
 	X(CmdWaitEvents2KHR, CmdWaitEvents2) \
 	X(CmdCopyBufferToImage2KHR, CmdCopyBufferToImage2) \
 	X(CmdBindIndexBuffer2, CmdBindIndexBuffer2KHR) \

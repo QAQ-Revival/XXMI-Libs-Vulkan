@@ -30,7 +30,6 @@
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
     <ClCompile Include="Material.cpp" />
-    <ClCompile Include="RabbitFX.cpp" />
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
@@ -140,12 +139,14 @@
     <ClCompile Include="Override.cpp" />
     <ClCompile Include="GpuWatch.cpp" />
     <ClCompile Include="profiling.cpp" />
+    <ClCompile Include="RenderTrace.cpp" />
     <ClCompile Include="SlotCache.cpp" />
     <ClCompile Include="BindHazards.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
     <ClCompile Include="ResourceLoading.cpp" />
     <ClCompile Include="ShaderCache.cpp" />
     <ClCompile Include="ShaderCompiler.cpp" />
+    <ClCompile Include="ShaderPatch.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -195,6 +196,7 @@
     <ClInclude Include="dx12\DxilPatch.h" />
     <ClInclude Include="dx12\DxilPatchCache.h" />
     <ClInclude Include="dx12\DxilAtlas.h" />
+    <ClInclude Include="dx12\DxilControlFlow.h" />
     <ClInclude Include="dx12\DxilMetadata.h" />
     <ClInclude Include="dx12\PresentPass.h" />
     <ClInclude Include="dx12\FrameDriver.h" />
@@ -206,6 +208,7 @@
     <ClInclude Include="dx12\ShimPipeline.h" />
     <ClInclude Include="vk\Spirv.h" />
     <ClInclude Include="vk\SpirvConvert.h" />
+    <ClInclude Include="vk\SpirvDeclaration.h" />
     <ClInclude Include="vk\SpirvPatch.h" />
     <ClInclude Include="vk\SpirvPatchCache.h" />
     <ClInclude Include="vk\SpirvTools.h" />
@@ -244,6 +247,7 @@
     <ClInclude Include="Override.h" />
     <ClInclude Include="GpuWatch.h" />
     <ClInclude Include="profiling.h" />
+    <ClInclude Include="RenderTrace.h" />
     <ClInclude Include="SlotCache.h" />
     <ClInclude Include="BindHazards.h" />
     <ClInclude Include="ResourceHash.h" />
@@ -251,6 +255,9 @@
     <ClInclude Include="ShaderStats.h" />
     <ClInclude Include="ShaderCache.h" />
     <ClInclude Include="ShaderDeclarations.h" />
+    <ClInclude Include="ShaderPatch.h" />
+    <ClInclude Include="ShaderControlFlow.h" />
+    <ClInclude Include="DxbcAssembly.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="..\vkeys.h" />
   </ItemGroup>

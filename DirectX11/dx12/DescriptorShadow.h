@@ -27,9 +27,10 @@ struct Dx12DescriptorSlot {
 	// CBV: GPU virtual address. Buffer SRV/UAV: first element.
 	union {
 		UINT64 offset;
-		struct { UINT first_mip, component_mapping; } texture;
+		struct { UINT16 first_mip, min_mip; UINT component_mapping; } texture;
+		struct { UINT16 mip, slice, slices, plane; } target;
 	};
-	// CBV: bytes. Buffer SRV/UAV: element count. Texture2D SRV: mip count.
+	// CBV: bytes. Buffer SRV/UAV: element count. Texture2D SRV: mip count. DSV: flags.
 	UINT32 size;
 	// DXGI_FORMAT of the view, 0 if it was created without a description
 	UINT16 format;

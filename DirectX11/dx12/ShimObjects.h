@@ -213,8 +213,12 @@ struct ShimResource {
 
 	// Address of the game's buffer that DrawPath skinned a mod's vertices for.
 	UINT64 skin_va;
-	// One plus the frame in which a post-skinning command wrote this resource.
-	UINT64 post_skin_frame = 0;
+	// One plus the frame in which a game command list wrote this resource.
+	UINT64 game_write_frame = 0;
+	// One plane mask per D3D11 subresource, allocated on the first failed write.
+	std::unique_ptr<BYTE[]> incomplete_planes;
+	UINT incomplete_count = 0;
+	void set_texture_incomplete(bool failed);
 
 	// The views made of the resource, for ShimRenameResource to make them
 	// again. Not referenced: a view goes before its resource.
@@ -403,6 +407,9 @@ struct ShimView {
 		D3D12_RENDER_TARGET_VIEW_DESC rtv;
 		D3D12_DEPTH_STENCIL_VIEW_DESC dsv;
 	} desc12;
+	bool incomplete(UINT planes = UINT_MAX) const;
+	void set_incomplete(bool failed, UINT planes = UINT_MAX) const;
+	bool raw_words(UINT64 &first, UINT &count) const;
 };
 
 void ShimSetViewRange(ShimView *view);
@@ -444,6 +451,7 @@ class ShimShaderResourceView final : public ShimViewObject<ID3D11ShaderResourceV
 public:
 	D3D11_SHADER_RESOURCE_VIEW_DESC mDesc;
 	UINT dhash_component_mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	UINT dhash_min_mip = 0;
 	std::weak_ptr<struct VkDHashView> dhash_view;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11View), &__uuidof(ID3D11ShaderResourceView))
@@ -518,6 +526,7 @@ struct ShimShader {
 	std::shared_ptr<ShimShader> dxil_form;
 	// How many render targets a pixel shader writes
 	UINT targets;
+	UINT target_mask = 0xff;
 	UINT cbv_count;
 	// Number of set bits in srv_used, for reserving the packed table.
 	UINT srv_count;
@@ -565,6 +574,11 @@ class ShimBlendState final : public ShimChild<ID3D11BlendState>
 {
 public:
 	D3D11_BLEND_DESC mDesc;
+	// A shim merge can resolve outer CustomShaders immediately, but the game's
+	// remaining fields come from the native pipeline selected for each draw.
+	D3D11_BLEND_DESC mInherit{};
+	UINT mInheritFactors = 0;
+	bool mInheritSamples = false;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11BlendState))
 	void STDMETHODCALLTYPE GetDesc(D3D11_BLEND_DESC *pDesc) override

@@ -1,6 +1,7 @@
 #include "../vk/shim/VkShimBridge.h"
 #include "ShimContext.h"
 #include "../CommandSimd.h"
+#include "../CommandList.h"
 
 #include <bit>
 
@@ -154,6 +155,7 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 	// The stages are as ResetState would leave them by now, and they are
 	// most of the state: this runs after every draw a mod changed
 	memset(&mState->cs_uavs, 0, sizeof(*mState) - offsetof(ShimState, cs_uavs));
+	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
 	for (FLOAT &factor : mState->blend_factor)
 		factor = 1.0f;
 	mState->sample_mask = 0xffffffff;
@@ -163,6 +165,7 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 void ShimContext::ResetState()
 {
 	memset(mState, 0, sizeof(*mState));
+	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
 	for (FLOAT &factor : mState->blend_factor)
 		factor = 1.0f;
 	mState->sample_mask = 0xffffffff;
@@ -493,7 +496,7 @@ void STDMETHODCALLTYPE ShimContext::CSGetUnorderedAccessViews(UINT StartSlot, UI
 	for (i = 0; i < NumUAVs; i++) {
 		view = StartSlot + i < SHIM_UAV_SLOTS ? mState->cs_uavs[StartSlot + i] : NULL;
 		if (!view && StartSlot + i < SHIM_UAV_SLOTS && Dx12InDrawScope())
-			view = Dx12ScopeUnorderedAccess(StartSlot + i);
+			view = Dx12ScopeUnorderedAccess(DX12_STAGE_CS, StartSlot + i);
 		get(view, &ppUnorderedAccessViews[i]);
 	}
 }
@@ -642,6 +645,7 @@ void ShimContext::SetRenderTargets(UINT count, ID3D11RenderTargetView *const *vi
 	UINT i;
 
 	mChanged = true;
+	mState->targets_set = true;
 	for (i = 0; i < ARRAYSIZE(mState->rtvs); i++) {
 		assign(mState->rtvs[i], i < count && views ? views[i] : NULL);
 		view = ShimViewOf(mState->rtvs[i]);
@@ -698,9 +702,20 @@ void STDMETHODCALLTYPE ShimContext::OMSetRenderTargetsAndUnorderedAccessViews(UI
 		return;
 	mChanged = true;
 
-	if (keep_targets && NumUAVs)
+	mState->om_uavs_set = true;
+	if (keep_targets && NumUAVs && !mState->targets_set) {
+		mState->game_rtv_limit = min(mState->game_rtv_limit, UAVStartSlot);
+		// Vulkan exposes game attachments for queries only. Offscreen UAV draws need their own framebuffer.
+		if (!VkInDrawScope()) {
+			for (UINT i = 0; i < mState->game_rtv_limit; i++)
+				assign(mState->rtvs[i], Dx12ScopeRenderTarget(i));
+			assign(mState->dsv, Dx12ScopeDepthStencil());
+			mState->targets_set = true;
+		}
+	} else if (keep_targets && NumUAVs) {
 		for (UINT i = UAVStartSlot; i < ARRAYSIZE(mState->rtvs); i++)
 			assign(mState->rtvs[i], (ID3D11RenderTargetView*)NULL);
+	}
 	for (UINT i = 0; i < SHIM_UAV_SLOTS; i++) {
 		auto *uav = i >= UAVStartSlot && i - UAVStartSlot < NumUAVs && ppUnorderedAccessViews
 			? ppUnorderedAccessViews[i - UAVStartSlot] : NULL;
@@ -718,13 +733,12 @@ void STDMETHODCALLTYPE ShimContext::OMSetRenderTargetsAndUnorderedAccessViews(UI
 
 void STDMETHODCALLTYPE ShimContext::OMGetRenderTargets(UINT NumViews, ID3D11RenderTargetView **ppRenderTargetViews, ID3D11DepthStencilView **ppDepthStencilView)
 {
-	static_assert(!dx12_lists_see_game_targets, "Showing the game's targets here needs this set and this line gone");
-	UINT i;
-
-	for (i = 0; i < NumViews && ppRenderTargetViews; i++)
-		get(i < ARRAYSIZE(mState->rtvs) ? mState->rtvs[i] : NULL, &ppRenderTargetViews[i]);
+	const UINT limit = mState->targets_set ? ARRAYSIZE(mState->rtvs) : mState->game_rtv_limit;
+	for (UINT i = 0; i < NumViews && ppRenderTargetViews; i++)
+		get(i >= limit ? nullptr : mState->targets_set ? mState->rtvs[i] : Dx12ScopeRenderTarget(i),
+			&ppRenderTargetViews[i]);
 	if (ppDepthStencilView)
-		get(mState->dsv, ppDepthStencilView);
+		get(mState->targets_set ? mState->dsv : Dx12ScopeDepthStencil(), ppDepthStencilView);
 }
 
 void STDMETHODCALLTYPE ShimContext::OMGetRenderTargetsAndUnorderedAccessViews(UINT NumRTVs, ID3D11RenderTargetView **ppRenderTargetViews, ID3D11DepthStencilView **ppDepthStencilView, UINT UAVStartSlot, UINT NumUAVs, ID3D11UnorderedAccessView **ppUnorderedAccessViews)
@@ -733,7 +747,8 @@ void STDMETHODCALLTYPE ShimContext::OMGetRenderTargetsAndUnorderedAccessViews(UI
 
 	OMGetRenderTargets(NumRTVs, ppRenderTargetViews, ppDepthStencilView);
 	for (i = 0; i < NumUAVs && ppUnorderedAccessViews; i++)
-		get(UAVStartSlot + i < SHIM_UAV_SLOTS ? mState->om_uavs[UAVStartSlot + i] : NULL, &ppUnorderedAccessViews[i]);
+		get(UAVStartSlot + i >= SHIM_UAV_SLOTS ? nullptr : mState->om_uavs_set ? mState->om_uavs[UAVStartSlot + i]
+			: Dx12ScopeUnorderedAccess(DX12_STAGE_PS, UAVStartSlot + i), &ppUnorderedAccessViews[i]);
 }
 
 void STDMETHODCALLTYPE ShimContext::OMSetBlendState(ID3D11BlendState *pBlendState, const FLOAT BlendFactor[4], UINT SampleMask)
@@ -882,12 +897,13 @@ void STDMETHODCALLTYPE ShimContext::DrawIndexedInstanced(UINT IndexCountPerInsta
 	}
 }
 
-bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
+bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance,
+		Dx12GameListResources *game)
 {
 	static const Dx12ShaderStage stages[] = { DX12_STAGE_VS, DX12_STAGE_PS };
 	static const D3D11_VIEWPORT viewport = { 0, 0, 4096, 4096, 0, 1 };
 	UINT cbs[ARRAYSIZE(stages)] = {}, i, slot;
-	bool viewport_lent = !mState->viewport_count, prepared;
+	bool viewport_lent = !game && !mState->viewport_count, prepared;
 
 	// As for a dispatch: the shaders find the constant buffers of the game
 	// wherever the mod bound none
@@ -907,7 +923,7 @@ bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start
 		mState->viewport_count = 1;
 	}
 	prepared = ShimNative() ? VkShimDraw(*mState, indexed, count, instances, start, base_vertex, start_instance)
-		: Dx12ShimPrepareDraw(mState, indexed);
+		: Dx12ShimPrepareDraw(mState, indexed, game);
 	if (viewport_lent)
 		mState->viewport_count = 0;
 	for (i = 0; i < ARRAYSIZE(stages); i++) {
@@ -917,61 +933,50 @@ bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start
 	if (!prepared || ShimNative())
 		return prepared;
 
+	auto *list = game ? game->list->mOrig : Dx12ShimList();
 	if (indexed)
-		Dx12ShimList()->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
+		list->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
 	else
-		Dx12ShimList()->DrawInstanced(count, instances, start, start_instance);
+		list->DrawInstanced(count, instances, start, start_instance);
+	if (game)
+		game->CommitWrites();
 	return true;
 }
 
-static Dx12GraphicsCommandList* post_skin_dispatch_list(const ShimState *state, const ShimShader *shader)
+static bool covers_texture(const ShimView *view)
 {
-	if (auto *list = Dx12ScopePostSkinList())
-		return list;
-	const auto &stage = state->stages[DX12_STAGE_CS];
-	for (UINT mask = shader->cbv_used; mask; mask &= mask - 1) {
-		if (auto *list = Dx12ScopePostSkinList(ShimResourceOf(stage.cbs[std::countr_zero(mask)])))
-			return list;
-	}
-	for (UINT word = 0; word < ARRAYSIZE(shader->srv_used); word++) {
-		for (UINT64 mask = shader->srv_used[word]; mask; mask &= mask - 1) {
-			UINT slot = word * 64 + std::countr_zero(mask);
-			const auto *view = ShimViewOf(stage.srvs[slot]);
-			if (!view)
-				continue;
-			if (auto *list = Dx12ScopePostSkinList(view->resource))
-				return list;
-		}
-	}
-	for (UINT64 mask = shader->uav_used & state->cs_uav_mask; mask; mask &= mask - 1) {
-		const auto *view = ShimViewOf(state->cs_uavs[std::countr_zero(mask)]);
-		if (auto *list = Dx12ScopePostSkinList(view->resource))
-			return list;
-	}
-	return nullptr;
+	const auto *resource = view->resource;
+	return !resource->foreign && resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+		&& view->range.mips == resource->desc.MipLevels && view->range.slices == resource->desc.DepthOrArraySize;
 }
 
 static bool dispatch_mod(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z)
 {
-	if (!game_list) {
-		if (!Dx12ShimPrepareDispatch(state))
-			return false;
-		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_DISPATCH);
-		Dx12ShimList()->Dispatch(x, y, z);
-		return true;
+	const auto *shader = ShimShaderOf(state->stages[DX12_STAGE_CS].shader);
+	const ShimView *overwrite = nullptr;
+	if (shader && std::has_single_bit(shader->uav_used)) {
+		const auto *view = ShimViewOf(state->cs_uavs[std::countr_zero(shader->uav_used)]);
+		if (view && view->incomplete() && ShimPlaneCount(view->resource) == 1
+		    && ShimOverwritesTexture2D(*shader, *view, x, y, z))
+			overwrite = view;
 	}
-	if (!Dx12ScopeBeginPostSkinDispatch())
+	if (game_list && !Dx12ScopeBeginPipelineChange())
 		return false;
-	Dx12GameListResources game(game_list);
-	bool prepared = Dx12ShimPrepareDispatch(state, &game);
+	std::optional<Dx12GameListResources> game;
+	if (game_list)
+		game.emplace(game_list);
+	const bool prepared = Dx12ShimPrepareDispatch(state, game ? &*game : nullptr, overwrite);
 	if (prepared) {
 		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_DISPATCH);
-		game_list->mOrig->Dispatch(x, y, z);
-		game.CommitWrites();
+		auto *list = game_list ? game_list->mOrig : Dx12ShimList();
+		list->Dispatch(x, y, z);
+		if (game)
+			game->CommitWrites();
+		if (overwrite)
+			overwrite->set_incomplete(false);
 	}
-	Dx12ScopeEndPostSkinDispatch();
-	if (!prepared)
-		Dx12ScopePostSkinFailed();
+	if (game_list)
+		Dx12ScopeRestorePipeline(true);
 	return prepared;
 }
 
@@ -986,6 +991,8 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 		VkShimDispatch(*mState, ShimShaderOf(mState->stages[DX12_STAGE_CS].shader), x, y, z);
 		return;
 	}
+	if (!x || !y || !z)
+		return;
 	bool prepared;
 	if (Dx12InDrawScope()) {
 		if (!mState->stages[DX12_STAGE_CS].shader) {
@@ -1013,8 +1020,10 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 				uavs |= 1ull << slot;
 			}
 		}
-		auto *game_list = post_skin_dispatch_list(mState, shader);
+		auto *game_list = Dx12ScopeShaderList(*mState, DX12_STAGE_CS);
 		prepared = dispatch_mod(mState, game_list, x, y, z);
+		if (!prepared)
+			Dx12ScopeFailedUavs(mState->cs_uavs, shader->uav_used, game_list != nullptr);
 		for (UINT mask = cbs; mask; mask &= mask - 1)
 			stage->cbs[std::countr_zero(mask)] = NULL;
 		for (UINT64 mask = uavs; mask; mask &= mask - 1) {
@@ -1039,16 +1048,38 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 	mRecordedDispatches += prepared;
 }
 
+static void clear_output(ShimView *view, UINT planes, auto clear)
+{
+	auto *resource = view->resource;
+	const auto state = view->kind == ShimView::DSV ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+	const bool whole = covers_texture(view) && (UINT)std::popcount(planes) == ShimPlaneCount(resource);
+	if (auto *game = Dx12ScopeGameList(resource)) {
+		Dx12GameListResources resources(game);
+		if (!Dx12ScopeGameListReady() || !(whole ? resources.Transition(resource, state, true) : resources.TransitionView(view, state))) {
+			if (resource->foreign)
+				Dx12ScopeGameListFailed();
+			return view->set_incomplete(true, planes);
+		}
+		clear(game->mOrig);
+		resources.CommitWrites();
+	} else {
+		if (!Dx12ShimTransitionView(view, state, planes))
+			return view->set_incomplete(true, planes);
+		clear(Dx12ShimList());
+	}
+	view->set_incomplete(false, planes);
+}
+
 void STDMETHODCALLTYPE ShimContext::ClearRenderTargetView(ID3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4])
 {
 	if (ShimNative())
 		return VkShimClearColor(ShimViewOf(pRenderTargetView), ColorRGBA, false);
 	ShimView *view = ShimViewOf(pRenderTargetView);
-
-	if (!view || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_RENDER_TARGET))
+	if (!view)
 		return;
-
-	Dx12ShimList()->ClearRenderTargetView(view->handle, ColorRGBA, 0, NULL);
+	clear_output(view, view->range.planes, [&](auto *list) {
+		list->ClearRenderTargetView(view->handle, ColorRGBA, 0, nullptr);
+	});
 }
 
 void STDMETHODCALLTYPE ShimContext::ClearDepthStencilView(ID3D11DepthStencilView *pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil)
@@ -1056,37 +1087,75 @@ void STDMETHODCALLTYPE ShimContext::ClearDepthStencilView(ID3D11DepthStencilView
 	if (ShimNative())
 		return VkShimClearDepth(ShimViewOf(pDepthStencilView), ClearFlags, Depth, Stencil);
 	ShimView *view = ShimViewOf(pDepthStencilView);
-
 	if (!view)
 		return;
 	ClearFlags &= view->range.planes;
-	if (!ClearFlags || (ClearFlags & view->read_only_planes)
-	    || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_DEPTH_WRITE, ClearFlags))
+	if (!ClearFlags || (ClearFlags & view->read_only_planes))
 		return;
-
-	// D3D12_CLEAR_FLAGS has the values of D3D11_CLEAR_FLAG
-	Dx12ShimList()->ClearDepthStencilView(view->handle, (D3D12_CLEAR_FLAGS)ClearFlags, Depth, Stencil, 0, NULL);
+	clear_output(view, ClearFlags, [&](auto *list) {
+		list->ClearDepthStencilView(view->handle, (D3D12_CLEAR_FLAGS)ClearFlags, Depth, Stencil, 0, nullptr);
+	});
 }
 
 // Clearing through an unordered access view takes its descriptor both ways:
 // as it is, and in a heap that is set on the list.
-static bool prepare_uav_clear(ShimView *view, D3D12_GPU_DESCRIPTOR_HANDLE *gpu)
+template<class T>
+static void clear_uav(ShimView *view, const T *values, const D3D12_UNORDERED_ACCESS_VIEW_DESC *words = nullptr)
 {
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-
 	if (!view || !view->resource->resource)
-		return false;
+		return;
 
-	cpu = Dx12ShimAllocViews(1, gpu);
-	if (!cpu.ptr)
-		return false;
-	// Before the descriptor is read: the transition may write it again
-	if (!Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-		return false;
-	dx12_shim->device->CopyDescriptorsSimple(1, cpu, view->handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	D3D12_CPU_DESCRIPTOR_HANDLE shown;
+	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+	ID3D12DescriptorHeap *heap = nullptr;
+	auto *game = Dx12ScopeGameList(view->resource);
+	const bool texture = !view->resource->foreign && view->resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+	std::optional<Dx12GameListResources> resources;
+	if (game) {
+		if (!Dx12ScopeBeginPipelineChange())
+			return view->set_incomplete(true);
+		resources.emplace(game);
+		if (!Dx12ScopeDescriptors(type, 1, &shown, &gpu, &heap) ||
+		    !resources->TransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
+			if (!texture)
+				Dx12ScopeGameListFailed();
+			return view->set_incomplete(true);
+		}
+	} else {
+		shown = Dx12ShimAllocViews(1, &gpu);
+		if (!shown.ptr || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+			return view->set_incomplete(true);
+	}
 
-	Dx12ShimBindHeaps();
-	return true;
+	// The transition can rename the backing and recreate the view.
+	auto cpu = view->handle;
+	if (words) {
+		cpu = Dx12ShimAllocDescriptor(type);
+		if (!cpu.ptr) {
+			if (game)
+				Dx12ScopeGameListFailed();
+			return;
+		}
+		dx12_shim->device->CreateUnorderedAccessView(view->resource->resource, nullptr, words, cpu);
+	}
+	dx12_shim->device->CopyDescriptorsSimple(1, shown, cpu, type);
+	auto *list = game ? game->mOrig : Dx12ShimList();
+	if (game)
+		list->SetDescriptorHeaps(1, &heap);
+	else
+		Dx12ShimBindHeaps();
+	if constexpr (std::is_same_v<T, UINT>)
+		list->ClearUnorderedAccessViewUint(gpu, cpu, view->resource->resource, values, 0, nullptr);
+	else
+		list->ClearUnorderedAccessViewFloat(gpu, cpu, view->resource->resource, values, 0, nullptr);
+	view->set_incomplete(false);
+	if (words)
+		Dx12ShimFreeDescriptor(type, cpu);
+	if (game) {
+		resources->CommitWrites();
+		Dx12ScopeRestorePipeline(true);
+	}
 }
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView *pUnorderedAccessView, const UINT Values[4])
@@ -1095,18 +1164,10 @@ void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11Unordered
 		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, true);
 	ShimView *view = ShimViewOf(pUnorderedAccessView);
 	D3D12_UNORDERED_ACCESS_VIEW_DESC words = {};
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu, shown;
-	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
 	UINT stride;
 
-	if (!view || !view->resource->resource)
-		return;
-
-	if (view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER || view->format != DXGI_FORMAT_UNKNOWN) {
-		if (prepare_uav_clear(view, &gpu))
-			Dx12ShimList()->ClearUnorderedAccessViewUint(gpu, view->handle, view->resource->resource, Values, 0, NULL);
-		return;
-	}
+	if (!view || view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER || view->format != DXGI_FORMAT_UNKNOWN)
+		return clear_uav(view, Values);
 
 	// D3D12 does not clear through the view of a structured buffer, where
 	// D3D11 writes the first value to every 32 bits of it
@@ -1119,27 +1180,14 @@ void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11Unordered
 	words.Buffer.FirstElement = (UINT64)buffer.FirstElement * stride / 4;
 	words.Buffer.NumElements = buffer.NumElements * (stride / 4);
 
-	cpu = Dx12ShimAllocDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	shown = Dx12ShimAllocViews(1, &gpu);
-	if (cpu.ptr && shown.ptr && Dx12ShimTransition(view->resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
-		dx12_shim->device->CreateUnorderedAccessView(view->resource->resource, NULL, &words, cpu);
-		dx12_shim->device->CopyDescriptorsSimple(1, shown, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		Dx12ShimBindHeaps();
-		Dx12ShimList()->ClearUnorderedAccessViewUint(gpu, cpu, view->resource->resource, Values, 0, NULL);
-	}
-	if (cpu.ptr)
-		Dx12ShimFreeDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cpu);
+	clear_uav(view, Values, &words);
 }
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView *pUnorderedAccessView, const FLOAT Values[4])
 {
 	if (ShimNative())
 		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, false);
-	ShimView *view = ShimViewOf(pUnorderedAccessView);
-	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-
-	if (prepare_uav_clear(view, &gpu))
-		Dx12ShimList()->ClearUnorderedAccessViewFloat(gpu, view->handle, view->resource->resource, Values, 0, NULL);
+	clear_uav(ShimViewOf(pUnorderedAccessView), Values);
 }
 
 // -----------------------------------------------------------------------------
@@ -1389,10 +1437,10 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 	size = min(size, min(src_desc.ByteWidth - src_offset, dst_desc.ByteWidth - dst_offset));
 	whole = !dst_offset && size == dst_desc.ByteWidth;
 
-	auto *game_list = Dx12ScopePostSkinList(src);
+	auto *game_list = Dx12ScopeGameList(src);
 	if (!game_list)
-		game_list = Dx12ScopePostSkinList(dst);
-	if (game_list && !Dx12ScopePostSkinReady())
+		game_list = Dx12ScopeGameList(dst);
+	if (game_list && !Dx12ScopeGameListReady())
 		return;
 	ID3D12Resource *upload = nullptr;
 	UINT64 upload_offset, upload_bytes;
@@ -1402,14 +1450,14 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		    || !Dx12GetResourceInfo(upload, &info) || info.heap_type != D3D12_HEAP_TYPE_UPLOAD
 		    || upload_offset >= info.desc.Width) {
 			Dx12ScopeUnsupported("to copy an untracked game buffer after skinning");
-			Dx12ScopePostSkinFailed();
+			Dx12ScopeGameListFailed();
 			return;
 		}
 		upload_bytes = info.desc.Width - upload_offset;
 	}
 	if (!ShimUploadShadow(src, src_offset, size) || (dst->vk && !ShimUploadShadow(dst, 0, UINT64_MAX))) {
 		if (game_list)
-			Dx12ScopePostSkinFailed();
+			Dx12ScopeGameListFailed();
 		return;
 	}
 	src_in_shadow = src->cpu_only && !src->readback_pending && !src->readback_lost;
@@ -1420,13 +1468,13 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		// Possible once the GPU is done, but nothing asks for it
 		Dx12ShimNotImplemented("Copying from a staging buffer the GPU has not filled yet", &from_staging_reported);
 		if (game_list)
-			Dx12ScopePostSkinFailed();
+			Dx12ScopeGameListFailed();
 		return;
 	}
 
 	if (game_list && dst_desc.Usage == D3D11_USAGE_STAGING && !src_in_shadow) {
 		Dx12ScopeUnsupported("to read back a buffer after skinning");
-		Dx12ScopePostSkinFailed();
+		Dx12ScopeGameListFailed();
 		return;
 	}
 
@@ -1434,7 +1482,7 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 	// for every draw. One the GPU fills in is a resource from then on.
 	if (dst->cpu_only && !src_in_shadow && dst_desc.Usage != D3D11_USAGE_STAGING && !ShimBufferToGpu(dst)) {
 		if (game_list)
-			Dx12ScopePostSkinFailed();
+			Dx12ScopeGameListFailed();
 		return;
 	}
 
@@ -1448,7 +1496,7 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		if (src_in_shadow) {
 			UINT bytes;
 			if (!Dx12ShimGameBufferView(source, game_list, 1, &backing, &source_base, &bytes)) {
-				Dx12ScopePostSkinFailed();
+				Dx12ScopeGameListFailed();
 				return;
 			}
 			available = bytes;
@@ -1460,23 +1508,23 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		} else if (src->foreign) {
 			backing = Dx12ScopeSkinSource(src->skin_va, &available);
 			if (!backing) {
-				Dx12ScopePostSkinFailed();
+				Dx12ScopeGameListFailed();
 				return;
 			}
 		} else {
 			if (!resources.Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
-				Dx12ScopePostSkinFailed();
+				Dx12ScopeGameListFailed();
 				return;
 			}
 			backing = src->resource;
 		}
 		if (src_offset >= available) {
-			Dx12ScopePostSkinFailed();
+			Dx12ScopeGameListFailed();
 			return;
 		}
 		size = min(size, available - src_offset);
 		if (!resources.Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, !dst_offset && size == dst_desc.ByteWidth)) {
-			Dx12ScopePostSkinFailed();
+			Dx12ScopeGameListFailed();
 			return;
 		}
 		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
@@ -1542,7 +1590,7 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		constexpr UINT inputs = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_SHADER_RESOURCE;
 		const bool track = whole && !src_offset && size == src_desc.ByteWidth
 			&& (dst_desc.BindFlags & (inputs | D3D11_BIND_UNORDERED_ACCESS))
-			&& !src->foreign && !dst->foreign && !src->post_skin_frame && !dst->post_skin_frame
+			&& !src->foreign && !dst->foreign && !src->game_write_frame && !dst->game_write_frame
 			&& !VkModsHaveDevice();
 		if (track && !(dst_desc.BindFlags & ~inputs) && target->HasCopyOf(source))
 			return;
@@ -1579,6 +1627,13 @@ void STDMETHODCALLTYPE ShimContext::CopySubresourceRegion(ID3D11Resource *pDstRe
 	if (dst->dimension != src->dimension || (dst == src && DstSubresource == SrcSubresource))
 		return;
 
+	if (!ShimNative() && (Dx12ScopeGameList(src) || Dx12ScopeGameList(dst))) {
+		if (!pSrcBox && !DstX && !DstY && !DstZ && subresource_count(dst) == 1 && subresource_count(src) == 1)
+			CopyResource(pDstResource, pSrcResource);
+		else
+			Dx12ScopeGameListFailed();
+		return;
+	}
 	if (ShimNative())
 		return VkShimCopyImage(dst, DstSubresource, DstX, DstY, DstZ, src, SrcSubresource, pSrcBox);
 	dst_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -1621,8 +1676,45 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 
 	if (ShimNative())
 		return VkShimCopyTexture(dst, src);
-	if (dst == src)
+	if (src == dst)
 		return;
+	if (src->incomplete_count)
+		return dst->set_texture_incomplete(true);
+	auto *game = Dx12ScopeGameList(src);
+	if (!game)
+		game = Dx12ScopeGameList(dst);
+	if (game) {
+		if (!Dx12ScopeGameListReady())
+			return dst->set_texture_incomplete(true);
+		const auto &a = src->desc;
+		const auto &b = dst->desc;
+		Dx12GameListResources resources(game);
+		ID3D12Resource *source = nullptr;
+		if (!dst->foreign && a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height &&
+		    a.MipLevels == b.MipLevels && a.DepthOrArraySize == b.DepthOrArraySize && a.SampleDesc.Count == b.SampleDesc.Count &&
+		    a.SampleDesc.Quality == b.SampleDesc.Quality && MakeTypeless(a.Format) == MakeTypeless(b.Format)) {
+			if (src->foreign)
+				source = resources.TransitionGameTexture(pSrcResource, D3D12_RESOURCE_STATE_COPY_SOURCE);
+			else if (resources.Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE))
+				source = src->resource;
+		}
+		if (!source || !resources.Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true)) {
+			Dx12ScopeUnsupported("to copy a texture with unknown state or incompatible dimensions on the game list");
+			if (dst->foreign)
+				Dx12ScopeGameListFailed();
+			return dst->set_texture_incomplete(true);
+		}
+		game->mOrig->CopyResource(dst->resource, source);
+		resources.CommitWrites();
+		dst->set_texture_incomplete(false);
+		return;
+	}
+	if (CopyTextureOnShimList(dst, src) && dx12_check_merges)
+		Dx12MergeCheckCopied(mState, pDstResource, pSrcResource);
+}
+
+bool ShimContext::CopyTextureOnShimList(ShimResource *dst, ShimResource *src)
+{
 	const bool src_ready = Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
 	if (!src_ready || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true)) {
 		static unsigned noted;
@@ -1637,15 +1729,16 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 				? "is out of the memory of the GPU and could not be brought back" : ShimNotReady(left)
 				? "has yet to be given what was written to it meanwhile" : "could not be made ready");
 		}
-		return;
+		dst->set_texture_incomplete(true);
+		return false;
 	}
 
 	{
 		Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_D3D12_COPY);
 		Dx12ShimList()->CopyResource(dst->resource, src->resource);
 	}
-	if (dx12_check_merges)
-		Dx12MergeCheckCopied(mState, pDstResource, pSrcResource);
+	dst->set_texture_incomplete(false);
+	return true;
 }
 
 #include "generated/ShimContext.stub.inl"

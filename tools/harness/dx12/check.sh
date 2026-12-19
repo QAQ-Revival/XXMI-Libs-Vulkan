@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
+# check.sh [test] [outputs] [game-targets] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
 # Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch draw-batch fold
 # move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
@@ -7,6 +7,7 @@
 #   reshade  test with ReShade injected before the DLL, hooking the same exports
 #          of dxgi.dll and d3d12.dll, and with ReShade as the dxgi.dll the
 #          harness imports; RESHADE_DLL names a ReShade64.dll
+#   outputs  isolated draw failures and depth-sorted MRT captures (requires Graphics Tools)
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
@@ -18,9 +19,7 @@
 #   lowmip a copy of a texture without its top mip level, with
 #          track_texture_updates = 1 and match_lower_mip_textures off and on,
 #          also with every upload hash deferred
-#   filter a texture bound over the game's after SnapshotInitialTextures, with
-#          a ps-t[Filter] line, is taken back by RestoreInitialTextures: the
-#          picture has to be the one without them
+#   filter texture dHash matching, frame analysis and restoration on game draws
 #   shape-keys  reuse independent buffer transforms and preserve dynamic parameter reads
 #   wic-cache   texture replacement, pixel recovery and shared disk budget
 #   present  with 1 and 5 presents frame generation would add (harness.cpp
@@ -44,6 +43,8 @@
 #   blend-stream  a custom shader's blend state on game pipelines made from
 #          pipeline state streams (harness.cpp stream) gives the picture it
 #          gives on pipelines made from descriptions
+#   game-targets  copy a bound target, dispatch a tint and composite it
+#          before the game draws with its original pipeline
 #   bb-scope  a copy of bb in the command list of a game's draw (case/bb-scope.ini)
 #          records no barrier the D3D12 debug layer reports; needs the debug
 #          layer (Graphics Tools)
@@ -700,7 +701,7 @@ run_dxil_legacy() {
 	(cd run && ./harness.exe dxil frames=60 >/dev/null 2>&1); status=$?
 	rm -f run/Mods/dxil-legacy.ini
 	mv run/d3dx.ini.legacy-backup run/d3dx.ini
-	count=$(grep -ic '^DXIL does not apply legacy.*LegacyDiagnostic' run/dx12_report.txt || true)
+	count=$(grep -ic '^No DXIL translation or projection for legacy Pattern/Replace in .*LegacyDiagnostic' run/dx12_report.txt || true)
 	if [ "$status" = 0 ] && [ "$count" = 1 ]; then
 		echo 'dxil-legacy: OK'
 	else
@@ -956,20 +957,61 @@ blend_picture() {
 }
 
 run_blend_stream() {
-	local mod=run/Mods/mod/mod.ini frames=200 plain splain blend sblend
+	local mod=run/Mods/mod/mod.ini frames=200 plain splain blend sblend red merged smerged explicit
 	cp "$mod" "$mod.blend-backup" || { ok=0; return; }
 	plain=$(blend_picture plain frames=$frames)
 	splain=$(blend_picture stream-plain frames=$frames stream)
+	red=$(blend_picture red frames=$frames red-only)
 	sed -i '/^\[TextureOverrideMesh100\]/,/^\[/{ s/^drawindexed = auto$/run = CustomShaderBlendTest/; }' "$mod"
 	printf '\n[CustomShaderBlendTest]\nblend = ADD BLEND_FACTOR INV_BLEND_FACTOR\nblend_factor[0] = 0.5\nblend_factor[1] = 0.5\nblend_factor[2] = 0.5\nblend_factor[3] = 1\ndrawindexed = auto\n' >> "$mod"
 	blend=$(blend_picture blend frames=$frames)
 	sblend=$(blend_picture stream-blend frames=$frames stream)
+	printf '\nblend_state_merge = true\n' >> "$mod"
+	merged=$(blend_picture merged frames=$frames red-only)
+	smerged=$(blend_picture stream-merged frames=$frames red-only stream)
+	printf '\nmask = 1\n' >> "$mod"
+	explicit=$(blend_picture explicit frames=$frames red-only)
 	mv "$mod.blend-backup" "$mod"
+	if [[ "$merged" =~ ^[0-9a-f]+$ && "$red" =~ ^[0-9a-f]+$ ]] && [ "$merged" = "$smerged" ] && [ "$merged" = "$explicit" ] && [ "$merged" != "$red" ]; then
+		echo "blend-merge: OK"
+	else
+		echo "blend-merge: FAILED (red $red, explicit $explicit, descriptor $merged, stream $smerged)"; ok=0
+	fi
 	if [[ "$plain" =~ ^[0-9a-f]+$ && "$blend" =~ ^[0-9a-f]+$ ]] && [ "$plain" = "$splain" ] && [ "$blend" = "$sblend" ] && [ "$blend" != "$plain" ]; then
 		echo "blend-stream: OK"
 	else
 		echo "blend-stream: FAILED (description: $plain, blended $blend; stream: $splain, blended $sblend)"; ok=0
 	fi
+}
+
+run_game_targets() {
+	local name status=0
+	for name in plain composite; do
+		if [ "$name" = composite ]; then
+			cp case/game-targets.ini case/game-targets.hlsl run/Mods/ || { ok=0; return; }
+		fi
+		(cd run && ./harness.exe frames=6 meshes=4 passes=1 gpu-debug dump="targets-$name.bmp") || status=1
+	done
+	rm -f run/Mods/game-targets.ini run/Mods/game-targets.hlsl
+	if [ "$status" != 0 ]; then
+		ok=0
+		return
+	fi
+	python -I - <<'EOF' || ok=0
+from pathlib import Path
+from struct import unpack_from
+
+def pixels(name):
+    bmp = Path(f"run/targets-{name}.bmp").read_bytes()
+    return bmp[unpack_from("<I", bmp, 10)[0]:]
+
+plain, composite = pixels("plain"), pixels("composite")
+assert len(plain) == len(composite) == 640 * 360 * 4
+assert composite[0::4] == plain[0::4] and composite[1::4] == plain[1::4], "scene copy or game draw changed"
+assert plain[2] != 255 and composite[2] == 255, "background was not tinted"
+assert any(r != 255 and r == before and before != plain[2] for r, before in zip(composite[2::4], plain[2::4])), "game draw missing"
+print("game-targets: OK")
+EOF
 }
 
 run_bb_scope() {
@@ -1341,29 +1383,36 @@ run_filter() {
 	if [ -z "$base" ] || [ "$base" = "$leak" ]; then
 		echo "filter: FAILED, no difference to tell: base [$base] leak [$leak]"; ok=0; return
 	fi
-	local direct=$(filter_picture direct "ps-t0 = ResourceFilterTex
-" 240)
-	got=$(filter_picture dhash "if ps-t0->HammingDistance(FilterTexture40) == 0
+	local direct original mode fixture
+	for mode in "" queue2=1; do
+		direct=$(filter_picture direct "ps-t0 = ResourceFilterTex
+" 240 "$mode")
+		original=$(filter_picture original "" 240 "$mode")
+		got=$(filter_picture dhash "if ps-t0->HammingDistance(FilterTexture40) == 0
     ps-t[FilterTexture40] = ref ResourceFilterTex
 endif
-" 240)
-	if [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$(filter_picture original "" 240)" ]; then
-		echo "filter: OK (matched texture 40)"
-	else
-		echo "filter: FAILED, texture 40: want [$direct], got [$got]"; ok=0
-	fi
+" 240 "$mode")
+		if [ -n "$original" ] && [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$original" ]; then
+			echo "filter: OK (matched texture 40, ${mode:-single queue})"
+		else
+			echo "filter: FAILED, texture 40 $mode: want [$direct], got [$got]"; ok=0
+		fi
+	done
 	local ini=run/d3dx.ini
 	cp "$ini" "$ini.dhash" || { ok=0; return; }
 	sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' "$ini"
-	for fixture in bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
+	for fixture in bc5-clamp bc5-streamed dhash-rt dhash-uav dhash-uav-mip bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
 		local digest=3c3c3c3c3c3c3c3c
-		[ "$fixture" = bc7-mip ] && digest=000700010000ffff
-		case "$fixture" in bc5-tiles|bc5-refresh) digest=000000000000ffff ;; esac
-		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterCompressed) == 0
+		case "$fixture" in
+			bc7-mip) digest=000700010000ffff ;;
+			bc5-tiles|bc5-refresh) digest=000000000000ffff ;;
+			dhash-rt|dhash-uav|dhash-uav-mip) digest=ffff00000000ffff ;;
+		esac
+		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterExpected) == 0
     ps-t0 = ResourceFilterTex
 endif
 
-[FilterCompressed]
+[FilterExpected]
 match_dhash = $digest
 " 240 "$fixture")
 		local replaced=$(filter_picture "$fixture-replaced" "ps-t0 = ResourceFilterTex
@@ -1389,6 +1438,35 @@ endif
 		fi
 	done
 	mv "$ini.dhash" "$ini"
+	python -I - <<'EOF' || ok=0
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory(dir="run") as folder:
+    root = Path(folder).resolve()
+    for file in ("harness.exe", "d3d11.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
+        shutil.copyfile(Path("run") / file, root / file)
+    (root / "d3dx.ini").write_text("""[System]
+check_foreground_window = 0
+[Hunting]
+hunting = 1
+analyse_frame = NO_VK_F24
+""", encoding="utf-8")
+    subprocess.run([root / "harness.exe", "frames=30", "meshes=64", "passes=2", "test", "bc5-between-draws"],
+                   cwd=root, check=True, timeout=60)
+    logs = list(root.glob("FrameAnalysis-*/log.txt"))
+    assert logs, "missing frame analysis"
+    for log in logs:
+        lines = log.read_text().splitlines()
+        assert any("ps-t0=b090e28e " in line and "dhash=000100ff003fffff" in line for line in lines), "texture 40 dHash"
+        before, after, next_list_t1, next_list_t0 = [line for line in lines if "8x8 format=83 " in line]
+        assert "ps-t1=" in before and "dhash=" not in before, before
+        for line in (after, next_list_t1, next_list_t0):
+            assert "dhash=000000000000ffff" in line, line
+    print("filter: OK (frame analysis across a texture overwrite without a texture dump)")
+EOF
 	got=$(filter_picture restore "run = SnapshotInitialTextures
 ps-t0 = ResourceFilterTex
 ps-t[FilterTest] = ref ResourceFilterTex
@@ -1428,6 +1506,8 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	present-fg-bb) run_present_fg $what bb ;;
 	present-fg-var) run_present_fg $what var ;;
 	blend-stream) run_blend_stream ;;
+	game-targets) run_game_targets ;;
+	outputs) python check_outputs.py run || ok=0 ;;
 	bb-scope) run_bb_scope ;;
 	side) run_side ;;
 	rename) run_rename ;;

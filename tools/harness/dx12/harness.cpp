@@ -5,10 +5,10 @@
 // anew from an upload buffer every frame, and buffers uploaded every frame.
 //
 // harness.exe [frames=3000] [nodll] [meshes=350] [passes=3] [draw-from=K] [dump=file.bmp]
-//             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N]
+//             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N] [pipelines=8]
 //             [video] [planes=N] [streaming=N [streaming-count=K]] [buffers=N [buffer-count=K] [buffer-bytes=B]]
 //             [gpu-upload] [upload-queue=copy]
-//             [dxil] [dxbc-5.1] [strip-dxbc-reflection] [no-srv] [rootconst]
+//             [dxil] [dxbc-5.1] [strip-dxbc-reflection] [no-srv | unset-srv-table | shared-srv] [rootconst]
 //             [debug] [threads=1] [rereach=K] [contend] [generated=N]
 //             [generated_thread=1] [interleave=1] [queue2=1] [markers=1] [decay]
 //             [profile | profile=present] [test [move | evict [evictstop=N] | lowmip]]
@@ -33,6 +33,7 @@
 //                  d3d11.dll, as a program injected before the DLL is
 //                  (check.sh reshade)
 //   uploads, churn the buffers handed out from the upload ring each frame
+//   pipelines=N    cycle through N pipelines in draw order instead of the default material pattern
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
 //   video          a 1080p texture written whole every frame
 //   planes=N       new textures for the Y, U and V planes of a video (A8, 800x600
@@ -96,6 +97,7 @@
 #include <string.h>
 #include <vector>
 #include <atomic>
+#include <bit>
 #include <thread>
 #include <algorithm>
 #include <limits.h>
@@ -117,7 +119,6 @@ static unsigned report_debug_errors();
 
 static const UINT WIDTH = 640, HEIGHT = 360;
 static const UINT BACK_BUFFERS = 3;
-static const UINT PIPELINES = 8;
 static const UINT TEXTURES = 64;
 static const UINT TEXTURE_SIZE = 64;
 static const UINT VERTICES = 24, INDICES = 36;
@@ -250,6 +251,7 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // first, and with match_lower_mip_textures those with the second.
 static bool lowmip_test, bc5_fixture, bc7_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
 static bool split_fixture, placed_fixture, alias_fixture;
+static bool clamp_fixture, streamed_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
 static ID3D12Heap *fixture_heap;
 static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
 // decay: the vertex and index buffers of the meshes are left in COPY_DEST
@@ -292,7 +294,7 @@ static ID3D12Resource *game_uav_buffer;
 static ID3D12DescriptorHeap *rtv_heap, *cpu_heap, *gpu_heap;
 static UINT rtv_size, view_size;
 static ID3D12RootSignature *root_signature;
-static ID3D12PipelineState *pipelines[PIPELINES];
+static std::vector<ID3D12PipelineState *> pipelines(8);
 static ID3D12Fence *fence;
 static HANDLE fence_event;
 static UINT64 fence_value;
@@ -401,13 +403,14 @@ static ID3D12Resource* create_buffer(UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_R
 	return resource;
 }
 
-static void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+static void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
+	D3D12_RESOURCE_STATES after, UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
 {
 	D3D12_RESOURCE_BARRIER barrier = {};
 
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 	barrier.Transition.pResource = resource;
-	barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	barrier.Transition.Subresource = subresource;
 	barrier.Transition.StateBefore = before;
 	barrier.Transition.StateAfter = after;
 	list->ResourceBarrier(1, &barrier);
@@ -539,8 +542,17 @@ static bool use_dxbc_51;
 static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
 static bool no_srv;
+static bool unset_srv_table;
+static bool shared_srv;
 static bool early_depth;
-static bool material_mrt, material_integer, material_bias, material_direct;
+static bool material_uv, material_dynamic, material_repeat, material_scaled, material_guard, material_predicate, material_combined, material_prior, material_matrix, material_unnormalized, material_unit, material_limits, material_dither, material_offset;
+static unsigned material_translation;
+static unsigned material_product;
+static int material_dot;
+static int material_view;
+static int material_outputs;
+static bool material_mrt, material_integer, material_bias, material_direct, material_modulated, material_decode, material_decode_blue, material_normal, material_ambiguous;
+static const char *material_pair;
 // rootconst: the pixel shaders scale their colour by root constants (b1) set
 // once a list, which the engine has to set again after switching the root
 // signature for a draw of a mod
@@ -638,9 +650,21 @@ static void dump_sampler_dxil()
 }
 
 static const char shader_source[] =
-	"cbuffer Draw : register(b0) { float4 placement; float4 tint; };\n"
+	"cbuffer Draw : register(b0) { float4 placement; float4 tint;\n"
+	"#if defined(MATERIAL_DOT) || defined(MATERIAL_PRODUCT) || defined(PAIR_DISTINCT)\n"
+	"    float4 rows[8];\n"
+	"#elif defined(MATERIAL_MATRIX) || defined(MATERIAL_TRANSLATION)\n"
+	"    float4 rows[3];\n"
+	"#endif\n"
+	"};\n"
+	"#if MATERIAL_DOT == 3\n"
+	"Texture1D<float4> parameters : register(t3);\n"
+	"#endif\n"
 	"Texture2D tex0 : register(t0);\n"
 	"Texture2D tex1 : register(t1);\n"
+	"#ifdef SHARED_SRV\n"
+	"Texture2D vertex_texture : register(t2);\n"
+	"#endif\n"
 	"#if GAME_UAV\n"
 	"#if GAME_UAV_SPACE1\n"
 	"RWBuffer<uint> game_values : register(u4, space1);\n"
@@ -649,7 +673,7 @@ static const char shader_source[] =
 	"#endif\n"
 	"#endif\n"
 	"SamplerState smp : register(s0);\n"
-	"#ifdef MATERIAL_REORDERED\n"
+	"#if defined(MATERIAL_REORDERED) || defined(MATERIAL_VIEW)\n"
 	"struct VSOut { float4 extra[2] : TEXCOORD1; float2 uv : TEXCOORD0; float4 pos : SV_Position; float4 color : COLOR0; };\n"
 	"#elif defined(MATERIAL_MRT) || defined(MATERIAL_INTEGER)\n"
 	"struct VSOut { float2 uv : TEXCOORD0; float4 pos : SV_Position; float4 color : COLOR0; };\n"
@@ -658,10 +682,43 @@ static const char shader_source[] =
 	"#endif\n"
 	"VSOut vs(float3 pos : POSITION, float2 uv : TEXCOORD0, float4 color : COLOR0) {\n"
 	"	VSOut o;\n"
-	"#ifdef MATERIAL_REORDERED\n"
+	"#if defined(MATERIAL_REORDERED) || defined(MATERIAL_VIEW)\n"
 	"	o.extra[0] = color; o.extra[1] = pos.xyzz;\n"
 	"#endif\n"
 	"	o.pos = float4(pos.xy * placement.zw + placement.xy, pos.z, 1 + VARIANT * 0.0);\n"
+	"#ifdef SHARED_SRV\n"
+	"	o.pos.x += 4 * (1 - vertex_texture.Load(int3(0, 0, 0)).a);\n"
+	"#endif\n"
+	"#ifdef MATERIAL_DOT\n"
+	"#if MATERIAL_DOT == 3\n"
+	"	o.pos.y += parameters.Load(int2(169, 0)).y;\n"
+	"#endif\n"
+	"	float4 second = rows[1];\n"
+	"	[branch] if (o.pos.x > second.y + 2) o.pos.y += rows[4].x;\n"
+	"	precise float4 world = float4(dot(rows[0], o.pos), dot(second, o.pos), dot(rows[2], o.pos), dot(rows[3], o.pos));\n"
+	"	float3 weights = float3(rows[5].w, rows[6].w, rows[7].w);\n"
+	"	o.pos = float4(world.x, dot(weights, MATERIAL_DOT == 2 ? world.zyx : world.xyz), world.z, world.w + 1);\n"
+	"#elif defined(MATERIAL_PRODUCT)\n"
+	"	precise float4 world = float4(dot(rows[0], o.pos), dot(rows[1], o.pos), dot(rows[2], o.pos), dot(rows[3], o.pos));\n"
+	"	precise float4 product = rows[1] * world.y;\n"
+	"	product = mad(rows[0], world.xxxx, product);\n"
+	"	product = mad(rows[2], world.zzzz, product);\n"
+	"	product = mad(rows[3], world.wwww, product);\n"
+	"	product.y += product.z - o.pos.z;\n"
+	"	o.pos = float4(product.xyz, product.w + 1);\n"
+	"#elif defined(MATERIAL_TRANSLATION)\n"
+	"	precise float4 local = o.pos * tint;\n"
+	"	precise float4 world = local + rows[0];\n"
+	"	precise float4 result = world.y * rows[1] + float4(world.x, local.y * 0.5, world.zw);\n"
+	"#if MATERIAL_TRANSLATION > 1\n"
+	"	precise float4 local2 = MATERIAL_TRANSLATION == 2 ? result * tint : o.pos * tint.wzyx;\n"
+	"	precise float4 world2 = local2 + rows[0];\n"
+	"	precise float4 result2 = world2.y * rows[1] + float4(world2.x, local2.y * 0.5, world2.zw);\n"
+	"	o.pos = (result + result2) * 0.5;\n"
+	"#else\n"
+	"	o.pos = result;\n"
+	"#endif\n"
+	"#endif\n"
 	"	o.uv = uv; o.color = color; return o;\n"
 	"}\n"
 	"#if ROOTCONST\n"
@@ -679,13 +736,144 @@ static const char shader_source[] =
 	"#ifdef MATERIAL_INTEGER\n"
 	"float4 ps(VSOut i, out uint4 second : SV_Target1) : SV_Target0 {\n"
 	"    second = uint4(11, 22, 33, 44);\n"
+	"#elif defined(MATERIAL_AMBIGUOUS)\n"
+	"float4 ps(VSOut i, out float4 second : SV_Target1, out float4 third : SV_Target2) : SV_Target0 {\n"
+	"    second = float4(normalize(float3(i.uv, 4.0)) * 0.5 + 0.5, 1);\n"
+	"    third = float4(normalize(float3(i.color.xy, 2.0)) * 0.5 + 0.5, 1);\n"
+	"#elif defined(MATERIAL_VIEW)\n"
+	"float4 ps(VSOut i, out float4 second : SV_Target1) : SV_Target0 {\n"
+	"    float3 n = normalize(float3(i.uv * 0.01, tex0.Sample(smp, i.uv).z + 3));\n"
+	"    second = float4(n * 0.5 + 0.5, 1);\n"
+	"#elif defined(MATERIAL_NORMAL)\n"
+	"float4 ps(VSOut i, out float4 second : SV_Target1) : SV_Target0 {\n"
+	"    second = float4(normalize(float3(i.uv, 4.0)) * 0.5 + 0.5, 1);\n"
 	"#elif defined(MATERIAL_MRT)\n"
 	"float4 ps(VSOut i, out float4 second : SV_Target1) : SV_Target0 {\n"
 	"    second = float4(1, 0, 0, 1);\n"
 	"#else\n"
 	"float4 ps(VSOut i) : SV_Target0 {\n"
 	"#endif\n"
-	"#ifdef MATERIAL_DIRECT\n"
+	"#ifdef MATERIAL_UV\n"
+	"    float2 delta = i.uv.yx + float2(0.125, 0.25);\n"
+	"    float scaleUV = saturate(i.uv.x + 0.125);\n"
+	"    return tex0.Sample(smp, i.uv - delta * scaleUV);\n"
+	"#elif defined(MATERIAL_DECODE)\n"
+	"    float4 n = tex0.Sample(smp, i.uv);\n"
+	"    float2 xy = float2(n.r * n[MATERIAL_DECODE], n.g) * 2 - 1;\n"
+	"    return float4(xy, sqrt(1 - min(dot(xy, xy), 1)), 1);\n"
+	"#elif defined(MATERIAL_VIEW)\n"
+	"    float3 delta = tint.xyz - float3(i.extra[0].w, i.extra[1].w, i.color.w);\n"
+	"    float3 v = MATERIAL_VIEW == 2 ? 0 : normalize(delta);\n"
+	"    float dist = length(MATERIAL_VIEW == 1 ? delta : tint.xyz - i.color.xyz);\n"
+	"    return float4(v.x - 8, dist + 8, 0, 1);\n"
+	"#elif defined(MATERIAL_OFFSET)\n"
+	"    float4 c = tex0.Sample(smp, i.uv);\n"
+	"    if ((c.b > 0.5) & (c.g < 0.5)) discard;\n"
+	"    if (mad(c.r, c.a, -1.5) < 0) discard;\n"
+	"    return float4(asuint(c.b) & 1, 1, 0, 1);\n"
+	"#elif defined(MATERIAL_DITHER)\n"
+	"    static const float thresholds[] = { 0.125, 0.625, 0.875, 0.375 };\n"
+	"    float opacity = rows[0].x * rows[0].y;\n"
+	"    if (opacity < 0.875) {\n"
+	"        uint2 p = uint2(i.pos.xy);\n"
+	"        if (opacity - thresholds[((p.x << 1) & 2) | (p.y & 1)] < 0) discard;\n"
+	"    }\n"
+	"    [branch] if (rows[1].x < 0.5) {\n"
+	"        float4 a = tex0.SampleBias(smp, i.uv.xy, 1);\n"
+	"        float4 b = tex0.SampleBias(smp, i.uv.yx, 1);\n"
+	"        if (a.r < b.g) discard;\n"
+	"    }\n"
+	"    return float4(0, 1, 0, 1);\n"
+	"#elif defined(MATERIAL_LIMITS)\n"
+	"    float a = min(rows[1].x, rows[0].x);\n"
+	"    float b = min(rows[2].x, rows[0].y);\n"
+	"    if (a != b) discard;\n"
+	"    return float4(a * b, 1 - a * b, 0, 1);\n"
+	"#elif defined(MATERIAL_OUTPUTS)\n"
+	"    float3 n = normalize(float3(i.uv * 0.01, tex0.Sample(smp, i.uv).z + 3));\n"
+	"#if MATERIAL_OUTPUTS > 1\n"
+	"    float3 v = normalize(float3(i.color.xy + 2, i.uv.x * 0.01));\n"
+	"    [branch] if (i.uv.y < 0.5) second.xyz = n * 0.5 + 0.5;\n"
+	"    else second.xyz = MATERIAL_OUTPUTS == 3 ? v * 0.5 + 0.5 : float3(n.xy / (abs(n.x) + abs(n.y) + abs(n.z)) * 0.5 + 0.5, 1);\n"
+	"    return float4(dot(n, v) + rows[1].x - 8, 1, 0, 1);\n"
+	"#else\n"
+	"    return float4(dot(n, float3(rows[0].x, rows[1].x, rows[2].x)) - 8, 1, 0, 1);\n"
+	"#endif\n"
+	"#elif defined(MATERIAL_UNIT)\n"
+	"    float3 v = float3(i.uv * 0.01, tex0.Sample(smp, i.uv).z + 3);\n"
+	"    float d = dot(v, v);\n"
+	"    float scale = rsqrt(max(d, 0.125));\n"
+	"    float3 n = v * scale;\n"
+	"    float3 w = float3(i.uv * 0.01 + 2, i.uv.y * 0.01);\n"
+	"    float q = dot(w, w);\n"
+	"    float s = rsqrt(max(q, 0.5));\n"
+	"    float other = dot(w * s, float3(rows[0].y, rows[1].y, rows[2].y)) - q * s;\n"
+	"    return float4(dot(n, float3(rows[0].x, rows[1].x, rows[2].x)) - 8, d * scale + 8, other - 16, 1);\n"
+	"#elif defined(MATERIAL_MATRIX)\n"
+	"    float3 n = float3(i.uv * 0.01, tex0.Sample(smp, i.uv).z + 3);\n"
+	"#if MATERIAL_MATRIX == 1\n"
+	"    n = normalize(n);\n"
+	"#endif\n"
+	"    [branch] if (n.z < 0) return float4(n, 1);\n"
+	"    float2 view = n.y * rows[1].xy;\n"
+	"    view = mad(n.x, rows[0].xy, view);\n"
+	"    view = mad(n.z, rows[2].xy, view);\n"
+	"    float2 other = n.y * rows[0].xy;\n"
+	"    other = mad(n.x, tint.xy, other);\n"
+	"    other = mad(n.z, rows[1].xy, other);\n"
+	"    return float4(view.x - 8, view.y + 8, other.x + other.y - 16, 1);\n"
+	"#elif defined(MATERIAL_PRIOR)\n"
+	"    float4 c = tex0.Sample(smp, i.uv);\n"
+	"    precise float shifted = min(min(c.g, 1.0), c.r) - 0.333;\n"
+	"    float q = shifted >= 0.000667 ? 1.0 : 0.0;\n"
+	"    return float4(q, 1 - q, 0, 1);\n"
+	"#elif defined(MATERIAL_COMBINED)\n"
+	"    float4 c = tex0.Sample(smp, i.uv);\n"
+	"    float a = min(c.r, c.g);\n"
+	"    precise float shifted = a - 0.333;\n"
+	"    float q = ((shifted >= 0.001) & (c.a > 0.5)) ? 1 : 0;\n"
+	"    precise float clipValue = min(min(c.b, 1.0), tint.y) - 0.333;\n"
+	"    if (clipValue < 0.0) discard;\n"
+	"    return float4(q, 1 - q, 0, 1);\n"
+	"#elif defined(MATERIAL_PREDICATE)\n"
+	"    float4 c = tex0.Sample(smp, i.uv);\n"
+	"    if (tint.y >= 0.5) discard;\n"
+	"    if (c.b > 0.5) discard;\n"
+	"    return c;\n"
+	"#elif defined(MATERIAL_GUARD)\n"
+	"    float4 c = tex0.Sample(smp, i.uv);\n"
+	"    if (c.b > 0.5) discard;\n"
+	"    float a = min(c.r, c.g);\n"
+	"    precise float shifted = a - 0.333;\n"
+	"    float q = ((shifted >= 0.001) & (c.a > 0.5)) ? 1 : 0;\n"
+	"    return float4(q, 1 - q, 0, 1);\n"
+	"#elif defined(MATERIAL_REPEAT)\n"
+	"    float bias = placement.x + tint.x;\n"
+	"    return tex0.SampleBias(smp, i.color.zy, bias) * 0.25 + tex0.SampleBias(smp, i.color.xy, bias) * 0.75;\n"
+	"#elif defined(MATERIAL_DYNAMIC) || defined(MATERIAL_SCALED)\n"
+	"    float bias = placement.x + tint.x;\n"
+	"    float2 a = placement.y > 0 ? i.color.zw : i.color.xy;\n"
+	"#ifdef MATERIAL_SCALED\n"
+	"    float2 b = i.color.xy * tint.z;\n"
+	"#else\n"
+	"    float2 b = tint.y > 0 ? i.color.zw : i.color.xy;\n"
+	"#endif\n"
+	"    return tex0.SampleBias(smp, a, bias) * 0.25 + tex1.SampleBias(smp, b, bias) * 0.75;\n"
+	"#elif defined(PAIR_HIDDEN)\n"
+	"    return tex0.Sample(smp, i.uv) * 0.125 + tex0.SampleLevel(smp, float2(0.25, 0.25), 0) * 0.125 + tex1.Sample(smp, i.uv) * 0.75;\n"
+	"#elif defined(PAIR_SAME) || defined(PAIR_DISTINCT)\n"
+	"    float first = placement.x + tint.x;\n"
+	"#ifdef PAIR_DISTINCT\n"
+	"    float second = placement.x + rows[0].x;\n"
+	"#else\n"
+	"    float second = tint.x + placement.x;\n"
+	"#endif\n"
+	"    return tex0.SampleBias(smp, i.uv, first) * 0.25 + tex1.SampleBias(smp, i.uv, second) * 0.75;\n"
+	"#elif defined(MATERIAL_PAIR)\n"
+	"    return tex0.Sample(smp, i.uv) * 0.25 + tex1.Sample(smp, i.uv) * 0.75;\n"
+	"#elif defined(MATERIAL_MODULATED)\n"
+	"    return tex0.Sample(smp, i.uv) * 0.25;\n"
+	"#elif defined(MATERIAL_DIRECT)\n"
 	"    return tex0.Sample(smp, i.uv);\n"
 	"#endif\n"
 	"#ifdef MATERIAL_BIAS\n"
@@ -929,6 +1117,25 @@ static void draw_probe_shader(ID3D12GraphicsCommandList *list)
 // the way Unreal Engine 4 lays out its own, with subobjects whose values are
 // not pointer aligned (blend, depth/stencil, sample mask) followed by others
 static bool stream_pipelines;
+static bool red_only;
+static bool layers;
+static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
+
+// Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
+static const char layer_shader[] = R"(
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float x = id & 1 ? 1 : -1;
+    float y = id & 2 ? 1 : -1;
+    uint quad = id / 4;
+    if (quad == 2) x = x * 0.5 - 0.5;
+    if (quad == 3) x = x * 0.125 + 0.875;
+    return float4(x, y, quad == 0 ? 0.75 : quad == 1 ? 0.25 : quad == 2 ? 0.5 : 1, 1);
+}
+float4 ps(float4 p : SV_Position, out float4 second : SV_Target1) : SV_Target0 {
+    second = float4(0, 1 - p.z, 0, 1);
+    return float4(p.z, 0, p.z == 0.5, 1);
+}
+)";
 
 template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, class T>
 struct alignas(void*) StreamPart {
@@ -996,7 +1203,7 @@ static void create_pipelines()
 	parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	parameters[1].DescriptorTable.NumDescriptorRanges = root_uav ? 2 : 1;
 	parameters[1].DescriptorTable.pDescriptorRanges = ranges;
-	parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	parameters[1].ShaderVisibility = material_dot == 3 || shared_srv ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
 	if (root_uav) {
 		ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 		ranges[1].NumDescriptors = 1;
@@ -1081,14 +1288,46 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
-	const std::string source = material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
+	const std::string source = layers ? layer_shader :
+		material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
+		material_ambiguous ? std::string("#define MATERIAL_AMBIGUOUS\n") + shader_source :
+		material_normal ? std::string("#define MATERIAL_NORMAL\n") + shader_source :
+		material_outputs ? "#define MATERIAL_MATRIX 1\n#define MATERIAL_MRT\n#define MATERIAL_OUTPUTS " + std::to_string(material_outputs) + "\n" + shader_source :
 		material_mrt ? std::string("#define MATERIAL_MRT\n") + shader_source :
 		material_integer ? std::string("#define MATERIAL_INTEGER\n") + shader_source :
+		material_uv ? std::string("#define MATERIAL_UV\n") + shader_source :
+		material_decode ? std::string(material_decode_blue ? "#define MATERIAL_DECODE 2\n" : "#define MATERIAL_DECODE 3\n") + shader_source :
+		material_repeat ? std::string("#define MATERIAL_REPEAT\n") + shader_source :
+		material_scaled ? std::string("#define MATERIAL_SCALED\n") + shader_source :
+		material_guard ? std::string("#define MATERIAL_GUARD\n") + shader_source :
+		material_predicate ? std::string("#define MATERIAL_PREDICATE\n") + shader_source :
+		material_combined ? std::string("#define MATERIAL_COMBINED\n") + shader_source :
+		material_dot ? "#define MATERIAL_MODULATED 1\n#define MATERIAL_DOT " + std::to_string(material_dot) + "\n" + shader_source :
+		material_product ? std::string("#define MATERIAL_MODULATED 1\n#define MATERIAL_PRODUCT\n") + shader_source :
+		material_translation ? "#define MATERIAL_MODULATED 1\n#define MATERIAL_TRANSLATION " + std::to_string(material_translation) + "\n" + shader_source :
+		material_view ? "#define MATERIAL_MATRIX 1\n#define MATERIAL_VIEW " + std::to_string(material_view) + "\n" + shader_source :
+		material_offset ? std::string("#define MATERIAL_OFFSET\n") + shader_source :
+		material_dither ? std::string("#define MATERIAL_MATRIX 1\n#define MATERIAL_DITHER\n") + shader_source :
+		material_limits ? std::string("#define MATERIAL_MATRIX 1\n#define MATERIAL_LIMITS\n") + shader_source :
+		material_unit ? std::string("#define MATERIAL_MATRIX 1\n#define MATERIAL_UNIT\n") + shader_source :
+		material_matrix ? std::string(material_unnormalized ? "#define MATERIAL_MATRIX 2\n" : "#define MATERIAL_MATRIX 1\n") + shader_source :
+		material_prior ? std::string("#define MATERIAL_PRIOR\n") + shader_source :
+		material_dynamic ? std::string("#define MATERIAL_DYNAMIC\n") + shader_source :
+		material_pair ? std::string("#define ") + material_pair + "\n" + shader_source :
+		material_modulated ? std::string("#define MATERIAL_MODULATED\n") + shader_source :
 		material_direct ? std::string("#define MATERIAL_DIRECT\n") + shader_source :
-		material_bias ? std::string("#define MATERIAL_BIAS\n") + shader_source : shader_source;
-	for (i = 0; i < PIPELINES; i++) {
+		material_bias ? std::string("#define MATERIAL_BIAS\n") + shader_source :
+		shared_srv ? std::string("#define SHARED_SRV\n") + shader_source : shader_source;
+	for (i = 0; i < pipelines.size(); i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		ID3DBlob *vs = compile(source.c_str(), "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
+		ID3DBlob *vs;
+		if (material_product > 1) {
+			ID3DBlob *dxbc = nullptr;
+			CHECK(D3DReadFileToBlob(L"product.shdr", &dxbc));
+			vs = convert_dxbc(dxbc);
+			dxbc->Release();
+		} else
+			vs = compile(source.c_str(), "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
 		ID3DBlob *ps;
 		if (game_converted_ps) {
 			ID3DBlob *dxbc = NULL;
@@ -1122,7 +1361,7 @@ static void create_pipelines()
 		desc.pRootSignature = root_signature;
 		desc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
 		desc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
-		desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		desc.BlendState.RenderTarget[0].RenderTargetWriteMask = red_only ? D3D12_COLOR_WRITE_ENABLE_RED : D3D12_COLOR_WRITE_ENABLE_ALL;
 		desc.SampleMask = ~0u;
 		desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
 		desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -1132,6 +1371,12 @@ static void create_pipelines()
 		desc.NumRenderTargets = 1;
 		desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 		desc.SampleDesc.Count = 1;
+		if (layers) {
+			desc.DSVFormat = layer_depth;
+			desc.DepthStencilState.DepthEnable = TRUE;
+			desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+		}
 		create_game_pipeline(desc, &pipelines[i]);
 		vs->Release();
 		ps->Release();
@@ -1339,7 +1584,7 @@ static void create_scene(UINT mesh_count)
 				CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 					D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
 			}
-			for (UINT level = 0; level < 2; ++level) {
+			for (UINT level = streamed_fixture ? 1 : 0; level < 2; ++level) {
 				src.pResource = upload;
 				src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 				device->GetCopyableFootprints(&desc, level, 1, at, &src.PlacedFootprint, NULL, NULL, NULL);
@@ -1376,8 +1621,9 @@ static void create_scene(UINT mesh_count)
 			view.Format = desc.Format;
 			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			view.Texture2D.MostDetailedMip = partial_fixture ? 0 : 1;
-			view.Texture2D.MipLevels = 1;
+			view.Texture2D.MostDetailedMip = partial_fixture || streamed_fixture || clamp_fixture ? 0 : 1;
+			view.Texture2D.MipLevels = streamed_fixture || clamp_fixture ? 2 : 1;
+			view.Texture2D.ResourceMinLODClamp = clamp_fixture ? 1.0f : 0.0f;
 			device->CreateShaderResourceView(textures[i], &view, cpu);
 			cpu.ptr += view_size;
 			continue;
@@ -1391,10 +1637,12 @@ static void create_scene(UINT mesh_count)
 
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		desc.Width = TEXTURE_SIZE;
-		desc.Height = TEXTURE_SIZE;
+		const UINT mip = i == TEST_TEXTURE_B && uav_mip_fixture ? 1 : 0;
+		desc.Width = desc.Height = TEXTURE_SIZE << mip;
+		if (i == TEST_TEXTURE_B && (rt_fixture || uav_fixture))
+			desc.Flags = rt_fixture ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 		desc.DepthOrArraySize = 1;
-		desc.MipLevels = 1;
+		desc.MipLevels = mip + 1;
 		desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 		desc.SampleDesc.Count = 1;
 		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
@@ -1404,18 +1652,29 @@ static void create_scene(UINT mesh_count)
 
 		if (i == TEST_TEXTURE)
 			memcpy(test_texels, texels, sizeof(test_texels));
+		if (i == TEST_TEXTURE_B && uav_fixture)
+			std::fill_n(texels, TEXTURE_SIZE * TEXTURE_SIZE, 0xff0000ffu);
 
 		dst.pResource = textures[i];
+		dst.SubresourceIndex = mip;
 		dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 		src.pResource = upload;
 		src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 		src.PlacedFootprint.Offset = at;
 		src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, TEXTURE_SIZE, TEXTURE_SIZE, 1, TEXTURE_SIZE * 4 };
 		list->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
-		transition(list, textures[i], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		transition(list, textures[i], D3D12_RESOURCE_STATE_COPY_DEST,
+			shared_srv ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+			mip ? mip : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 		at += TEXTURE_SIZE * TEXTURE_SIZE * 4;
 
-		device->CreateShaderResourceView(textures[i], NULL, cpu);
+		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+		view.Format = desc.Format;
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Texture2D.MostDetailedMip = mip;
+		view.Texture2D.MipLevels = 1;
+		device->CreateShaderResourceView(textures[i], mip ? &view : nullptr, cpu);
 		cpu.ptr += view_size;
 	}
 
@@ -1610,6 +1869,7 @@ int main(int argc, char **argv)
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	UINT sync_frame = UINT_MAX;
+	bool cycle_pipelines = false;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
@@ -1630,6 +1890,31 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24")) {
+			layers = true;
+			if (!strcmp(argv[a], "layers-d24"))
+				layer_depth = DXGI_FORMAT_D24_UNORM_S8_UINT;
+			continue;
+		}
+		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-streamed")) { bc5_fixture = streamed_fixture = true; continue; }
+		if (!strcmp(argv[a], "dhash-rt")) { rt_fixture = true; continue; }
+		if (!strcmp(argv[a], "dhash-uav")) { uav_fixture = true; continue; }
+		if (!strcmp(argv[a], "dhash-uav-mip")) { uav_fixture = uav_mip_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-between-draws")) { bc5_fixture = between_draws_fixture = true; continue; }
+		if (!strcmp(argv[a], "unset-srv-table")) {
+			no_srv = unset_srv_table = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "shared-srv")) {
+			shared_srv = true;
+			continue;
+		}
+		if (!strncmp(argv[a], "pipelines=", 10)) {
+			pipelines.resize(max(1, atoi(argv[a] + 10)));
+			cycle_pipelines = true;
+			continue;
+		}
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "warmup=", 7)) warmup = max(1, atoi(argv[a] + 7));
 		else if (!strncmp(argv[a], "min-ms=", 7)) min_ms = strtoul(argv[a] + 7, NULL, 10);
@@ -1704,10 +1989,65 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "no-srv")) no_srv = true;
 		else if (!strcmp(argv[a], "early-depth")) early_depth = true;
 		else if (!strcmp(argv[a], "material-mrt")) material_mrt = true;
+		else if (!strcmp(argv[a], "material-normal")) material_normal = true;
+		else if (!strcmp(argv[a], "material-ambiguous")) material_ambiguous = true;
 		else if (!strcmp(argv[a], "material-mrt-uint")) material_integer = true;
 		else if (!strcmp(argv[a], "material-direct")) material_direct = true;
+		else if (!strcmp(argv[a], "material-uv")) material_uv = true;
+		else if (!strcmp(argv[a], "material-decode")) material_decode = true;
+		else if (!strcmp(argv[a], "material-decode-blue")) material_decode = material_decode_blue = true;
+		else if (!strncmp(argv[a], "material-pair", 13)) {
+			const char *variant = argv[a] + 13;
+			if (!*variant) material_pair = "MATERIAL_PAIR";
+			else if (!strcmp(variant, "-hidden")) material_pair = "PAIR_HIDDEN";
+			else if (!strcmp(variant, "-same")) material_pair = "PAIR_SAME";
+			else if (!strcmp(variant, "-distinct")) material_pair = "PAIR_DISTINCT";
+			else return 1;
+		}
+		else if (!strcmp(argv[a], "material-dynamic")) material_dynamic = true;
+		else if (!strcmp(argv[a], "material-repeat")) material_repeat = true;
+		else if (!strcmp(argv[a], "material-scaled")) material_scaled = true;
+		else if (!strcmp(argv[a], "material-guard")) material_guard = true;
+		else if (!strcmp(argv[a], "material-predicate")) material_predicate = true;
+		else if (!strcmp(argv[a], "material-combined")) material_combined = true;
+		else if (!strncmp(argv[a], "material-outputs", 16)) {
+			const char *mode = argv[a] + 16;
+			if (!*mode) material_outputs = 1;
+			else if (!strcmp(mode, "-packed")) material_outputs = 2;
+			else if (!strcmp(mode, "-conflict")) material_outputs = 3;
+			else return 1;
+		}
+		else if (!strcmp(argv[a], "material-dot")) material_dot = 1;
+		else if (!strcmp(argv[a], "material-dot-swapped")) material_dot = 2;
+		else if (!strcmp(argv[a], "material-dot-shared")) material_dot = 3;
+		else if (!strncmp(argv[a], "material-product", 16)) {
+			const char *mode = argv[a] + 16;
+			if (!*mode) material_product = 1;
+			else if (!strcmp(mode, "-selected")) material_product = 2;
+			else if (!strcmp(mode, "-indexed")) material_product = 3;
+			else return 1;
+		}
+		else if (!strncmp(argv[a], "material-translation", 20)) {
+			const char *mode = argv[a] + 20;
+			if (!*mode) material_translation = 1;
+			else if (!strcmp(mode, "-chain")) material_translation = 2;
+			else if (!strcmp(mode, "-parallel")) material_translation = 3;
+			else return 1;
+		}
+		else if (!strcmp(argv[a], "material-view")) material_view = 1;
+		else if (!strcmp(argv[a], "material-view-packed")) material_view = 2;
+		else if (!strcmp(argv[a], "material-view-ambiguous")) material_view = 3;
+		else if (!strcmp(argv[a], "material-offset")) material_offset = true;
+		else if (!strcmp(argv[a], "material-dither")) material_matrix = material_dither = true;
+		else if (!strcmp(argv[a], "material-limits")) material_matrix = material_limits = true;
+		else if (!strcmp(argv[a], "material-unit")) material_matrix = material_unit = true;
+		else if (!strcmp(argv[a], "material-matrix")) material_matrix = true;
+		else if (!strcmp(argv[a], "material-unnormalized")) material_matrix = material_unnormalized = true;
+		else if (!strcmp(argv[a], "material-prior")) material_prior = true;
+		else if (!strcmp(argv[a], "material-modulated")) material_modulated = true;
 		else if (!strcmp(argv[a], "material-bias")) material_bias = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
+		else if (!strcmp(argv[a], "red-only")) red_only = true;
 		else if (!strcmp(argv[a], "rootconst")) root_constants = true;
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;
 		else if (!strcmp(argv[a], "rootsig12")) root_signature_11 = root_signature_12 = true;
@@ -1907,7 +2247,7 @@ int main(int argc, char **argv)
 	rtv_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 	view_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-	heap_desc.NumDescriptors = BACK_BUFFERS + 1;
+	heap_desc.NumDescriptors = BACK_BUFFERS + 1 + rt_fixture;
 	CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&rtv_heap)));
 	heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 	heap_desc.NumDescriptors = TEXTURES;
@@ -1920,6 +2260,22 @@ int main(int argc, char **argv)
 	for (i = 0; i < BACK_BUFFERS; i++) {
 		CHECK(swap_chain->GetBuffer(i, IID_PPV_ARGS(&back_buffers[i])));
 		device->CreateRenderTargetView(back_buffers[i], NULL, { rtv.ptr + i * rtv_size });
+	}
+	D3D12_CPU_DESCRIPTOR_HANDLE depth_handle = {};
+	if (layers) {
+		ID3D12DescriptorHeap *depth_heap;
+		D3D12_DESCRIPTOR_HEAP_DESC depth_views = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1 };
+		CHECK(device->CreateDescriptorHeap(&depth_views, IID_PPV_ARGS(&depth_heap)));
+		depth_handle = depth_heap->GetCPUDescriptorHandleForHeapStart();
+		D3D12_RESOURCE_DESC desc = back_buffers[0]->GetDesc();
+		desc.Format = layer_depth == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
+		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
+		ID3D12Resource *depth;
+		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+			nullptr, IID_PPV_ARGS(&depth)));
+		D3D12_DEPTH_STENCIL_VIEW_DESC view = { layer_depth, D3D12_DSV_DIMENSION_TEXTURE2D };
+		device->CreateDepthStencilView(depth, &view, depth_handle);
 	}
 	if (side_test || scene_queue_mode || interleave) {
 		D3D12_RESOURCE_DESC desc = back_buffers[0]->GetDesc();
@@ -2007,6 +2363,8 @@ int main(int argc, char **argv)
 	if (probe_shader)
 		register_probe_shader();
 	create_scene(mesh_count);
+	if (rt_fixture)
+		device->CreateRenderTargetView(textures[TEST_TEXTURE_B], nullptr, {rtv.ptr + (BACK_BUFFERS + 1) * rtv_size});
 	if (appear_frames) {
 		int groups = 0;
 		for (UINT k = 0; k < scene_parts.size() && k < mesh_count; k++)
@@ -2163,8 +2521,12 @@ int main(int argc, char **argv)
 			list->SetDescriptorHeaps(1, &gpu_heap);
 			list->SetGraphicsRootSignature(root_signature);
 			if (root_constants) {
-				static const float one[4] = { 1, 1, 1, 1 };
-				list->SetGraphicsRoot32BitConstants(2, 4, one, 0);
+				const float initial[4] = { 1, 0, 0, 0 };
+				const float tail[2] = { 1, 1 };
+				list->SetGraphicsRoot32BitConstants(2, 4, initial, 0);
+				list->SetGraphicsRoot32BitConstants(2, 2, tail, 2);
+				if (!bundle_state)
+					list->SetGraphicsRoot32BitConstant(2, std::bit_cast<UINT>(1.f), 1);
 			}
 			list->RSSetViewports(1, &viewport);
 			list->RSSetScissorRects(1, &scissor);
@@ -2256,7 +2618,14 @@ int main(int argc, char **argv)
 		};
 		if (refresh_fixture && f == 100)
 			write_bc5_mip(lists[0], 0);
-		if (overwrite_fixture)
+		if (rt_fixture && f == 100) {
+			auto *texture = textures[TEST_TEXTURE_B];
+			const float red[] = {1, 0, 0, 1};
+			transition(lists[0], texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+			lists[0]->ClearRenderTargetView({rtv.ptr + (BACK_BUFFERS + 1) * rtv_size}, red, 0, nullptr);
+			transition(lists[0], texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		}
+		if (overwrite_fixture || between_draws_fixture)
 			write_bc5_mip(lists[0], 1);
 		if (test && !bc5_fixture && !bc7_fixture && f == 400) {
 			D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
@@ -2609,17 +2978,28 @@ int main(int argc, char **argv)
 		else
 			transition(lists[0], back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		lists[0]->ClearRenderTargetView(target, clear, 0, NULL);
+		if (layers)
+			lists[0]->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
+
+		auto hidden = [&](UINT m) {
+			return appear_frames && m < scene_parts.size() && scene_parts[m].group != visible_group;
+		};
+		UINT draws_per_pass = mesh_count - min(mesh_count, draw_from);
+		if (cycle_pipelines && appear_frames)
+			for (UINT m = draw_from; m < mesh_count && m < scene_parts.size(); ++m)
+				draws_per_pass -= hidden(m);
 
 		auto record_pass = [&](UINT pass) {
 			UINT which = pass < first_list_passes ? 0 : 1;
 			ID3D12GraphicsCommandList *list = lists[which];
 			ID3D12PipelineState *pipeline = NULL;
+			size_t next_pipeline = size_t(pass) * draws_per_pass;
 			UINT m;
 
-			list->OMSetRenderTargets(1, &target, FALSE, NULL);
+			list->OMSetRenderTargets(1, &target, FALSE, layers ? &depth_handle : nullptr);
 			for (m = draw_from; m < mesh_count; m++) {
 				Mesh *mesh = &meshes[m];
-				if (appear_frames && m < scene_parts.size() && scene_parts[m].group != visible_group)
+				if (hidden(m))
 					continue;
 				D3D12_VERTEX_BUFFER_VIEW views[3] = { mesh->views[0], mesh->views[1], mesh->views[2] };
 				D3D12_CPU_DESCRIPTOR_HANDLE dest;
@@ -2633,8 +3013,10 @@ int main(int argc, char **argv)
 				// pipeline state other than the one before. A
 				// bundle starts without one, so it is given the
 				// one before or, first in the pass, its own.
-				if (m % 4 != 3 || (bundle_state && !pipeline))
-					pipeline = pipelines[(m * 5 + pass) % PIPELINES];
+				if (cycle_pipelines)
+					pipeline = pipelines[next_pipeline++ % pipelines.size()];
+				else if (m % 4 != 3 || (bundle_state && !pipeline))
+					pipeline = pipelines[(m * 5 + pass) % pipelines.size()];
 
 				// What sets the state of the draw: the list, or a
 				// bundle it executes
@@ -2649,10 +3031,12 @@ int main(int argc, char **argv)
 					state = bundle = slot;
 					bundle->SetDescriptorHeaps(1, &gpu_heap);
 					bundle->SetGraphicsRootSignature(root_signature);
+					if (root_constants)
+						bundle->SetGraphicsRoot32BitConstant(2, std::bit_cast<UINT>(1.f), 1);
 					bundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				}
 
-				if (bundle ? !bundle_initial : m % 4 != 3)
+				if (bundle ? !bundle_initial : cycle_pipelines || m % 4 != 3)
 					state->SetPipelineState(pipeline);
 
 				// Positions a buffer uploaded this frame, or handed
@@ -2681,6 +3065,25 @@ int main(int argc, char **argv)
 				constants[2] = 0.035f;
 				constants[3] = 0.05f;
 				constants[4] = constants[5] = constants[6] = constants[7] = 1.0f;
+				if (material_dot || material_product) {
+					std::fill_n(constants + 8, 32, 0.0f);
+					constants[8] = constants[13] = constants[18] = constants[35] = 1;
+					if (material_product > 1) {
+						const unsigned row = 6;
+						memcpy(constants + 24, &row, sizeof(row));
+						constants[35] = 0;
+						constants[39] = 1;
+						if (material_product == 3)
+							constants[21] = -0.125f;
+					}
+				} else if (material_translation) {
+					std::fill_n(constants + 8, 8, 0.0f);
+					constants[13] = 0.5f;
+				} else if (material_matrix || material_view || material_outputs) {
+					constants[8] = constants[9] = 0;
+					constants[12] = constants[16] = 1;
+					constants[13] = constants[17] = 2;
+				}
 
 				// The views of the material, copied to where the
 				// shaders will find them
@@ -2708,7 +3111,8 @@ int main(int argc, char **argv)
 				state->IASetVertexBuffers(0, 3, views);
 				state->IASetIndexBuffer(&mesh->index_view);
 				state->SetGraphicsRootConstantBufferView(0, frame->ring->GetGPUVirtualAddress() + at);
-				state->SetGraphicsRootDescriptorTable(1, table);
+				if (!unset_srv_table)
+					state->SetGraphicsRootDescriptorTable(1, table);
 				if (bundle_draws)
 					bundle->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
 				if (bundle) {
@@ -2717,6 +3121,8 @@ int main(int argc, char **argv)
 				}
 				if (!bundle_draws)
 					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
+				if (between_draws_fixture && !pass && m == TEST_TEXTURE)
+					write_bc5_mip(list, 0);
 			}
 		};
 

@@ -269,6 +269,12 @@ static EnumName_t<const wchar_t *, DepthBufferFilter> DepthBufferFilterNames[] =
 };
 
 struct ShaderOverride {
+	struct DrawChecks {
+		CommandListCheckedSlots slots{};
+		bool only_checks;
+	};
+	std::unique_ptr<DrawChecks> draw_checks;
+
 	std::wstring first_ini_section;
 	DepthBufferFilter depth_filter;
 	char model[20]; // More than long enough for even ps_4_0_level_9_0
@@ -578,6 +584,7 @@ struct Globals
 	bool vk_share_textures;
 	bool vk_share_textures_set = false;
 	bool dx12_cache_patched_shaders;
+	bool dx12_cache_pipelines = true;
 	bool track_region_hashes;
 	DataCacheBindFlags cache_resource_data = (DataCacheBindFlags)0;
 	bool track_implicit_index_buffers;

@@ -1,6 +1,8 @@
 #include "../Globals.h"
 #include "Dx12CommandList.h"
 
+#include <algorithm>
+#include <bit>
 #include <vector>
 
 #include "Bridge.h"
@@ -152,6 +154,7 @@ void Dx12GraphicsCommandList::ForgetInfo()
 	mSignatureInfo[0] = mSignatureInfo[1] = NULL;
 	if (!++mMemoEpoch) {
 		memset(mPipelineMemo, 0, sizeof(mPipelineMemo));
+		memset(mTextureStates, 0, sizeof(mTextureStates));
 		mMemoEpoch = 1;
 	}
 }
@@ -170,11 +173,11 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWritesUnknown = false;
 	mResets++;
 	Dx12ResetCmdState(&mState, pInitialState);
-	mComputeConstants.clear();
 	mInRenderPass = false;
 	mShimReads.clear();
 	ForgetInfo();
 	mTransitions.clear();
+	mAfterAliasing = 0;
 	mDHashWrites.clear();
 	mDHashRequests.clear();
 	mDHashAliasingBarrier = false;
@@ -197,7 +200,6 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearState(ID3D12PipelineState *pPipelineState)
 {
 	Dx12ResetCmdState(&mState, pPipelineState);
-	mComputeConstants.clear();
 	ForgetInfo();
 	mOrig->ClearState(pPipelineState);
 }
@@ -237,14 +239,21 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX,
 		Dx12GameDispatched(this);
 }
 
-// What an indirect call executes depends on its command signature, which is
-// not tracked yet. Counted with the draws.
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset)
 {
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "indirect", MaxCommandCount, 0, 0, 0);
 	mDraws++;
 	mOrig->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
+	// ExecuteIndirect leaves the constants its command signature writes at zero.
+	Dx12IndirectConstants reset;
+	UINT size = sizeof(reset);
+	if (SUCCEEDED(pCommandSignature->GetPrivateData(Dx12IndirectConstants::key, &size, &reset))) {
+		auto &arguments = reset.compute ? mState.compute : mState.graphics;
+		arguments.constants_set |= reset.mask;
+		for (auto mask = reset.mask; mask; mask &= mask - 1)
+			arguments.constants[std::countr_zero(mask)] = 0;
+	}
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
@@ -271,17 +280,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BuildRaytracingAccelerationStruc
 
 static inline void set_root_signature(Dx12RootArguments *arguments, ID3D12RootSignature *signature);
 
-static void set_compute_constant(std::vector<Dx12RootConstant> &constants, const Dx12RootConstant &value)
-{
-	auto found = std::find_if(constants.begin(), constants.end(), [&](const Dx12RootConstant &entry) {
-		return entry.parameter == value.parameter && entry.offset == value.offset;
-	});
-	if (found == constants.end())
-		constants.push_back(value);
-	else
-		found->value = value.value;
-}
-
 static void merge_root_arguments(Dx12RootArguments *list, const Dx12RootArguments *bundle)
 {
 	UINT64 set = bundle->set;
@@ -290,10 +288,16 @@ static void merge_root_arguments(Dx12RootArguments *list, const Dx12RootArgument
 	// A bundle starts with the list's signature, which it has as none
 	if (bundle->signature == list->signature && !bundle->switched)
 		set |= bundle->inherited;
-	else if (bundle->signature == list->signature)
+	else if (bundle->signature == list->signature) {
 		list->set = 0;
-	else if (bundle->signature)
+		list->constants_set = 0;
+	} else if (bundle->signature)
 		set_root_signature(list, bundle->signature);
+	list->constants_set |= bundle->constants_set;
+	for (auto mask = bundle->constants_set; mask; mask &= mask - 1) {
+		const auto word = std::countr_zero(mask);
+		list->constants[word] = bundle->constants[word];
+	}
 	list->set |= set;
 	while (_BitScanForward64(&i, set)) {
 		set &= set - 1;
@@ -342,11 +346,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 		if (!bundle->mPins.empty())
 			Dx12ShimPinsInherited(this, bundle);
 		bundle->mQueue = mQueue;
-		if (bundle->mState.compute.switched
-		    || (bundle->mState.compute.signature && bundle->mState.compute.signature != mState.compute.signature))
-			mComputeConstants.clear();
-		for (const auto &constant : bundle->mComputeConstants)
-			set_compute_constant(mComputeConstants, constant);
 		merge_bundle_state(&mState, &bundle->mState);
 		if (dx12_standins_live && (bundle->mBundleWritesUnknown || !bundle->mBundleWrites.empty()))
 			Dx12BundleExecuted(bundle);
@@ -395,32 +394,38 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetDescriptorHeaps(UINT NumDescr
 	mOrig->SetDescriptorHeaps(NumDescriptorHeaps, heaps);
 }
 
+static Dx12DescriptorSlot target_descriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle)
+{
+	const auto *slot = Dx12SlotsFromCpuHandle(handle, 1);
+	return slot ? *slot : Dx12DescriptorSlot{};
+}
+
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetRenderTargets(UINT NumRenderTargetDescriptors, const D3D12_CPU_DESCRIPTOR_HANDLE *pRenderTargetDescriptors, BOOL RTsSingleHandleToDescriptorRange, const D3D12_CPU_DESCRIPTOR_HANDLE *pDepthStencilDescriptor)
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT], depth_stencil;
-	UINT i, count;
 
 	mState.render_target_count = 0;
-	if (pRenderTargetDescriptors && NumRenderTargetDescriptors <= ARRAYSIZE(targets)) {
+	mState.targets_aliased = false;
+	if (pRenderTargetDescriptors && NumRenderTargetDescriptors && NumRenderTargetDescriptors <= ARRAYSIZE(targets)) {
 		mState.render_target_count = NumRenderTargetDescriptors;
-		for (i = 0; i < NumRenderTargetDescriptors; i++) {
-			mState.render_targets[i] = RTsSingleHandleToDescriptorRange
-				? Dx12AdvanceCpuHandle(pRenderTargetDescriptors[0], i) : pRenderTargetDescriptors[i];
+		if (RTsSingleHandleToDescriptorRange) {
+			const auto *slots = Dx12SlotsFromCpuHandle(*pRenderTargetDescriptors, NumRenderTargetDescriptors);
+			if (slots)
+				std::copy_n(slots, NumRenderTargetDescriptors, mState.render_targets);
+			else
+				std::fill_n(mState.render_targets, NumRenderTargetDescriptors, Dx12DescriptorSlot{});
+			targets[0] = Dx12OrigCpuHandle(*pRenderTargetDescriptors);
+		} else {
+			for (UINT i = 0; i < NumRenderTargetDescriptors; i++) {
+				mState.render_targets[i] = target_descriptor(pRenderTargetDescriptors[i]);
+				targets[i] = Dx12OrigCpuHandle(pRenderTargetDescriptors[i]);
+			}
 		}
-	}
-	mState.has_depth_stencil = !!pDepthStencilDescriptor;
-	if (pDepthStencilDescriptor)
-		mState.depth_stencil = *pDepthStencilDescriptor;
-
-	if (pRenderTargetDescriptors && NumRenderTargetDescriptors <= ARRAYSIZE(targets)) {
-		// A single handle stands for a contiguous range of descriptors
-		count = RTsSingleHandleToDescriptorRange && NumRenderTargetDescriptors ? 1 : NumRenderTargetDescriptors;
-		for (i = 0; i < count; i++)
-			targets[i] = Dx12OrigCpuHandle(pRenderTargetDescriptors[i]);
 		pRenderTargetDescriptors = targets;
 	}
-
+	mState.has_depth_stencil = !!pDepthStencilDescriptor;
 	if (pDepthStencilDescriptor) {
+		mState.depth_stencil = target_descriptor(*pDepthStencilDescriptor);
 		depth_stencil = Dx12OrigCpuHandle(*pDepthStencilDescriptor);
 		pDepthStencilDescriptor = &depth_stencil;
 	}
@@ -437,12 +442,22 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 	mState.render_target_count = 0;
 	mState.has_depth_stencil = !!pDepthStencil;
 	if (pDepthStencil)
-		mState.depth_stencil = pDepthStencil->cpuDescriptor;
+		mState.depth_stencil = target_descriptor(pDepthStencil->cpuDescriptor);
 
 	if (pRenderTargets && NumRenderTargets <= ARRAYSIZE(targets)) {
 		mState.render_target_count = NumRenderTargets;
 		for (i = 0; i < NumRenderTargets; i++) {
-			mState.render_targets[i] = pRenderTargets[i].cpuDescriptor;
+			mState.render_targets[i] = target_descriptor(pRenderTargets[i].cpuDescriptor);
+			if (G->track_texture_subresources) {
+				const auto &view = mState.render_targets[i];
+				const auto &target = pRenderTargets[i];
+				if (target.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ||
+				    target.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD ||
+				    target.EndingAccess.Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE)
+					RecordTextureOutput(view.resource, view.target.mip,
+						target.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR &&
+						target.EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE);
+			}
 			targets[i] = pRenderTargets[i];
 			targets[i].cpuDescriptor = Dx12OrigCpuHandle(targets[i].cpuDescriptor);
 		}
@@ -462,6 +477,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::EndRenderPass()
 {
 	mOrig->EndRenderPass();
+	mState.render_target_count = 0;
+	mState.has_depth_stencil = false;
 	mInRenderPass = false;
 }
 
@@ -493,6 +510,7 @@ static inline void set_root_signature(Dx12RootArguments *arguments, ID3D12RootSi
 	arguments->switched |= !!arguments->signature;
 	arguments->signature = signature;
 	arguments->set = 0;
+	arguments->constants_set = 0;
 }
 
 static inline void set_root_argument(Dx12RootArguments *arguments, UINT index, UINT64 value)
@@ -507,6 +525,33 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootSignature(ID3D12R
 {
 	set_root_signature(&mState.graphics, pRootSignature);
 	mOrig->SetGraphicsRootSignature(pRootSignature);
+}
+
+static void set_root_constants(Dx12GraphicsCommandList *list, bool compute, UINT index, UINT offset, UINT count, const void *data)
+{
+	const auto *signature = Dx12ListRootSignature(list, compute);
+	if (!signature || index >= signature->parameters.size())
+		return;
+	const auto &parameter = signature->parameters[index];
+	const auto mask = parameter.constant_mask(offset, count);
+	if (!mask)
+		return;
+	auto &arguments = compute ? list->mState.compute : list->mState.graphics;
+	memcpy(arguments.constants + parameter.constant_offset + offset, data, count * sizeof(UINT));
+	arguments.constants_set |= mask;
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
+{
+	set_root_constants(this, false, RootParameterIndex, DestOffsetIn32BitValues, 1, &SrcData);
+	mOrig->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet,
+		const void *pSrcData, UINT DestOffsetIn32BitValues)
+{
+	set_root_constants(this, false, RootParameterIndex, DestOffsetIn32BitValues, Num32BitValuesToSet, pSrcData);
+	mOrig->SetGraphicsRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootDescriptorTable(UINT RootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
@@ -535,24 +580,20 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootUnorderedAccessVi
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRootSignature(ID3D12RootSignature *pRootSignature)
 {
-	if (mState.compute.signature != pRootSignature)
-		mComputeConstants.clear();
 	set_root_signature(&mState.compute, pRootSignature);
 	mOrig->SetComputeRootSignature(pRootSignature);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
 {
-	set_compute_constant(mComputeConstants, { RootParameterIndex, DestOffsetIn32BitValues, SrcData });
+	set_root_constants(this, true, RootParameterIndex, DestOffsetIn32BitValues, 1, &SrcData);
 	mOrig->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet,
 		const void *pSrcData, UINT DestOffsetIn32BitValues)
 {
-	const UINT *values = static_cast<const UINT*>(pSrcData);
-	for (UINT i = 0; i < Num32BitValuesToSet; i++)
-		set_compute_constant(mComputeConstants, { RootParameterIndex, DestOffsetIn32BitValues + i, values[i] });
+	set_root_constants(this, true, RootParameterIndex, DestOffsetIn32BitValues, Num32BitValuesToSet, pSrcData);
 	mOrig->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 
@@ -669,6 +710,83 @@ void Dx12GraphicsCommandList::RecordTextureWrite(const TextureWrite &write)
 	mDHashWrites.push_back(write);
 }
 
+void Dx12GraphicsCommandList::RecordTextureOutput(ID3D12Resource *resource, UINT mip, bool cleared)
+{
+	if (!resource)
+		return;
+	TextureWrite write{resource, mip, {}};
+	write.kind = cleared ? TextureWrite::Kind::Clear : TextureWrite::Kind::Discard;
+	RecordTextureWrite(write);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::DiscardResource(ID3D12Resource *resource, const D3D12_DISCARD_REGION *region)
+{
+	if (G->track_texture_subresources)
+		RecordTextureOutput(resource, region && region->NumSubresources == 1 ? region->FirstSubresource :
+			D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
+	mOrig->DiscardResource(resource, region);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE handle,
+	const FLOAT color[4], UINT count, const D3D12_RECT *rects)
+{
+	if (G->track_texture_subresources) {
+		const auto view = target_descriptor(handle);
+		RecordTextureOutput(view.resource, view.target.mip, !count);
+	}
+	mOrig->ClearRenderTargetView(Dx12OrigCpuHandle(handle), color, count, rects);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE gpu,
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *resource, const UINT values[4], UINT count, const D3D12_RECT *rects)
+{
+	if (G->track_texture_subresources)
+		RecordUavClear(cpu, resource, count);
+	mOrig->ClearUnorderedAccessViewUint(gpu, Dx12OrigCpuHandle(cpu), resource, values, count, rects);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE gpu,
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *resource, const FLOAT values[4], UINT count, const D3D12_RECT *rects)
+{
+	if (G->track_texture_subresources)
+		RecordUavClear(cpu, resource, count);
+	mOrig->ClearUnorderedAccessViewFloat(gpu, Dx12OrigCpuHandle(cpu), resource, values, count, rects);
+}
+
+void Dx12GraphicsCommandList::RecordUavClear(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, UINT count)
+{
+	const auto view = target_descriptor(handle);
+	if (view.resource == resource && (!view.dimension || view.dimension == D3D12_UAV_DIMENSION_TEXTURE2D))
+		RecordTextureOutput(resource, view.target.mip, !count && !view.target.plane);
+}
+
+const Dx12GraphicsCommandList::TextureStates &Dx12GraphicsCommandList::TextureTransitions(ID3D12Resource *resource, UINT planes, bool placed)
+{
+	constexpr UINT bits = std::countr_zero((UINT)ARRAYSIZE(mTextureStates));
+	auto &memo = mTextureStates[((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> (64 - bits)];
+	if (memo.epoch != mMemoEpoch || memo.resource != resource || (placed && memo.scanned <= mAfterAliasing))
+		memo = {resource, placed ? mAfterAliasing : 0, mMemoEpoch};
+	if (memo.scanned == mTransitions.size())
+		return memo;
+
+	UINT pending = (1u << planes) - 1;
+	for (size_t i = mTransitions.size(); pending && i > memo.scanned; ) {
+		const auto &transition = mTransitions[--i];
+		if (transition.resource != resource)
+			continue;
+		for (UINT plane = 0; plane < planes; plane++) {
+			const UINT bit = 1u << plane;
+			if ((pending & bit) && (transition.subresource == plane || transition.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
+				memo.states[plane] = transition.state;
+				memo.recorded |= bit;
+				pending &= ~bit;
+			}
+		}
+	}
+	memo.scanned = mTransitions.size();
+	return memo;
+}
+
 void Dx12GraphicsCommandList::DHashAliasingBarrier()
 {
 	mDHashAliasingBarrier = true;
@@ -681,9 +799,18 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 
 	for (i = 0; pBarriers && i < NumBarriers; i++) {
 		const auto &barrier = pBarriers[i];
-		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && G->track_texture_subresources)
-			DHashAliasingBarrier();
+		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+			mAfterAliasing = mTransitions.size();
+			mState.targets_aliased = true;
+			if (G->track_texture_subresources)
+				DHashAliasingBarrier();
+		}
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+			const auto &change = barrier.Transition;
+			if (G->track_texture_subresources && !(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
+			    (change.StateAfter & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+				D3D12_RESOURCE_STATE_RESOLVE_DEST)))
+				RecordTextureOutput(change.pResource, change.Subresource, false);
 			LONG state = (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
 				? DX12_STATE_UNKNOWN : (LONG)barrier.Transition.StateAfter;
 			mTransitions.push_back({barrier.Transition.pResource, barrier.Transition.Subresource, state});

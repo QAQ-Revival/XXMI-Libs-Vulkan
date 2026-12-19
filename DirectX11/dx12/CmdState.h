@@ -8,8 +8,8 @@
 // draw uses and, later, to put back what we change.
 //
 // Recording has to stay cheap as it is paid on every bind call: the methods
-// store what they were given and nothing is looked up until someone asks, see
-// Dx12ResolveRegister.
+// store descriptor handles and addresses for Dx12ResolveRegister. Constants
+// use the packed offsets of the currently bound signature.
 
 const UINT DX12_MAX_ROOT_ARGUMENTS = 64;
 
@@ -18,8 +18,11 @@ struct Dx12RootArguments {
 	// Bit per root parameter that has been set since the signature was
 	UINT64 set;
 	// GPU descriptor handle for a table, GPU virtual address for a root
-	// descriptor. Root constants are not recorded.
+	// descriptor.
 	UINT64 values[DX12_MAX_ROOT_ARGUMENTS];
+	// The root cost bounds the total across all constant parameters.
+	UINT constants[D3D12_MAX_ROOT_COST];
+	UINT64 constants_set;
 	// Bits of set from before the first signature set on a bundle, which
 	// were set on the signature it inherited: still bound if the signature
 	// it sets is that one
@@ -46,11 +49,12 @@ struct Dx12CmdState {
 	D3D12_INDEX_BUFFER_VIEW index_buffer;
 	D3D12_PRIMITIVE_TOPOLOGY topology;
 
-	// As the game passed them, for Dx12SlotsFromCpuHandle
-	D3D12_CPU_DESCRIPTOR_HANDLE render_targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
-	D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil;
+	// CPU descriptors may be overwritten immediately after the bind.
+	Dx12DescriptorSlot render_targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+	Dx12DescriptorSlot depth_stencil;
 	UINT render_target_count;
 	bool has_depth_stencil;
+	bool targets_aliased;
 
 	D3D12_VIEWPORT viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 	D3D12_RECT scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];

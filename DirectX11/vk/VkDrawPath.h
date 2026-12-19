@@ -59,9 +59,9 @@
 //     way: as an image of the game's device, filled once with what the
 //     engine loaded on the D3D12 device.
 //
-//   - A draw of a mod with a vertex and a pixel shader of its own is recorded
-//     on the D3D12 device. It has none of the targets of the game there, so
-//     all it is good for is writing a buffer of the mod through a UAV.
+//   - Single-subpass framebuffers expose attachment metadata to command
+//     lists. These views have no backing on the shim device and cannot be
+//     used to sample or modify game attachments.
 //
 //   - The ShaderRegex sections that tell shaders apart by their declarations
 //     are matched against those of the SPIR-V shader, written out as the
@@ -105,6 +105,8 @@ struct VkModsApi {
 	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
 	PFN_vkDestroyPipeline DestroyPipeline;
 	PFN_vkCmdBindPipeline CmdBindPipeline;
+	PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
+	PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties;
 	PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
 	PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
 	PFN_vkCreateDescriptorPool CreateDescriptorPool;
@@ -118,6 +120,8 @@ struct VkModsApi {
 	PFN_vkBindImageMemory BindImageMemory;
 	PFN_vkCreateImageView CreateImageView;
 	PFN_vkDestroyImageView DestroyImageView;
+	PFN_vkCreateBufferView CreateBufferView;
+	PFN_vkDestroyBufferView DestroyBufferView;
 	PFN_vkCreateCommandPool CreateCommandPool;
 	PFN_vkDestroyCommandPool DestroyCommandPool;
 	PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
@@ -125,6 +129,10 @@ struct VkModsApi {
 	PFN_vkBeginCommandBuffer BeginCommandBuffer;
 	PFN_vkEndCommandBuffer EndCommandBuffer;
 	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+	PFN_vkCreateRenderPass CreateRenderPass;
+	PFN_vkDestroyRenderPass DestroyRenderPass;
+	PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
+	PFN_vkCmdEndRenderPass CmdEndRenderPass;
 	PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
 	PFN_vkCmdFillBuffer CmdFillBuffer;
 	PFN_vkQueueSubmit QueueSubmit;
@@ -150,7 +158,7 @@ struct VkModsApi {
 // handle_properties is NULL for a device without VK_KHR_external_memory_win32,
 // which then shares no memory with the D3D12 device, and import_semaphore for
 // one without VK_KHR_external_semaphore_win32, which cannot wait for it
-void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api,
+void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api, bool fragment_stores, bool independent_blend,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
 // Resolve the default only after the game has selected a Vulkan adapter.
@@ -263,8 +271,15 @@ void VkModsAllocatedCommands(VkCommandPool pool, uint32_t count, const VkCommand
 void VkModsDiscardCommands(uint32_t count, const VkCommandBuffer *cmds);
 void VkModsDiscardPool(VkCommandPool pool);
 void VkModsBeginCommands(VkCommandBuffer cmd);
+void VkModsFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkFramebufferCreateInfo *info);
+void VkModsRenderPass(VkDevice device, VkRenderPass pass, const VkRenderPassCreateInfo &info);
+void VkModsForgetRenderPass(VkDevice device, VkRenderPass pass);
+void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents);
+void VkModsEndPass(VkCommandBuffer cmd);
+void VkModsDisablePassRestart(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
+void VkModsSetBlendConstants(VkCommandBuffer cmd, const float constants[4]);
 bool VkSkipDispatch(VkCommandBuffer cmd);
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);

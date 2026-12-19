@@ -1,6 +1,7 @@
 #include "profiling.h"
 #include "ShaderCache.h"
 #include "ShaderStats.h"
+#include "RenderTrace.h"
 #include "globals.h"
 #include "dx12/Bridge.h"
 #include "WaitTiming.h"
@@ -11,12 +12,18 @@
 
 void ShaderStats::report(unsigned frame)
 {
+	if (auto start = RenderTrace::now())
+		RenderTrace::record(start, "Shader.MemoryHits", frame, RenderTrace::regex_hits.exchange(0, std::memory_order_relaxed));
 	if (!enabled.load(std::memory_order_relaxed) || (frame > 4 && frame % 300))
 		return;
 	LARGE_INTEGER frequency;
 	QueryPerformanceFrequency(&frequency);
 	LogInfo("Shader cache at frame %u: memory hits %llu, disk hits %llu, pending draws %llu\n",
 		frame, memory_hits.count.load(), disk_hits.count.load(), pending_draws.count.load());
+	LogInfo("  Shader selection: game draws %llu, mod batches %llu, classifications %llu, rejections %llu, probes %llu, callbacks %llu, callback plans %llu, selections %llu, variants %llu\n",
+		game_draws.count.load(), mod_batches.count.load(), classifications.count.load(), rejections.count.load(),
+		patch_probes.count.load(), callback_evaluations.count.load(), callback_plans.count.load(),
+		selections.count.load(), variants.count.load());
 	LogInfo("  Shader cache misses: unavailable %llu, invalid file %llu, DXBC assembly mismatch %llu\n",
 		unavailable.count.load(), invalid_files.count.load(), assembly_mismatch.count.load());
 	LogInfo("  Shader cache bytes: retained %llu, peak %llu, queued peak %llu, merged %llu, dropped %llu, evicted %llu\n",
@@ -36,6 +43,11 @@ void ShaderStats::report(unsigned frame)
 		compile.ticks += part->ticks.load();
 	}
 	log("compile", compile);
+	log("candidate evaluation", inference);
+	if (inference.count.load())
+		LogInfo("  Shader candidates: unique %llu, ranked %llu, ambiguous %llu, insufficient evidence %llu, no match %llu, invalid %llu, emission failed %llu\n",
+			unique_matches.count.load(), ranked_matches.count.load(), ambiguous_matches.count.load(), weak_matches.count.load(),
+			no_matches.count.load(), invalid_matches.count.load(), emission_failures.count.load());
 	log("FXC", fxc);
 	log("DXIL", dxil);
 	log("SPIR-V", spirv);
