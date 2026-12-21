@@ -6067,6 +6067,7 @@ void LoadConfigFile(bool parallel_shaders)
 	G->vk_share_textures = GetIniBool(L"Rendering", L"vk_share_textures", true, &G->vk_share_textures_set);
 	LogInfo("  Vulkan: a draw of the game a mod bound something for, without drawing or skipping it, is made with it (vk_draw_bound): %s\n",
 		G->vk_draw_bound ? "on" : "off");
+	G->vk_cache_pipelines = GetIniBool(L"Rendering", L"vk_cache_pipelines", true, NULL);
 	G->dx12_cache_pipelines = GetIniBool(L"Rendering", L"dx12_cache_pipelines", true, NULL);
 	G->dx12_cache_patched_shaders = GetIniBool(L"Rendering", L"dx12_cache_patched_shaders", true, NULL);
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);

@@ -32,6 +32,7 @@
 #include "VkDump.h"
 #include "VkGpuTiming.h"
 #include "VkHooks.h"
+#include "VkPipelineCache.h"
 #include "VkScope.h"
 
 #include "../dx12/Bridge.h"
@@ -5369,6 +5370,11 @@ static void destroy_variants(bool all);
 static void destroy_fences();
 static void forget_patching();
 
+static void configure_pipeline_cache()
+{
+	vk_mod_pipeline_cache.configure(G->CACHE_SHADERS && G->vk_cache_pipelines ? G->SHADER_CACHE_PATH : nullptr);
+}
+
 void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *functions, bool stores, bool independent,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties_function, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore_function)
 {
@@ -5397,6 +5403,8 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 		api.GetPhysicalDeviceProperties(physical_device, &properties);
 		device_limits = properties.limits;
 		device_vendor = properties.vendorID;
+		vk_mod_pipeline_cache.attach(device, api.GetDeviceProcAddr, properties);
+		configure_pipeline_cache();
 		null_descriptor = false;
 		fragment_stores = stores;
 		independent_blend = independent;
@@ -5421,6 +5429,7 @@ void VkModsForgetDevice(VkDevice device)
 	AcquireSRWLockExclusive(&vk_variant_build_lock);
 	Dx12ShimLock();
 	if (device == mods_device) {
+		vk_mod_pipeline_cache.detach(device_lost);
 		forget_patching();
 		for (const auto &[pass, load] : render_passes)
 			if (load.handle)
@@ -7457,7 +7466,7 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_PIPELINE, L"vkCreateGraphicsPipelines");
 	ShaderStats::Timer timer(ShaderStats::driver);
 	RenderTrace::Span driver("Vulkan.DriverPSO", UINT64(recipe));
-	if (api.CreateGraphicsPipelines(mods_device, VK_NULL_HANDLE, 1, &info, NULL, &variant) != VK_SUCCESS)
+	if (vk_mod_pipeline_cache.create(api.CreateGraphicsPipelines, mods_device, info, &variant) != VK_SUCCESS)
 		return VK_NULL_HANDLE;
 	return variant;
 }
@@ -12290,6 +12299,7 @@ void VkModsConfigReloaded()
 		G->vk_share_textures_set ? "explicit" : "automatic", device_vendor,
 		mod_textures.size(), retired_textures.size(), retired_shared >> 20, uploads.size());
 
+	configure_pipeline_cache();
 	// The sections the shaders were linked to are gone
 	linked_shaders = matched_shaders = 0;
 	patching_reloaded();
@@ -12546,6 +12556,8 @@ void VkModsPresent(VkQueue queue)
 
 	draw_path_active = !device_lost && (all || (!dx12_mods_disabled && G->fix_enabled && !wanted_hashes.empty()));
 
+	if (!device_lost)
+		vk_mod_pipeline_cache.present(vk_frame);
 	ShaderStats::report(vk_frame);
 	if (G->vk_dump_hashes && !(vk_frame % 300))
 		report();

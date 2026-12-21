@@ -583,6 +583,7 @@ struct Globals
 	bool vk_draw_bound;
 	bool vk_share_textures;
 	bool vk_share_textures_set = false;
+	bool vk_cache_pipelines = true;
 	bool dx12_cache_patched_shaders;
 	bool dx12_cache_pipelines = true;
 	bool track_region_hashes;
