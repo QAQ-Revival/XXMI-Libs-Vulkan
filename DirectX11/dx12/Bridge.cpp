@@ -65,12 +65,14 @@ static Dx12Shim shim;
 // device its frames are presented through, and for no D3D11 device that
 // presents in the process as well: not after that engine is set up, and not
 // before it is either, or the configuration would be read for the D3D11
-// device and its shaders made there.
+// device and its shaders made there. The context of that engine is set before
+// the first commands it runs, [Constants], which come before the engine is done
+// being set up (shim_created).
 bool Dx12ModsBelongElsewhere(const HackerContext *context)
 {
 	if (!vk_mods_active)
 		return false;
-	return !shim_created || context != shim.hacker_context;
+	return !dx12_shim || context != shim.hacker_context;
 }
 
 // A D3D11 swap chain presenting used to make this a D3D11 game at once, for
