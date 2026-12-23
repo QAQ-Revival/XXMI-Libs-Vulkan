@@ -104,7 +104,8 @@ def check(root, dll):
     out = (root / "output.log").read_text(errors="replace")
     events = (root / "vk_events.txt").read_text(errors="replace")
     perf = (root / "vk_perf.txt").read_text(errors="replace")
-    assert events.count("configuration was read again in") == 5 and "***" not in events, events
+    # The first is of the start
+    assert events.count("The configuration was read in") == 6 and "***" not in events, events
     assert "middle: 90 75 50 255" in out and "corner: 90 75 50 255" in out, out[-500:]
     assert len(re.findall(r"8 pending retirement", events)) >= 5, events
     if "vendor 0x10de" in events:

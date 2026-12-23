@@ -260,7 +260,7 @@ run_present() {
 	has "${variable}two set apart from any command, 0 -> 1, frame 4[01]: as at the boundary of the game.s frame, for \[Present\] to run for a picture"
 	has "${resource}tworesult\] assigned a resource \(the one it has\), it held null \(a resource is kept for it\), frame 4[01], the presentation pass, the first picture of the frame, by a command only the pictures run, $of; it is kept when the run is over"
 	has "${variable}two written, 1 -> 0, frame 4[01], the presentation pass, the first picture of the frame, $of; it is put back when the run is over"
-	has "${resource}tworesult\] set apart from any command, from null \(a resource is kept for it\) to a resource, frame 4[01]: as a command that only the pictures run left it in \[Present\] for the first picture of the frame, which is kept"
+	has "${resource}tworesult\] set apart from any command, from nothing to a resource \(another\), frame 4[01]: as a command that only the pictures run left it in \[Present\] for the first picture of the frame, which is kept"
 	verdict
 }
 

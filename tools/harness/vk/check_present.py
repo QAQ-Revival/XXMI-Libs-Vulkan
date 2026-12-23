@@ -39,12 +39,19 @@ require(not counts, "unexpected image counts")
 # The D3D12 boundary pass evaluates frame-state assignments but skips the draw and store.
 # Its presentation pass takes the same snapshot and runs both GPU operations.
 pre = re.split(r"^3DMigoto\s+\[Present\] \$frames = \$frames \+ 1$", log, flags=re.M)[1:]
+# A frame that no picture was presented of has what the boundary pass left run
+# without one when the next ends: its copy of bb does nothing, and what is read
+# back is of the picture before. vk_events.txt counts those frames.
 samples = [[] for _ in chains]
 phase = 0
+without_picture = 0
 moved_before_resize = False
 for block in pre:
     if not re.search(r"^3DMigoto\s+\[Present\] run = customshaderpresentdraw$", block, re.M):
         require(not native, "native present omitted the draw")
+        continue
+    if not re.search(r"^3DMigoto\s+\[Present\] resourcepresentcopy = copy bb\n(?:(?!3DMigoto)[^\n]*\n)*3DMigoto\s+performing full copy ", block, re.M):
+        without_picture += 1
         continue
     # Lines of other threads, such as the log of a library load, can come
     # between an expression and its value.
@@ -67,6 +74,12 @@ for block in pre:
         scaled = (checks["scaled_x"], checks["scaled_y"])
         require(tuple(map(round, scaled)) == origin, f"normalized cursor gave origin {scaled}, expected {origin}")
     samples[phase].append(values)
+events = (directory / "vk_events.txt").read_text(errors="replace").split("\n=== ")[-1]
+noted = [int(n) for n in re.findall(r"had no picture presented when the next ended: .*\((\d+) such frames so far", events)]
+# Only the first 20 are noted
+require(without_picture == (noted[-1] if noted else 0) or (without_picture > 20 and len(noted) == 20),
+        f"{without_picture} runs without a picture, vk_events.txt has {noted[-1:]}")
+require(not native or not without_picture, "native present ran without a picture")
 for chain, group in zip(chains, samples):
     require(len(group) >= 2 * chain[2], f"only {len(group)} readbacks at {chain[:2]}")
     if native:

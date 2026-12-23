@@ -41,7 +41,11 @@
     "The Vulkan bridge checks D3D12 signals before queuing GPU waits and keeps pending readbacks intact after a failed wait.",
     "NVIDIA adapters use pooled Vulkan images by default to avoid freeing one imported allocation per texture after a reload. Explicit vk_share_textures settings still apply. New images follow the upload budget, and idle D3D12 sources with Vulkan copies are first to leave GPU memory under pressure.",
     "vk_events.txt records the selected texture mode and pending retirements on reload. If a release stalls in vkFreeMemory the watchdog reports its allocation type, size and retirement frame.",
-    "The QAQR Vulkan-over-DX12 package defaults to vk_backend = d3d12 unless the profile explicitly selects the upstream native shim."
+    "The QAQR Vulkan-over-DX12 package defaults to vk_backend = d3d12 unless the profile explicitly selects the upstream native shim.",
+    "[Constants] also runs when the engine is set up for a Vulkan game, before the first reload of the configuration: with config_initialization_delay = -1 and on the native shim it was left out",
+    "A compute shader of [Present] that works with what a command left for the picture writes, such as a copy of bb, runs after that command instead of at the frame boundary, where it had the picture before",
+    "log_level = debug has the value of each assignment in d3d11_log.txt again, as upstream has it",
+    "Variables the desktop channel and capture_mouse write are saved through the persistence journal, and those of a trial of the desktop channel are saved with the value from before it"
   ],
   "validation": "tools/harness/vk draws through a Vulkan device and the D3D12 present path with no game, and compares the pictures of two builds"
 }
