@@ -1,4 +1,6 @@
 #include "Hunting.h"
+#include "desktop/Analysis.h"
+#include "desktop/Channel.h"
 #include "ShaderStats.h"
 
 #include <filesystem>
@@ -24,7 +26,7 @@
 #include "dx12/Bridge.h"
 #include "dx12/DrawPath.h"
 #include "dx12/Dxc.h"
-#include "dx12/FrameDump.h"
+#include "FrameCapture.h"
 #include "dx12/PipelineRegistry.h"
 #include "vk/SpirvTools.h"
 #include "vk/VkScope.h"
@@ -293,6 +295,11 @@ static void SimpleScreenShot(HackerDevice *pDevice, HashType hash, const char *s
 	HackerSwapChain *mHackerSwapChain = pDevice->GetHackerSwapChain();
 	int hash_len = sizeof(HashType) * 2;
 
+	swprintf_s(fullName, MAX_PATH, L"%ls\\%0*llx-%S.jpg", G->SHADER_PATH, hash_len, (UINT64)hash, shaderType);
+	if (dx12_shim) {
+		FrameCapture::Snapshot(fullName);
+		return;
+	}
 	if (!mHackerSwapChain) {
 		LogOverlay(LOG_DIRE, "marking_actions=mono_snapshot: Unable to get back buffer\n");
 		return;
@@ -306,7 +313,6 @@ static void SimpleScreenShot(HackerDevice *pDevice, HashType hash, const char *s
 	HRESULT hr = mHackerSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&backBuffer);
 	if (SUCCEEDED(hr))
 	{
-		swprintf_s(fullName, MAX_PATH, L"%ls\\%0*llx-%S.jpg", G->SHADER_PATH, hash_len, (UINT64)hash, shaderType);
 		hr = DirectX::SaveWICTextureToFile(pDevice->GetPassThroughOrigContext1(), backBuffer, GUID_ContainerFormatJpeg, fullName);
 		backBuffer->Release();
 	}
@@ -1393,14 +1399,44 @@ static void _AnalyseFrameStop()
 	LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls\n", G->ANALYSIS_PATH);
 }
 
+// Reloading the INI rebuilds the input actions with no previous key state.
+static bool analysis_key_down;
+
+bool DesktopAnalysis::Start(const wchar_t *subdir)
+{
+	wchar_t path[MAX_PATH];
+	auto size = GetModuleFileName(migoto_handle, path, MAX_PATH);
+	if (!size || size >= MAX_PATH)
+		return false;
+	auto slash = wcsrchr(path, L'\\');
+	if (!slash || (slash - path) + 1 + wcslen(subdir) >= MAX_PATH)
+		return false;
+	wcscpy(slash + 1, subdir);
+	LogInfoW(L"Frame analysis directory: %s\n", path);
+	if (!CreateDirectoryEnsuringAccess(path)) {
+		LogInfoW(L"Error creating frame analysis directory: %i\n", GetLastError());
+		return false;
+	}
+	wcscpy(G->ANALYSIS_PATH, path);
+	G->cur_analyse_options = G->def_analyse_options;
+	G->frame_analysis_seen_rts.clear();
+	G->analyse_frame_no = 1;
+	G->analyse_frame = true;
+	return true;
+}
+
 static void AnalyseFrame(HackerDevice *device, void *private_data)
 {
 	FrameAnalysisContext *factx = NULL;
-	wchar_t path[MAX_PATH], subdir[MAX_PATH];
+	wchar_t subdir[MAX_PATH];
 	time_t ltime;
 	struct tm tm;
 
-	// D3D12 has none: dx12/FrameDump.cpp writes what can be had of the frame
+	if (DesktopAnalysis::Active()) {
+		DesktopAnalysis::CancelAnalysis();
+		return;
+	}
+
 	if (!dx12_shim) {
 		if (FAILED(device->GetHackerContext()->QueryInterface(IID_FrameAnalysisContext, (void**)&factx))) {
 			LogOverlay(LOG_DIRE, "Frame Analysis Context is missing: Restart the game with hunting enabled\n");
@@ -1409,14 +1445,11 @@ static void AnalyseFrame(HackerDevice *device, void *private_data)
 		factx->Release();
 	}
 
-	if (dx12_shim && VkModsHaveDevice()) {
-		LogOverlay(LOG_NOTICE, "Frame analysis is not available for Vulkan games\n");
+	if (dx12_shim && std::exchange(analysis_key_down, true) && G->analyse_frame)
 		return;
-	}
-
 	if (G->analyse_frame) {
 		if (dx12_shim) {
-			Dx12FrameDumpCancelPending();
+			FrameCapture::Cancel();
 			LogOverlay(LOG_NOTICE, "Frame analysis aborted\n");
 			return;
 		}
@@ -1434,34 +1467,21 @@ static void AnalyseFrame(HackerDevice *device, void *private_data)
 	_localtime64_s(&tm, &ltime);
 	wcsftime(subdir, MAX_PATH, L"FrameAnalysis-%Y-%m-%d-%H%M%S", &tm);
 
-	if (!GetModuleFileName(migoto_handle, path, MAX_PATH))
-		return;
-	wcsrchr(path, L'\\')[1] = 0;
-	wcscat_s(path, MAX_PATH, subdir);
-
-	LogInfoW(L"Frame analysis directory: %s\n", path);
-
-	// Bail if the analysis directory already exists or can't be created.
-	// This currently limits us to one / second, but that's probably
-	// enough. We can always increase the granuality if needed.
-	if (!CreateDirectoryEnsuringAccess(path)) {
-		LogInfoW(L"Error creating frame analysis directory: %i\n", GetLastError());
-		return;
-	}
-
-	wcscpy(G->ANALYSIS_PATH, path);
-
-	G->cur_analyse_options = G->def_analyse_options;
-	G->frame_analysis_seen_rts.clear();
-	G->analyse_frame_no = 1;
-	G->analyse_frame = true;
+	DesktopAnalysis::Start(subdir);
 }
 
 static void AnalyseFrameStop(HackerDevice *device, void *private_data)
 {
-	// D3D12 records one frame whatever the options are
-	if (dx12_shim)
+	if (DesktopAnalysis::Active()) {
+		analysis_key_down = false;
 		return;
+	}
+	if (dx12_shim) {
+		analysis_key_down = false;
+		if (G->analyse_frame && (G->def_analyse_options & FrameAnalysisOptions::HOLD))
+			FrameCapture::Cancel();
+		return;
+	}
 
 	// One of three places we can stop the frame analysis - the other is in
 	// the present call. We use this one when analyse_options=hold.
@@ -1520,6 +1540,22 @@ static void EnableDeferred(HackerDevice *device, void *private_data)
 
 	LogInfo("Enabling execution of deferred command lists\n");
 	G->deferred_contexts_enabled = true;
+}
+
+ID3DBlob *HuntingPixelShader(bool spirv)
+{
+	static Microsoft::WRL::ComPtr<ID3DBlob> shaders[2];
+	auto &shader = shaders[spirv];
+	if (!shader) {
+		std::string errors;
+		std::vector<std::wstring> args;
+		if (spirv)
+			args.emplace_back(L"-spirv");
+		if (!Dx12DxcCompile(hunting_pixel_shader, sizeof(hunting_pixel_shader) - 1, L"Hunting", L"ps_6_0",
+				nullptr, 0, Dx12HlslInput::Original, &shader, &errors, args))
+			LogOverlay(LOG_WARNING, "Hunting pixel shader compilation failed: %s\n", errors.c_str());
+	}
+	return shader.Get();
 }
 
 static void NextMarkingMode(HackerDevice *device, void *private_data)
@@ -1920,14 +1956,13 @@ static void MarkShaderEnd(HackerDevice *device, const char *long_type, const cha
 	if (G->marking_actions & MarkingAction::CLIPBOARD)
 		HashToClipboard(long_type, selected);
 
+	MarkingScreenShots(device, selected, short_type);
 	if (dx12_shim) {
 		if (G->marking_actions & MarkingAction::DUMP_MASK)
 			DumpMarkedShader(selected, short_type);
 		LeaveCriticalSection(&G->mCriticalSection);
 		return;
 	}
-
-	MarkingScreenShots(device, selected, short_type);
 
 	// We always test if a shader is already dumped even if neither HLSL or
 	// asm dumping is enabled, as this provides useful feedback on the
@@ -2162,6 +2197,285 @@ static void ToggleHunting(HackerDevice *device, void *private_data)
 	SnapshotShaderFixes();
 }
 
+namespace DesktopAnalysis {
+using namespace DesktopProtocol;
+
+namespace {
+struct Selection {
+	uint64_t value = 0;
+	int position = -1;
+};
+
+struct HuntSnapshot {
+	MarkingMode marking;
+	UINT hunting;
+	Selection selection[HUNT_RT + 1];
+};
+
+struct HuntingSession {
+	uint64_t id = 0;
+	uint32_t connection = 0;
+	ULONGLONG deadline = 0;
+	HuntSnapshot original, applied;
+};
+
+HuntingSession hunt;
+std::unordered_map<ID3D11Resource*, uint64_t> render_targets;
+uint64_t next_target_id;
+
+template<class F> void each_target(F visit)
+{
+	visit(HUNT_VS, G->mVisitedVertexShaders, G->mSelectedVertexShader, G->mSelectedVertexShaderPos, NextVertexShader, PrevVertexShader, MarkVertexShader);
+	visit(HUNT_HS, G->mVisitedHullShaders, G->mSelectedHullShader, G->mSelectedHullShaderPos, NextHullShader, PrevHullShader, MarkHullShader);
+	visit(HUNT_DS, G->mVisitedDomainShaders, G->mSelectedDomainShader, G->mSelectedDomainShaderPos, NextDomainShader, PrevDomainShader, MarkDomainShader);
+	visit(HUNT_GS, G->mVisitedGeometryShaders, G->mSelectedGeometryShader, G->mSelectedGeometryShaderPos, NextGeometryShader, PrevGeometryShader, MarkGeometryShader);
+	visit(HUNT_PS, G->mVisitedPixelShaders, G->mSelectedPixelShader, G->mSelectedPixelShaderPos, NextPixelShader, PrevPixelShader, MarkPixelShader);
+	visit(HUNT_CS, G->mVisitedComputeShaders, G->mSelectedComputeShader, G->mSelectedComputeShaderPos, NextComputeShader, PrevComputeShader, MarkComputeShader);
+	visit(HUNT_IB, G->mVisitedIndexBuffers, G->mSelectedIndexBuffer, G->mSelectedIndexBufferPos, NextIndexBuffer, PrevIndexBuffer, MarkIndexBuffer);
+	visit(HUNT_VB, G->mVisitedVertexBuffers, G->mSelectedVertexBuffer, G->mSelectedVertexBufferPos, NextVertexBuffer, PrevVertexBuffer, MarkVertexBuffer);
+	if (!dx12_shim)
+		visit(HUNT_RT, G->mVisitedRenderTargets, G->mSelectedRenderTarget, G->mSelectedRenderTargetPos, NextRenderTarget, PrevRenderTarget, MarkRenderTarget);
+}
+
+HuntSnapshot snapshot()
+{
+	HuntSnapshot state{ G->marking_mode, G->hunting };
+	each_target([&](uint8_t kind, const auto &, auto value, int position, auto...) {
+		state.selection[kind] = { (uint64_t)value, position };
+	});
+	return state;
+}
+
+void reset_related(uint8_t kind)
+{
+	switch (kind) {
+	case HUNT_VS:
+		G->mSelectedVertexShader_IndexBuffer.clear();
+		G->mSelectedVertexShader_VertexBuffer.clear();
+		break;
+	case HUNT_PS:
+		G->mSelectedPixelShader_IndexBuffer.clear();
+		G->mSelectedPixelShader_VertexBuffer.clear();
+		break;
+	case HUNT_IB:
+		G->mSelectedIndexBuffer_PixelShader.clear();
+		G->mSelectedIndexBuffer_VertexShader.clear();
+		break;
+	case HUNT_VB:
+		G->mSelectedVertexBuffer_PixelShader.clear();
+		G->mSelectedVertexBuffer_VertexShader.clear();
+		G->gVisitedVertexBufferSlotIds.clear();
+		break;
+	case HUNT_RT:
+		G->mSelectedRenderTargetSnapshotList.clear();
+		G->mSelectedRenderTargetSnapshot = nullptr;
+		break;
+	}
+}
+
+uint64_t target_id(uint64_t hash) { return hash; }
+
+uint64_t target_id(ID3D11Resource *target)
+{
+	if (!target || target == (ID3D11Resource*)-1)
+		return 0;
+	auto [it, inserted] = render_targets.try_emplace(target, 0);
+	if (inserted)
+		it->second = ++next_target_id;
+	return it->second;
+}
+
+void notify_hunting(uint32_t connection)
+{
+	Event event{ EVENT_HUNTING_CHANGED, G->frame_no };
+	DesktopChannelQueueMessage(DesktopSend::EVENT, MessageType::Event, 0, event, connection);
+}
+}
+
+void EndHunting()
+{
+	if (!hunt.id)
+		return;
+	if (G->marking_mode == hunt.applied.marking)
+		G->marking_mode = hunt.original.marking;
+	if (G->hunting == hunt.applied.hunting && G->hunting != hunt.original.hunting)
+		ToggleHunting(nullptr, nullptr);
+	each_target([&](uint8_t kind, const auto &, auto &selected, int &pos, auto...) {
+		const auto &original = hunt.original.selection[kind];
+		if ((uint64_t)selected == hunt.applied.selection[kind].value && (uint64_t)selected != original.value) {
+			using T = std::remove_reference_t<decltype(selected)>;
+			selected = (T)original.value;
+			pos = original.position;
+			reset_related(kind);
+		}
+	});
+	hunt = {};
+	render_targets.clear();
+}
+
+void UpdateHunting(uint32_t connection)
+{
+	if (!hunt.id)
+		return;
+	if (hunt.connection != connection || GetTickCount64() >= hunt.deadline) {
+		bool notify = connection == hunt.connection;
+		EndHunting();
+		if (notify)
+			notify_hunting(connection);
+		return;
+	}
+	// A key press takes precedence over an earlier selection made by Desktop.
+	auto current = snapshot();
+	bool changed = false;
+	if (current.hunting != hunt.applied.hunting) {
+		hunt.original.hunting = current.hunting;
+		changed = true;
+	}
+	if (current.marking != hunt.applied.marking) {
+		hunt.original.marking = current.marking;
+		changed = true;
+	}
+	for (uint8_t i = HUNT_VS; i <= HUNT_RT; ++i) {
+		if (current.selection[i].value != hunt.applied.selection[i].value) {
+			hunt.original.selection[i] = current.selection[i];
+			changed = true;
+		}
+	}
+	hunt.applied = current;
+	if (changed)
+		notify_hunting(connection);
+}
+
+const char *Hunting(HackerDevice *device, const Hunt &cmd, HuntState &reply, uint32_t connection)
+{
+	if (cmd.kind == HUNT_RT && dx12_shim)
+		return "UNSUPPORTED";
+	if (cmd.action != HUNT_QUERY) {
+		if (G->gReloadConfigPending || G->analyse_frame)
+			return "BUSY";
+		if (cmd.action == HUNT_BEGIN) {
+			if (hunt.id)
+				return "BUSY";
+			hunt.id = cmd.id;
+			hunt.connection = connection;
+			hunt.original = snapshot();
+		} else if (cmd.id != hunt.id || connection != hunt.connection) {
+			return "UNKNOWN_HUNT";
+		}
+		switch (cmd.action) {
+		case HUNT_BEGIN:
+		case HUNT_ENABLE:
+		case HUNT_DISABLE:
+			if ((G->hunting == HUNTING_MODE_ENABLED) != (cmd.action != HUNT_DISABLE))
+				ToggleHunting(device, nullptr);
+			break;
+		case HUNT_MODE:
+			if (cmd.mode > (uint8_t)MarkingMode::PINK)
+				return "UNSUPPORTED";
+			G->marking_mode = (MarkingMode)cmd.mode;
+			break;
+		case HUNT_END:
+			EndHunting();
+			break;
+		default:
+			if (!cmd.kind || G->hunting != HUNTING_MODE_ENABLED)
+				return "HUNT_NOT_READY";
+			const char *error = nullptr;
+			each_target([&](uint8_t kind, const auto &visited, auto &selected, int &pos, auto next, auto previous, auto mark) {
+				if (kind != cmd.kind)
+					return;
+				using T = std::remove_reference_t<decltype(selected)>;
+				if (cmd.action == HUNT_CLEAR) {
+					selected = (T)-1;
+					pos = -1;
+					reset_related(kind);
+				} else if (visited.empty()) {
+					error = "NO_TARGETS";
+				} else if (cmd.action == HUNT_MARK) {
+					if (!visited.count(selected)) {
+						error = "NOT_SELECTED";
+						return;
+					}
+					auto actions = G->marking_actions;
+					G->marking_actions &= MarkingAction::DUMP_MASK;
+					mark(device, nullptr);
+					G->marking_actions = actions;
+				} else if (cmd.action == HUNT_SELECT) {
+					auto it = visited.end();
+					if constexpr (std::is_pointer_v<T>) {
+						it = std::find_if(visited.begin(), visited.end(), [&](auto target) {
+							auto token = render_targets.find(target);
+							return token != render_targets.end() && token->second == cmd.target;
+						});
+					} else if ((uint64_t)(T)cmd.target == cmd.target) {
+						it = visited.find((T)cmd.target);
+					}
+					if (it == visited.end()) {
+						error = "UNKNOWN_TARGET";
+						return;
+					}
+					selected = *it;
+					pos = (int)std::distance(visited.begin(), it);
+					reset_related(kind);
+				} else {
+					if (cmd.action == HUNT_NEXT)
+						next(device, nullptr);
+					else
+						previous(device, nullptr);
+					if (pos == INT_MAX) {
+						selected = *visited.rbegin();
+						pos = (int)visited.size() - 1;
+					}
+				}
+			});
+			if (error)
+				return error;
+		}
+		if (hunt.id) {
+			G->huntTime = time(nullptr);
+			hunt.applied = snapshot();
+			hunt.deadline = GetTickCount64() + 120000;
+		}
+		notify_hunting(connection);
+	}
+	reply.frame = G->frame_no;
+	reply.enabled = G->hunting == HUNTING_MODE_ENABLED;
+	reply.mode = (uint8_t)G->marking_mode;
+	reply.busy = hunt.id != 0;
+	if (cmd.kind == HUNT_RT)
+		std::erase_if(render_targets, [](auto &entry) { return !G->mVisitedRenderTargets.count(entry.first); });
+	each_target([&](uint8_t kind, const auto &visited, auto selected, int pos, auto...) {
+		reply.supported |= 1u << kind;
+		if (pos >= 0 && pos != INT_MAX)
+			reply.selected.push_back({ kind, target_id(selected) });
+		if (kind != cmd.kind)
+			return;
+		reply.total = (uint32_t)visited.size();
+		auto it = visited.begin();
+		std::advance(it, min(cmd.offset, reply.total));
+		for (; it != visited.end() && reply.visited.size() < cmd.limit; ++it)
+			reply.visited.push_back({ kind, target_id(*it) });
+	});
+	auto related = [&](uint8_t kind, const auto &values) {
+		for (auto value : values) {
+			if (reply.related.size() >= 256) {
+				reply.truncated = true;
+				break;
+			}
+			reply.related.push_back({ kind, target_id(value) });
+		}
+	};
+	switch (cmd.kind) {
+	case HUNT_PS: related(HUNT_IB, G->mSelectedPixelShader_IndexBuffer); related(HUNT_VB, G->mSelectedPixelShader_VertexBuffer); break;
+	case HUNT_VS: related(HUNT_IB, G->mSelectedVertexShader_IndexBuffer); related(HUNT_VB, G->mSelectedVertexShader_VertexBuffer); break;
+	case HUNT_IB: related(HUNT_PS, G->mSelectedIndexBuffer_PixelShader); related(HUNT_VS, G->mSelectedIndexBuffer_VertexShader); break;
+	case HUNT_VB: related(HUNT_PS, G->mSelectedVertexBuffer_PixelShader); related(HUNT_VS, G->mSelectedVertexBuffer_VertexShader); break;
+	case HUNT_RT: related(HUNT_RT, G->mSelectedRenderTargetSnapshotList); break;
+	}
+	return nullptr;
+}
+}
+
 void ParseHuntingSection()
 {
 	intptr_t i;
@@ -2300,13 +2614,17 @@ void ParseHuntingSection()
 	G->dump_mips = GetIniBool(L"Hunting", L"dump_mips", true, NULL);
 }
 
+// Vulkan can advance frame_no on submission, after recording the draws but
+// before the input event that consumes them. Age entries at input boundaries.
+static unsigned hunting_frame;
+
 void RegisterVisitedIndexBufferNoLock(uint32_t hash)
 {
 	if (!hash || hash == UINT32_MAX)
 		return;
 	G->mVisitedIndexBuffers.insert(hash);
 	if (G->overlay_buffer_hash_lifetime >= 0)
-		G->mVisitedIndexBuffersLastSeenFrame[hash] = G->frame_no;
+		G->mVisitedIndexBuffersLastSeenFrame[hash] = hunting_frame;
 }
 
 void RegisterVisitedIndexBuffer(uint32_t hash)
@@ -2325,7 +2643,7 @@ void RegisterVisitedVertexBufferNoLock(uint32_t hash, uint32_t slot_id)
 	}
 	G->mVisitedVertexBuffers.insert(hash);
 	if (G->overlay_buffer_hash_lifetime >= 0)
-		G->mVisitedVertexBuffersLastSeenFrame[hash] = G->frame_no;
+		G->mVisitedVertexBuffersLastSeenFrame[hash] = hunting_frame;
 }
 
 void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id)
@@ -2335,15 +2653,14 @@ void RegisterVisitedVertexBuffer(uint32_t hash, uint32_t slot_id)
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
-static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uint32_t, unsigned>* lastSeenFrames, uint32_t* selectedHash, int* selectedPos)
+static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uint32_t, unsigned>* lastSeenFrames)
 {
-
 	for (auto it = lastSeenFrames->begin(); it != lastSeenFrames->end(); )
 	{
 		uint32_t hash = it->first;
 		unsigned last_frame = it->second;
 
-		bool stale = (G->frame_no - last_frame) > (unsigned)G->overlay_buffer_hash_lifetime;
+		bool stale = (hunting_frame - last_frame) > (unsigned)G->overlay_buffer_hash_lifetime;
 
 		if (stale) {
 			hashes->erase(hash);
@@ -2354,18 +2671,19 @@ static void PurgeStaleBuffers(std::set<uint32_t>* hashes, std::unordered_map<uin
 	}
 }
 
-void PurgeStaleVisitedBufferHashes(HackerDevice* device)
+static void PurgeStaleVisitedBufferHashes()
 {
 	EnterCriticalSectionPretty(&G->mCriticalSection);
-	PurgeStaleBuffers(&G->mVisitedVertexBuffers, &G->mVisitedVertexBuffersLastSeenFrame, &G->mSelectedVertexBuffer, &G->mSelectedVertexBufferPos);
-	PurgeStaleBuffers(&G->mVisitedIndexBuffers, &G->mVisitedIndexBuffersLastSeenFrame, &G->mSelectedIndexBuffer, &G->mSelectedIndexBufferPos);
+	PurgeStaleBuffers(&G->mVisitedVertexBuffers, &G->mVisitedVertexBuffersLastSeenFrame);
+	PurgeStaleBuffers(&G->mVisitedIndexBuffers, &G->mVisitedIndexBuffersLastSeenFrame);
+	++hunting_frame;
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
 void UpdateHuntingBufferSelection(HackerDevice* device)
 {
 	if (G->overlay_buffer_hash_lifetime >= 0)
-		PurgeStaleVisitedBufferHashes(device);
+		PurgeStaleVisitedBufferHashes();
 	if (G->mSelectedIndexBufferPos == INT_MAX && !G->mVisitedIndexBuffers.empty()) {
 		G->mSelectedIndexBufferPos = G->mVisitedIndexBuffers.size() - 1;
 		G->mSelectedIndexBuffer = *std::prev(G->mVisitedIndexBuffers.end());

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <tuple>
 #include <unordered_map>
+#include <DirectXTex.h>
 
 #include "DrawPath.h"
 #include "HashDump.h"
@@ -427,6 +428,42 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 		if (!stride || desc.Buffer.FirstElement >= bytes / stride)
 			return false;
 		desc.Buffer.NumElements = (UINT)min((UINT64)desc.Buffer.NumElements, bytes / stride - desc.Buffer.FirstElement);
+		dx12_shim->device->CreateShaderResourceView(source, &desc, handle);
+		return true;
+	}
+	if (game && view && view->resource->foreign && view->resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+		UINT64 byte_offset, byte_size;
+		auto *source = Dx12ScopeSkinInput(srv, &byte_offset, &byte_size);
+		if (!source)
+			return false;
+		UINT16 binding = shader->srv_buffer[slot];
+		if (!binding)
+			return false;
+		D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
+		desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		desc.Format = null_buffer_format(binding);
+		UINT stride = 0;
+		if (binding == DX12_BUFFER_RAW) {
+			desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+			stride = 4;
+		} else if (desc.Format != DXGI_FORMAT_UNKNOWN) {
+			if (view->format != DXGI_FORMAT_UNKNOWN && view->format != DXGI_FORMAT_R32_TYPELESS) {
+				const auto type = DirectX::FormatDataType(view->format);
+				if ((type == DirectX::FORMAT_TYPE_UINT) != (binding == DX12_BUFFER_UINT) ||
+				    (type == DirectX::FORMAT_TYPE_SINT) != (binding == DX12_BUFFER_SINT))
+					return false;
+				desc.Format = view->format;
+			}
+			stride = dxgi_format_size(desc.Format);
+		} else {
+			desc.Buffer.StructureByteStride = binding;
+			stride = binding;
+		}
+		if (!stride || byte_offset % stride || byte_size % stride || byte_size / stride > UINT_MAX)
+			return false;
+		desc.Buffer.FirstElement = byte_offset / stride;
+		desc.Buffer.NumElements = (UINT)(byte_size / stride);
 		dx12_shim->device->CreateShaderResourceView(source, &desc, handle);
 		return true;
 	}

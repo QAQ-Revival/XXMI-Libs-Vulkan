@@ -2,6 +2,7 @@
 
 #include <d3d11_1.h>
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,6 +50,7 @@ struct ShaderOverride;
 
 struct DrawContext
 {
+	MarkingMode marking = MarkingMode::INVALID;
 	ID3D11PixelShader *oldPixelShader;
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
@@ -130,19 +132,25 @@ struct MappedResourceInfo {
 // Any HackerDevice will be the superset object ID3D11DeviceContext1 in all cases
 // except for Win7 missing the evil platform_update.
 
-// What a checktextureoverride command matched when it last ran, see
-// HackerContext::mCheckTextureOverrideResults:
+// Matches for a fixed pipeline slot during one draw.
 struct CheckTextureOverrideResult {
 	static const unsigned MAX_MATCHES = 4;
 
-	const CheckTextureOverrideCommand *command;
-	// The slot the command names, which is all that forgetting a result
-	// by slot asks of it:
 	ResourceCopyTargetType type;
 	wchar_t shader_type;
 	unsigned slot;
 	unsigned count;
 	TextureOverride *matches[MAX_MATCHES];
+
+	bool MatchesSlot(const ResourceCopyTarget &target) const
+	{
+		return type == target.type && shader_type == target.shader_type && slot == target.slot;
+	}
+};
+
+struct DeferredTextureWrite {
+	Microsoft::WRL::ComPtr<ID3D11Resource> destination, source;
+	std::function<void(ResourceHandleInfo&, const ResourceHandleInfo*)> apply;
 };
 
 // Hierarchy:
@@ -193,8 +201,28 @@ private:
 	std::vector<NoOverwriteMapping> mNoOverwriteMaps;
 	bool FinishNoOverwrite(ID3D11Resource *resource);
 	bool mImmediateContext;
+	std::vector<DeferredTextureWrite> mDeferredTextureWrites;
+	void ApplyTextureWrites(std::span<const DeferredTextureWrite> writes);
+	template<typename Action>
+	void TrackTextureWrite(ID3D11Resource *destination, ID3D11Resource *source, Action action);
+	void TrackTextureUpload(ID3D11Resource *resource, UINT subresource, const D3D11_BOX *box, bool discard);
+	void DiscardTexture(ID3D11Resource *resource);
+	void DiscardTextureView(ID3D11Resource *resource, ID3D11View *view);
+	void UpdateTextureResourceStateFromCopy(ID3D11Resource* dstResource, ID3D11Resource* srcResource);
+	void UpdateTextureGenerateMipsState(ID3D11ShaderResourceView* pShaderResourceView);
+	void UpdateTextureSubresourceStateFromResolve(ID3D11Resource* pDstResource, UINT DstSubresource, ID3D11Resource* pSrcResource, UINT SrcSubresource);
+	void UpdateTextureSubresourceStateFromCopy(
+		ID3D11Resource* pDstResource,
+		UINT DstSubresource,
+		UINT DstX,
+		UINT DstY,
+		UINT DstZ,
+		ID3D11Resource* pSrcResource,
+		UINT SrcSubresource,
+		const D3D11_BOX* pSrcBox,
+		UINT CopyFlags = 0);
 	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> mDeferredBufferWrites;
-	std::unordered_set<ID3D11Resource*> mDeferredBufferWriteSet;
+	std::unordered_set<ID3D11Resource*> mDeferredWriteSet;
 	struct DeferredBufferData {
 		std::unique_ptr<ResourceHandleInfo> info;
 		bool valid = false;
@@ -233,7 +261,6 @@ private:
 	void* AllocDiverted(size_t size);
 	void FreeDiverted(void *data, size_t size);
 	DHash64Gpu mDHasher;
-	bool mDHashUnavailable = false;
 
 	unsigned draw_number;
 	unsigned dispatch_number;
@@ -285,11 +312,7 @@ private:
 	} mShaderHandleCache[1 << SHADER_HANDLE_CACHE_BITS];
 	const ShaderHandleCacheEntry* LookupShaderHandle(ID3D11DeviceChild *shader);
 
-	// What the checktextureoverride commands that ran so far during the
-	// draw call in progress matched (for most of them: nothing), so that
-	// running the same commands again (typically from the post command
-	// lists, having run from the pre command lists already) can skip
-	// looking up bindings that cannot have changed. Only in use from the
+	// Checks of the same fixed slot share matches, including misses, from the
 	// start of BeforeDraw() to the end of AfterDraw(), for command lists
 	// run with the DrawCallInfo of that draw call. Running a command that
 	// might change the bindings forgets the results for the slots it may
@@ -332,7 +355,7 @@ private:
 	FlatHashMap<UINT, ID3D11Buffer*> mReadbackBuffers = FlatHashMap<UINT, ID3D11Buffer*>(64);
 
 	// These private methods are utility routines for HackerContext.
-	void BeforeDraw(DrawContext &data);
+	void BeforeDraw(DrawContext &data, bool hunting_only = false);
 	void AfterDraw(DrawContext &data);
 	bool BeforeDispatch(DispatchContext *context);
 	void AfterDispatch(DispatchContext *context);
@@ -420,7 +443,7 @@ public:
 	// On D3D12 there are no Draw* and Dispatch methods of ours for the
 	// game to call: dx12/DrawPath.cpp tells us of the game's calls with
 	// these, along with the shaders the Set*Shader methods would have seen
-	void Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes);
+	void Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes, bool hunting_only = false);
 	void Dx12AfterDraw(DrawContext &data);
 	std::vector<std::pair<const CommandList*, PixelSlotMap>> material_restores;
 	struct MaterialMatch {
@@ -494,9 +517,9 @@ public:
 
 	// public to allow CommandList access
 	virtual void FrameAnalysisLog(const char *fmt, ...);
-	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options) {};
+	virtual void FrameAnalysisTrigger(FrameAnalysisOptions new_options);
 	virtual void FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
-		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset) {};
+		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset);
 
 	unsigned GetDrawNumber() const { return draw_number; };
 	unsigned GetDispatchNumber() const { return dispatch_number; };
@@ -505,7 +528,7 @@ public:
 	void ResetCallCounters() { draw_number = 0; dispatch_number = 0; mInitialTexturesSnapshot.Clear(); };
 
 	// public to allow CommandList access, see mCheckTextureOverrideResults:
-	void NoteCheckTextureOverrideResult(const CheckTextureOverrideCommand *command, const DrawCallInfo *call_info, const TextureOverrideMatches &matches)
+	void NoteCheckTextureOverrideResult(const ResourceCopyTarget &target, const DrawCallInfo *call_info, const TextureOverrideMatches &matches)
 	{
 		if (!call_info || call_info != mCheckTextureOverrideResultsDraw)
 			return;
@@ -514,17 +537,13 @@ public:
 			return;
 
 		CheckTextureOverrideResult &result = mCheckTextureOverrideResults[mCheckTextureOverrideResultCount++];
-		result.command = command;
-		result.type = command->target.type;
-		result.shader_type = command->target.shader_type;
-		result.slot = command->target.slot;
+		result.type = target.type;
+		result.shader_type = target.shader_type;
+		result.slot = target.slot;
 		result.count = (unsigned)matches.size();
 		for (unsigned i = 0; i < result.count; i++)
 			result.matches[i] = matches[i];
 	}
-	// NULL unless the command has run before during this draw call and
-	// nothing may have bound to its slot since. The result does not outlive
-	// the next command that runs, copy the matches before running theirs:
 	// Whether command lists run with call_info belong to the draw call in
 	// progress, from the start of BeforeDraw() to the end of AfterDraw():
 	bool InDrawCommandLists(const DrawCallInfo *call_info) const
@@ -541,17 +560,18 @@ public:
 	bool mDrawOutputRtvsKnown, mDrawOutputDsvKnown;
 	void ForgetDrawOutputViews() { mDrawOutputRtvsKnown = mDrawOutputDsvKnown = false; }
 
-	const CheckTextureOverrideResult* FindCheckTextureOverrideResult(const CheckTextureOverrideCommand *command, const DrawCallInfo *call_info) const
+	// Copy matches before running commands that may invalidate the slot.
+	const CheckTextureOverrideResult* FindCheckTextureOverrideResult(const ResourceCopyTarget &target, const DrawCallInfo *call_info) const
 	{
-		if (!call_info || call_info != mCheckTextureOverrideResultsDraw)
+		if (!InDrawCommandLists(call_info))
 			return NULL;
 		unsigned hint = mCheckTextureOverrideResultHint;
-		if (hint < mCheckTextureOverrideResultCount && mCheckTextureOverrideResults[hint].command == command) {
+		if (hint < mCheckTextureOverrideResultCount && mCheckTextureOverrideResults[hint].MatchesSlot(target)) {
 			mCheckTextureOverrideResultHint = hint + 1;
 			return &mCheckTextureOverrideResults[hint];
 		}
 		for (unsigned i = 0; i < mCheckTextureOverrideResultCount; i++) {
-			if (mCheckTextureOverrideResults[i].command == command) {
+			if (mCheckTextureOverrideResults[i].MatchesSlot(target)) {
 				mCheckTextureOverrideResultHint = i + 1;
 				return &mCheckTextureOverrideResults[i];
 			}
@@ -563,13 +583,13 @@ public:
 		if (checks.size() > mCheckTextureOverrideResultCount || !InDrawCommandLists(call_info))
 			return false;
 		// Slot writes can remove results and reorder the survivors. Only skip
-		// the batch if every command still has its own empty result.
+		// the batch if every slot still has an empty result.
 		unsigned first = mCheckTextureOverrideResultHint;
 		if (first + checks.size() > mCheckTextureOverrideResultCount)
 			first = 0;
 		for (size_t i = 0; i < checks.size(); ++i) {
 			const auto &result = mCheckTextureOverrideResults[first + i];
-			if (result.command != checks[i].command.get() || result.count)
+			if (result.count || !result.MatchesSlot(checks[i].command->target))
 				return false;
 		}
 		mCheckTextureOverrideResultHint = first + static_cast<unsigned>(checks.size());
@@ -698,8 +718,8 @@ public:
 	}
 	void RecordCommandListBufferWrite(ID3D11Resource *resource);
 	ResourceHandleInfo *GetDeferredBufferData(ID3D11Resource *resource) const;
-	bool DeferredBufferWritten(ID3D11Resource *resource) const;
-	void InvalidateViewBuffer(ID3D11View *view);
+	bool DeferredResourceWritten(ID3D11Resource *resource) const;
+	void InvalidateViewWrite(ID3D11View *view, bool discard = false);
 	void ApplyCommandListWrites(ID3D11CommandList *list);
 	bool IsImmediateContext() const { return mImmediateContext; }
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);
@@ -708,7 +728,7 @@ public:
 	// Public to allow CommandList access:
 	SlotCache mSlotCache;
 
-	HRESULT ComputeDHash(ID3D11Texture2D* texture, UINT mipLevel, DXGI_FORMAT srvFormat, uint64_t& outHash);
+	HRESULT ComputeTextureHashes(std::span<DHash64Gpu::Job> jobs);
 
 	// These are the shaders the game has set, which may be different from
 	// the ones we have bound to the pipeline:

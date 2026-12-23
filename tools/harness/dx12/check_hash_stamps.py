@@ -25,9 +25,27 @@ def main():
             )
         return (repo / path).read_text(encoding="utf-8-sig")
 
+    draw = source("DrawPath.cpp")
+    (build / "buffer_cache.inc").write_text(
+        source_between(source("BufferHash.h"), "struct Dx12BufferHash {", "};") + "};\n"
+        + source_between(draw, "struct BufferCacheEntry {", " buffer_cache_stamp(").rsplit("\n", 1)[0],
+        encoding="utf-8",
+    )
+    queue = source("Dx12CommandQueue.cpp")
+    (build / "queue.inc").write_text(
+        source_between(queue, "struct QueuedWait {", "static void fence_destroyed(")
+        + source_between(queue, "static const QueuedSignal* queued_signal(", "// Whether the queue gets through")
+        + source_between(queue, "static bool waits_for(", "HRESULT STDMETHODCALLTYPE Dx12CommandQueue::Signal("),
+        encoding="utf-8",
+    )
     tracker = source("ResourceTracker.cpp")
+    (build / "buffer.inc").write_text(
+        source_between(source("BufferHash.cpp"), "const UINT STAMP_SHIFT", "uint32_t Dx12BufferDescHash"),
+        encoding="utf-8",
+    )
     (build / "tracker.inc").write_text(
         source_between(tracker, "struct ResourceShard {", "// The resources with Evict")
+        + source_between(source("ResourceTracker.h"), "bool Dx12FindBuffer(", "UINT64 Dx12BufferSerial(")
         + source_between(tracker, "// The buffers found before"),
         encoding="utf-8",
     )
@@ -60,7 +78,7 @@ def main():
     )
     results = [
         subprocess.run([build / "hash_stamps.exe", case], cwd=build).returncode
-        for case in ("va", "texture", "padded", "dred", "dred-overlap-va", "dred-overlap-serial")
+        for case in ("fence", "va", "buckets", "stale", "texture", "padded", "dred", "dred-overlap-va", "dred-overlap-serial")
     ]
     return int(any(results))
 

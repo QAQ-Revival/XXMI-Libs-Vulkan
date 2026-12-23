@@ -41,8 +41,26 @@
 # Mode 63 draws the decoration with the pending mesh's IB binding.
 # Mode 64 retries the pending mesh with its positions and rebinds the same IB.
 # Mode 65 changes an elementwise transform's parameter, then its inherited buffer.
+# Mode 66 skips the game draw with a replacement IB but no replacement draw.
+# Modes 68 and 69 exceed the inherited IB or read one index into upload padding.
+# Mode 70 replaces the first and last BLAS slots and hides the two in between.
+# Mode 72 uses the same two index runs with opposite texture assignments in two slots.
+# Mode 73 rewrites one UAV texture between the two material runs.
+# Mode 74 uses the large replacement index count from a mixed four-slot BLAS.
+# Modes 76–79 select a palette range, animate game bones, chain a vertex-dependent transform,
+# or reject a shader whose input is larger than the game view.
+# Mode 80 matches a stream output to the draw and skins with the D3D11 bone rows.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
+bone_mode = mode if 76 <= mode <= 79 else None
+skip_only = mode == 66
+split_draws = mode in (67, 71, 72, 73, 75)
+inherited = mode == 68
+padding = mode == 69
+large_scene = mode == 74
+joined_parts = mode == 70 or large_scene
+if skip_only or inherited or padding or joined_parts or bone_mode:
+    mode = 0
 candidate_fanout = mode == 60
 decoration_with_pending_skin = mode in (61, 63)
 decoration_rebinds_ib = mode == 61
@@ -57,7 +75,9 @@ GX, GY = 30, 30
 pos, blend, ib = bytearray(), bytearray(), bytearray()
 for y in range(GY):
     for x in range(GX):
-        pos += struct.pack('<10f', 0.1 + 0.4 * x / (GX - 1), -0.2 + 0.4 * y / (GY - 1), 0.5, 0, 0, 1, 1, 0, 0, 1)
+        source_index = y * GX + x if split_draws else 0
+        pos += struct.pack('<10f', 0.1 + 0.4 * x / (GX - 1), -0.2 + 0.4 * y / (GY - 1), 0.5,
+                           source_index, 0, 1, 1, 0, 0, 1)
         blend += struct.pack('<4f4I', 1, 0, 0, 0, 0, 0, 0, 0)
 count = 0
 for y in range(GY - 1):
@@ -65,16 +85,211 @@ for y in range(GY - 1):
         a = y * GX + x
         ib += struct.pack('<6I', a, a + 1, a + GX, a + 1, a + GX + 1, a + GX)
         count += 6
+if large_scene:
+    # Repeat complete triangles to keep the bar's silhouette and the existing ray probes.
+    count = 871425
+    ib = (ib * (1 + 4 * count // len(ib)))[:4 * count]
+draws = '' if skip_only else f'drawindexed = {count}, 0, 0'
+binding = 'handling = skip\nib = ResourceSkinIB'
+if joined_parts or mode in (72, 73, 75):
+    binding = 'match_first_index = 0\n' + binding
+    parts = ''
+    for part in range(3):
+        start = (7 * (20 - 1) + part) * 6
+        parts += f'''
+
+[TextureOverridePart{part}]
+hash = 52a140fd
+match_first_index = {start}
+handling = skip
+ib = ResourceSkinIB
+'''
+    if joined_parts:
+        draws += parts + 'drawindexed = 3, 0, 0'
+if inherited:
+    binding = f'if 0\n{binding}\nendif'
+if inherited or padding:
+    draws = f'drawindexed = 3, {count - 2}, 0'
+if split_draws:
+    # Submit the upper band first. Rows 7 through 9 belong to neither material.
+    with open(os.path.join(out, 'uv.buf'), 'wb') as uv:
+        for y in range(GY):
+            for x in range(GX):
+                u, v = x / (GX - 1), y / (GY - 1)
+                uv.write(struct.pack('<4x2e2f8x', u, v, 1 - u, v))
+        uv.write(bytes(24))
+    row = (GX - 1) * 6
+    batches = [(count - 10 * row, 10 * row, 10 * GX), (7 * row, 0, -1)]
+    values = list(struct.unpack(f'<{count}I', ib))
+    draws = ''
+    side = 127
+    tiles = [struct.pack(f'<{side * side}I', *(0x800000 | tile << 16 | y << 8 | x
+                                             for y in range(side) for x in range(side))) for tile in range(2)]
+    with open(os.path.join(out, 'tiles.buf'), 'wb') as payload:
+        payload.writelines(reversed(tiles))
+    for band, (n, start, base) in enumerate(batches, 1):
+        with open(os.path.join(out, f'band{band}.dds'), 'wb') as texture:
+            texture.write(struct.pack('<4s7I44x', b'DDS ', 124, 0x100f, side, side, side * 4, 0, 1))
+            texture.write(struct.pack('<II4s20xI16x5I', 32, 4, b'DX10', 0x1000, 42, 3, 0, 1, 0))
+            tile = tiles[2 - band]
+            if mode == 75:
+                split = 38 * side * 4
+                tile = tiles[band - 1][:split] + tile[split:]
+            texture.write(tile)
+    generated = mode == 73 and 'auxiliary' not in sys.argv
+    for reverse in ([True, False] if mode == 72 else [False]):
+        if draws:
+            draws += parts
+        draws += 'vb1 = ResourceBandUV\n'
+        for band, (n, start, base) in enumerate(batches, 1):
+            diffuse = 1 if mode == 75 else 3 - band if reverse else band
+            if generated:
+                draws += f'cs-t0 = ResourceBand{3 - diffuse}\nrun = CustomShaderTile\n'
+            color = 'ResourceTile' if generated else f'ResourceBand{diffuse}'
+            draw = f'ps-t0 = {color}\nps-t1 = ResourceBand{3 - diffuse}\ndrawindexed = {n}, {start}, {base}\n'
+            draws += f'if !$mod_enabled\n{draw}endif\n' if mode == 71 and band == 2 else draw
+    if 'auxiliary' in sys.argv:
+        draws += """
+if $effect
+    run = CustomShaderExtra
+endif
+$effect = 1 - $effect
+
+[Constants]
+global $effect = 0
+
+[CustomShaderExtra]
+vs = extra.hlsl
+drawindexed = 3, 0, 0
+"""
+        with open(os.path.join(out, 'extra.hlsl'), 'w') as shader:
+            shader.write("""float4 main(float3 p : POSITION, out float2 coords : TEXCOORD) : SV_Position
+{
+    coords = p.xy;
+    return float4(p.xy, 2, 1);
+}""")
+    if mode in (73, 75):
+        draws += parts
+    draws += '\n[ResourceBandUV]\ntype = Buffer\nstride = 24\nfilename = uv.buf\n'
+    for band in range(1, len(batches) + 1):
+        draws += f'\n[ResourceBand{band}]\nfilename = band{band}.dds\n'
+    if generated:
+        with open(os.path.join(out, 'tile.hlsl'), 'w') as shader:
+            shader.write('''Texture2D<uint> source : register(t0);
+RWTexture2D<uint> tile : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (all(id.xy < 127)) tile[id.xy] = source.Load(int3(id.xy, 0)) ^ 0x10000;
+}
+''')
+        draws += '''
+[ResourceTile]
+type = Texture2D
+format = R32_UINT
+width = 127
+height = 127
+mips = 1
+array = 1
+msaa = 1
+mode = uav
+
+[CustomShaderTile]
+cs = tile.hlsl
+cs-u0 = ResourceTile
+dispatch = 16, 16, 1
+post cs-u0 = null
+post cs-t0 = null
+'''
+    with open(os.path.join(out, 'draws.buf'), 'wb') as stream:
+        for n, start, base in batches:
+            stream.write(struct.pack('<IIIiI', n, 1, start, base, 0))
+            for i in range(start, start + n):
+                values[i] -= base
+    ib = struct.pack(f'<{count}H', *values)
 open(os.path.join(out, 'pos.buf'), 'wb').write(pos)
 open(os.path.join(out, 'blend.buf'), 'wb').write(blend)
 open(os.path.join(out, 'ib.buf'), 'wb').write(ib)
 V = GX * GY
+if mode == 81:
+    with open(os.path.join(out, 'skin.ini'), 'w') as f:
+        f.write(f'''[TextureOverrideCoordinates]
+hash = bac59802
+filter_index = 37
+
+[TextureOverrideWeights]
+hash = 69bfccb7
+match_vertex_count = 300
+checktextureoverride = vb1
+if vb1 == 37 && vb1->size == 1200 && vb1->stride == 4
+    ResourceSaved = ref vb1
+    if ResourceSaved === null
+        vb0 = ResourcePosition
+        vb2 = ResourceWeights
+        handling = skip
+        draw = {V}, 0
+    endif
+endif
+
+[ResourceSaved]
+
+[ResourcePosition]
+type = Buffer
+stride = 40
+filename = pos.buf
+
+[ResourceWeights]
+type = Buffer
+stride = 32
+filename = blend.buf
+''')
+    sys.exit(0)
 animation = '''struct Vertex { float3 position; float3 normal; float4 tangent; };
 StructuredBuffer<Vertex> Live : register(t50);
 RWStructuredBuffer<Vertex> Output : register(u5);
 '''
 animate = '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated'
-if mode == 65:
+if mode == 80:
+    animation_groups = (V + 63) // 64
+    animation_inputs = 'cs-t50 = ref ResourcePalette'
+    animation = '''struct Vertex { float3 position; float3 normal; float4 tangent; };
+tbuffer Bones : register(t50) { float4 rows[6]; };
+RWStructuredBuffer<Vertex> Output : register(u5);
+float3 transform(uint first, float3 p) {
+    float4 position = float4(p, 1);
+    return float3(dot(rows[first], position), dot(rows[first + 1], position), dot(rows[first + 2], position));
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= %d) return;
+    Vertex v = Output[id.x];
+    v.normal = transform(0, transform(3, float3(-0.8, -0.3, 0.5)));
+    v.position.xy += v.normal.xy;
+    Output[id.x] = v;
+}
+''' % V
+    animate = '''	$previous = $claim
+	$claim = @so0
+	$source = @vb0
+	ResourcePalette = ref vs-t0
+	if @ResourcePalette != 0 && @ResourcePalette == @vs-t0
+		run = CustomShaderAnim
+	endif'''
+    binding = '''handling = skip
+if $claim != 0 && @vb0 == $claim && @vb0 != $source && @vb3 == $previous && @vb3 != $claim
+    ResourceGameVb0 = ref vb0
+    vb0 = ref ResourceAnimated
+    ib = ResourceSkinIB'''
+    draws += '''
+    vb0 = ref ResourceGameVb0
+endif
+
+[Constants]
+global $claim = 0
+global $previous = 0
+global $source = 0
+
+[ResourcePalette]'''
+elif mode == 65:
     open(os.path.join(out, 'zero.buf'), 'wb').write(bytes(len(pos)))
     animation += '''Texture1D<float4> params : register(t120);
 [numthreads(1, 1, 1)]
@@ -112,20 +327,31 @@ void main(uint3 id : SV_DispatchThreadID) {
 	Output[i] = v;
 }
 ''' % V
+bone_commands = ''
+if bone_mode == 76:
+    matrices = [0.0] * 64
+    matrices[2 * 16 + 3] = 0.4
+    with open(os.path.join(out, 'bones.buf'), 'wb') as f:
+        f.write(struct.pack('<64f', *matrices))
+    bone_commands = '\tcs-t2 = ref ResourceBones->Region(128, 64)\n'
+elif bone_mode:
+    bone_commands = '\trun = CustomShaderBones\n'
+    if bone_mode == 78:
+        bone_commands += '\trun = CustomShaderScaleBones\n'
+    bone_commands += '\tcs-t2 = ref ResourceBones\n'
 open(os.path.join(out, 'anim.hlsl'), 'w').write(animation)
 open(os.path.join(out, 'skin.ini'), 'w').write('''[TextureOverrideSkinBlend]
 hash = 69bfccb7
 vb2 = ResourceSkinBlend
 if DRAW_TYPE == 1
 %s%s
-	draw = %d, 0
+%s%s
 %sendif
 
 [TextureOverrideSkinIB]
 hash = 52a140fd
-handling = skip
-ib = ResourceSkinIB
-drawindexed = %d, 0, 0
+%s
+%s
 
 [CustomShaderAnim]
 cs = anim.hlsl
@@ -156,14 +382,61 @@ filename = blend.buf
 
 [ResourceSkinIB]
 type = Buffer
-format = DXGI_FORMAT_R32_UINT
+format = DXGI_FORMAT_R%d_UINT
 filename = ib.buf
 ''' % ('' if mode in (2, 3, 4) else '\thandling = skip\n',
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
       '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else animate,
-      V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
-      count, animation_inputs, animation_groups))
+      bone_commands, '' if mode == 80 else f'\tdraw = {V}, 0', '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
+      binding, draws, animation_inputs, animation_groups, 16 if split_draws else 32))
+
+if bone_mode:
+    with open(os.path.join(out, 'skin.ini'), 'a') as f:
+        f.write('\n[ResourceBones]\nstride = 64\n')
+        if bone_mode == 76:
+            f.write('type = StructuredBuffer\nfilename = bones.buf\n')
+        else:
+            f.write('''type = RWStructuredBuffer
+array = 2
+
+[CustomShaderBones]
+cs = bones.hlsl
+cs-t50 = ref cs-t2
+cs-u5 = ref ResourceBones
+''')
+            if bone_mode == 78:
+                f.write('cs-t51 = ref cs-t0\n')
+            f.write('Dispatch = 1, 1, 1\ncs-u5 = null\ncs-t50 = null\ncs-t51 = null\n')
+            if bone_mode == 78:
+                f.write('''
+[CustomShaderScaleBones]
+cs = scale.hlsl
+cs-u5 = ref ResourceBones
+Dispatch = 1, 1, 1
+cs-u5 = null
+''')
+    if bone_mode == 78:
+        with open(os.path.join(out, 'scale.hlsl'), 'w') as f:
+            f.write('''RWStructuredBuffer<float4x4> Output : register(u5);
+[numthreads(1, 1, 1)]
+void main() { Output[0][3].x *= 0.5; }
+''')
+    if bone_mode != 76:
+        with open(os.path.join(out, 'bones.hlsl'), 'w') as f:
+            if bone_mode == 78:
+                f.write('struct Vertex { float3 p; float3 n; float4 t; };\nStructuredBuffer<Vertex> Vertices : register(t51);\n')
+            f.write('struct Palette { float4x4 bone; ' + ('float4x4 extra[2];' if bone_mode == 79 else '') + ' };\n')
+            f.write('''StructuredBuffer<Palette> Input : register(t50);
+RWStructuredBuffer<float4x4> Output : register(u5);
+[numthreads(1, 1, 1)]
+void main() {
+    uint count, stride;
+    Input.GetDimensions(count, stride);
+    float4x4 bone = Input[0].bone;
+''')
+            delta = '-Vertices[0].p.x' if bone_mode == 78 else '0.4'
+            f.write(f'    bone[3].x += count == 1 ? {delta} : -0.4;\n    Output[0] = bone;\n}}\n')
 
 if mode == 65:
     with open(os.path.join(out, 'skin.ini'), 'a') as f:

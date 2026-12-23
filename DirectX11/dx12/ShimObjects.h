@@ -292,6 +292,9 @@ class ShimBuffer final : public ShimResourceObject<ID3D11Buffer>
 {
 public:
 	D3D11_BUFFER_DESC mDesc;
+	struct {
+		UINT64 serial, offset;
+	} game_identity = {};
 	UINT64 id = 0;
 	struct {
 		UINT64 source, source_version, version, fence;
@@ -327,6 +330,9 @@ class ShimTexture2D final : public ShimResourceObject<ID3D11Texture2D>
 {
 public:
 	D3D11_TEXTURE2D_DESC mDesc;
+	UINT64 ray_id = 0;
+	UINT64 ray_version = 0;
+	std::weak_ptr<struct Dx12RayTexture> ray_texture;
 	ID3D12Resource *dhash_source = nullptr;
 	UINT64 dhash_serial = 0;
 	bool dhash_placed = false;
@@ -450,6 +456,7 @@ class ShimShaderResourceView final : public ShimViewObject<ID3D11ShaderResourceV
 {
 public:
 	D3D11_SHADER_RESOURCE_VIEW_DESC mDesc;
+	UINT skin_slot = UINT_MAX;
 	UINT dhash_component_mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	UINT dhash_min_mip = 0;
 	std::weak_ptr<struct VkDHashView> dhash_view;

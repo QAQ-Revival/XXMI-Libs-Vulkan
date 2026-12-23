@@ -271,11 +271,13 @@ const unsigned LOCK_WAITERS_NOTED = 8;
 static volatile LONG shim_lock_waiting[LOCK_WAITERS_NOTED];
 static volatile LONG shim_lock_waited;
 
-void Dx12ShimLock()
+Dx12LockAcquisition Dx12ShimLock()
 {
 	InitOnceExecuteOnce(&shim_lock_once, init_shim_lock, NULL, NULL);
+	auto acquisition = Dx12LockAcquisition::Immediate;
 	// Only a contended lock is worth the cost of timing it:
 	if (!TryEnterCriticalSection(&shim_lock)) {
+		acquisition = Dx12LockAcquisition::Contended;
 		const UINT64 start = __rdtsc();
 		const LONG thread = (LONG)GetCurrentThreadId();
 		volatile LONG *waiting = &shim_lock_waiting[(ULONG)InterlockedIncrement(&shim_lock_waited) % LOCK_WAITERS_NOTED];
@@ -299,6 +301,7 @@ void Dx12ShimLock()
 		// See Dx12ShimDoing
 		dx12_shim_doing = NULL;
 	}
+	return acquisition;
 }
 
 // See dx12_shim_doomed

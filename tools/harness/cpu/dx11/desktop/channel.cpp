@@ -35,6 +35,7 @@
 #include <vector>
 #include "../../../common/window.h"
 #include "../../../../../DirectX11/desktop/Protocol.h"
+#include "../../../../../DirectX11/MouseCapture.h"
 
 #pragma comment(lib, "user32.lib")
 
@@ -47,7 +48,11 @@ typedef HRESULT (WINAPI *CreateFn)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT
 
 static const UINT WIDTH = 320, HEIGHT = 180;
 static const char *TEST_VARIABLE = "$\\Mods\\channel\\mod.ini\\test";
+static const char *PERSIST_VARIABLE = "$\\Mods\\channel\\mod.ini\\preview";
+static const char *OTHER_VARIABLE = "$\\Mods\\channel\\mod.ini\\other";
 static volatile LONG failures;
+static bool mouse_test;
+static constexpr LRESULT GAME_MOUSE = 0x10000;
 static volatile bool client_done;
 static std::string run_folder;
 // config_initialization_delay of the run folder's d3dx.ini
@@ -57,6 +62,8 @@ static DWORD launch_tick, first_present_ms;
 // client lets them go on, so that the first configuration reload runs when
 // the client chooses
 static volatile LONG hold_present = 1, present_held, frames_presented;
+enum AnalysisScene : LONG { NO_SCENE, TWO_SWAP_CHAINS, VOLUME_TEXTURE };
+static volatile LONG analysis_scene, analysis_frames;
 static HWND harness_window;
 static bool srgb_back_buffer;
 // In srgb mode the render loop presents with a geometry shader bound that
@@ -216,6 +223,190 @@ static void check_variable_limits(HANDLE h)
 	ok = send(h, MessageType::SetVars, 106, set) && receive_as(h, MessageType::VarsApplied, 106, &applied);
 	expect("SetVars accepts a response of exactly 4 MiB", ok && applied.values.size() == set.vars.size()
 		&& applied.values[0].exists && applied.values[0].value == 9 && applied.values.back().name == set.vars.back().name);
+}
+
+static bool wait_count(volatile LONG *count, LONG above);
+
+static void check_profile(HANDLE h)
+{
+	Profile command;
+	ProfileState state;
+	auto call = [&](uint8_t action) {
+		command.action = action;
+		return send(h, MessageType::Profile, 188, command) && receive_as(h, MessageType::ProfileState, 188, &state);
+	};
+	command.id = 731;
+	command.frames = 8193;
+	command.action = PROFILE_BEGIN;
+	expect("limit the profile buffer", send(h, MessageType::Profile, 188, command)
+		&& error_reply(h, 188, "INVALID_ARGUMENT"));
+	command.frames = 32;
+	command.warmup = 1;
+	command.flags = PROFILE_DETAIL;
+	expect("start a detailed profile", call(PROFILE_BEGIN) && state.phase == PROFILE_WARMUP);
+	command.id++;
+	expect("a second profile cannot take over", send(h, MessageType::Profile, 188, command)
+		&& error_reply(h, 188, "BUSY"));
+	command.id--;
+	expect("cancel detailed timing", call(PROFILE_CANCEL) && state.phase == PROFILE_CANCELLED);
+	command.id++;
+	command.frames = 3;
+	command.flags = PROFILE_THREAD_CPU;
+	command.limit = 2;
+	expect("start a basic profile after cancellation", call(PROFILE_BEGIN));
+	for (unsigned i = 0; i < 8 && state.phase != PROFILE_COMPLETE; ++i)
+		if (!call(PROFILE_QUERY))
+			break;
+	expect("warmup is excluded and the page is bounded", state.phase == PROFILE_COMPLETE
+		&& state.warmed == 1 && state.recorded == 3 && state.samples.size() == 2 && state.metrics.empty());
+	command.offset = 2;
+	expect("read the last profile sample", call(PROFILE_QUERY) && state.samples.size() == 1 && state.offset == 2);
+}
+
+static void check_analysis(HANDLE h)
+{
+	Hunt change;
+	HuntState initial, state;
+	auto hunt = [&](uint8_t action, HuntState &result) {
+		change.action = action;
+		return send(h, MessageType::Hunt, 131, change) && receive_as(h, MessageType::HuntState, 131, &result);
+	};
+	expect("read initial hunting state", hunt(HUNT_QUERY, initial));
+	change.id = 123;
+	expect("control hunting without a key", hunt(HUNT_BEGIN, state) && state.enabled && state.busy);
+	change.mode = initial.mode == 2 ? 0 : 2;
+	expect("change marking mode", hunt(HUNT_MODE, state) && state.mode == change.mode);
+	change.id++;
+	change.action = HUNT_END;
+	expect("a foreign hunt cannot restore selection", send(h, MessageType::Hunt, 132, change)
+		&& error_reply(h, 132, "UNKNOWN_HUNT"));
+	change.id--;
+	Analyse cmd;
+	AnalysisState result;
+	auto capture = [&](uint8_t action) {
+		cmd.action = action;
+		return send(h, MessageType::Analyse, 133, cmd) && receive_as(h, MessageType::AnalysisState, 133, &result);
+	};
+	expect("the immediate context can record frame analysis", capture(ANALYSIS_QUERY) && result.ready);
+	cmd.id = 321;
+	cmd.action = ANALYSIS_BEGIN;
+	cmd.max_resources = 10;
+	cmd.readback_mb = 1;
+	expect("reject zero frames", send(h, MessageType::Analyse, 134, cmd) && error_reply(h, 134, "INVALID_ARGUMENT"));
+	cmd.frames = 60;
+	expect("capture acceptance precedes execution", capture(ANALYSIS_BEGIN)
+		&& result.phase == ANALYSIS_RECORDING && result.recorded == 0);
+	expect("a second capture cannot displace the first", send(h, MessageType::Analyse, 135, cmd) && error_reply(h, 135, "BUSY"));
+	expect("cancellation closes the recording", capture(ANALYSIS_CANCEL) && result.phase == ANALYSIS_CANCELLED
+		&& result.recorded < 60 && capture(ANALYSIS_QUERY) && result.phase == ANALYSIS_CANCELLED);
+	cmd.id++;
+	cmd.frames = 1;
+	expect("an empty frame is reported as failed", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_FAILED && result.recorded == 1 && !result.detail.empty());
+	InterlockedExchange(&analysis_scene, TWO_SWAP_CHAINS);
+	expect("the secondary swap chain is presenting", wait_count(&analysis_frames, 0));
+	cmd.id++;
+	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
+	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
+	cmd.id++;
+	cmd.options = 0x104; // DUMP_SRV | FMT_2D_DDS
+	expect("an unsupported volume texture makes the capture partial", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+		&& result.phase == ANALYSIS_PARTIAL && result.missing == 1 && !result.detail.empty());
+	InterlockedExchange(&analysis_scene, NO_SCENE);
+	expect("ending the hunt restores previous settings", hunt(HUNT_END, state)
+		&& !state.busy && state.enabled == initial.enabled && state.mode == initial.mode);
+}
+
+static void check_trials(HANDLE h)
+{
+	BeginTrial begin;
+	begin.id = 41;
+	begin.duration_ms = 10000;
+	begin.vars = { { PERSIST_VARIABLE, 7 }, { "$missing", 8 } };
+	TrialState state;
+	GetVars get;
+	get.names = { PERSIST_VARIABLE, OTHER_VARIABLE };
+	VarsReply vars;
+	auto read_values = [&](float preview, float other) {
+		return send(h, MessageType::GetVars, 111, get) && receive_as(h, MessageType::VarsReply, 111, &vars)
+			&& vars.values.size() == 2 && vars.values[0].exists && vars.values[1].exists
+			&& vars.values[0].value == preview && vars.values[1].value == other;
+	};
+	auto start = [&]() {
+		return send(h, MessageType::BeginTrial, 112, begin) && receive_as(h, MessageType::TrialState, 112, &state)
+			&& state.id == begin.id && state.status == TRIAL_ACTIVE;
+	};
+	auto stop = [&](uint8_t status) {
+		return send(h, MessageType::EndTrial, 113, EndTrial{ begin.id }) && receive_as(h, MessageType::TrialState, 113, &state)
+			&& state.id == begin.id && state.status == status;
+	};
+	expect("a rejected preview changes no variables", send(h, MessageType::BeginTrial, 110, begin)
+		&& error_reply(h, 110, "INVALID_VARIABLE") && read_values(3, 1));
+	begin.vars.resize(1);
+	expect("a preview is visible", start() && read_values(7, 1));
+	expect("a second preview cannot replace the first", send(h, MessageType::BeginTrial, 114, begin)
+		&& error_reply(h, 114, "BUSY"));
+	expect("a different owner cannot restore a preview", send(h, MessageType::EndTrial, 115, EndTrial{ 42 })
+		&& error_reply(h, 115, "UNKNOWN_TRIAL") && read_values(7, 1));
+	expect("explicit restore is idempotent", stop(TRIAL_ENDED) && state.preserved.empty() && stop(TRIAL_ENDED) && read_values(3, 1));
+	begin.id++;
+	VarsApplied applied;
+	SetVars set;
+	set.vars = { { OTHER_VARIABLE, 6 } };
+	ReloadQueued queued;
+	bool ok = start() && send(h, MessageType::SetVars, 116, set) && receive_as(h, MessageType::VarsApplied, 116, &applied)
+		&& send(h, MessageType::ReloadConfig, 117, ReloadConfig{}) && receive_as(h, MessageType::ReloadQueued, 117, &queued);
+	Received r;
+	Event event;
+	while (ok && (ok = receive(h, &r))) {
+		if (r.header.type == (uint16_t)MessageType::Event && DecodePayload(r.payload.data(), r.payload.size(), &event)
+				&& event.kind == EVENT_RELOADED)
+			break;
+	}
+	expect("reload saves unrelated persistent edits without the preview", ok && stop(TRIAL_RELOADED) && read_values(3, 6));
+	begin.id++;
+	begin.duration_ms = 150;
+	expect("a bounded preview starts", start());
+	Sleep(220);
+	expect("expiry restores the original value", stop(TRIAL_EXPIRED) && read_values(3, 6));
+	InterlockedExchange(&present_held, 0);
+	InterlockedExchange(&hold_present, 1);
+	begin.id++;
+	Pong pong;
+	ok = wait_count(&present_held, 0) && send(h, MessageType::BeginTrial, 122, begin)
+		&& send(h, MessageType::Ping, 123, Ping{}) && receive_as(h, MessageType::Pong, 123, &pong);
+	Sleep(220);
+	InterlockedExchange(&hold_present, 0);
+	expect("a preview queued while Present is stopped cannot apply after its deadline",
+		ok && error_reply(h, 122, "EXPIRED") && read_values(3, 6));
+	begin.id++;
+	begin.duration_ms = 10000;
+	set.vars = begin.vars;
+	expect("a permanent write of the previewed value takes priority", start() && send(h, MessageType::SetVars, 118, set)
+		&& receive_as(h, MessageType::VarsApplied, 118, &applied) && stop(TRIAL_ENDED)
+		&& state.preserved.size() == 1 && !_stricmp(state.preserved.front().c_str(), PERSIST_VARIABLE) && read_values(7, 6));
+	WatchVarsReply watch;
+	auto configure = [&](WatchVars request, uint32_t count) {
+		return send(h, MessageType::WatchVars, 119, request) && receive_as(h, MessageType::WatchVarsReply, 119, &watch)
+			&& watch.mode == request.mode && watch.watched_count == count;
+	};
+	expect("additional watches merge with the base watch", configure({ WATCH_EXPLICIT, { TEST_VARIABLE } }, 1)
+		&& configure({ WATCH_ADDITIONAL, { PERSIST_VARIABLE, TEST_VARIABLE } }, 2)
+		&& configure({ WATCH_KEY_BOUND, {} }, 2));
+	begin.id++;
+	begin.vars = { { TEST_VARIABLE, 9 } };
+	VarChanged change;
+	expect("the shared watch reports a Desktop write", send(h, MessageType::BeginTrial, 120, begin)
+		&& receive_as(h, MessageType::VarChanged, 0, &change) && change.source == VAR_CHANGE_DESKTOP
+		&& change.changes.size() == 1 && change.changes.front().old_value == 2 && change.changes.front().new_value == 9
+		&& receive_as(h, MessageType::TrialState, 120, &state));
+	expect("clearing the shared watch retains the base", configure({ WATCH_EXPLICIT, { TEST_VARIABLE } }, 2)
+		&& configure({ WATCH_CLEAR_ADDITIONAL, {} }, 1) && stop(TRIAL_ENDED));
+	set.vars = { { TEST_VARIABLE, 5 } };
+	begin.id++;
+	expect("leave a preview active for the reconnect test", send(h, MessageType::SetVars, 121, set)
+		&& receive_as(h, MessageType::VarsApplied, 121, &applied) && start());
 }
 
 static void check_reconnect(HANDLE *connection)
@@ -451,6 +642,13 @@ static void check_reload_order(HANDLE h)
 
 static LRESULT CALLBACK harness_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+	if (mouse_test && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) {
+		if (msg == WM_RBUTTONDOWN)
+			SetCapture(hwnd);
+		else if (msg == WM_RBUTTONUP)
+			ReleaseCapture();
+		return GAME_MOUSE | LOWORD(wp);
+	}
 	if (msg == WM_IME_CHAR) {
 		InterlockedIncrement(&game_ime_chars);
 		return 0;
@@ -1141,6 +1339,9 @@ static DWORD WINAPI client(LPVOID)
 	arm.x = arm.y = 0.5f;
 	expect("PickArm is refused as UNSUPPORTED", send(h, MessageType::PickArm, 6, arm) && error_reply(h, 6, "UNSUPPORTED"));
 
+	check_analysis(h);
+	check_profile(h);
+	check_trials(h);
 	check_reconnect(&h);
 	check_reply_backpressure(h);
 	check_variable_limits(h);
@@ -1150,6 +1351,226 @@ static DWORD WINAPI client(LPVOID)
 	CloseHandle(h);
 	client_done = true;
 	return 0;
+}
+
+static HWND create_secondary(IDXGISwapChain *swap, CreateFn create, IDXGISwapChain **secondary, ID3D11Device **device)
+{
+	HWND other = CreateWindowW(L"channel-harness", L"secondary", WS_OVERLAPPEDWINDOW, 40, 40,
+		WIDTH, HEIGHT, NULL, NULL, GetModuleHandleW(NULL), NULL);
+	DXGI_SWAP_CHAIN_DESC desc;
+	CHECK(swap->GetDesc(&desc));
+	desc.OutputWindow = other;
+	CHECK(create(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0, D3D11_SDK_VERSION,
+		&desc, secondary, device, NULL, NULL));
+	return other;
+}
+
+static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
+	IDXGISwapChain *secondary;
+	ID3D11Device *device;
+	HWND other = create_secondary(swap, create, &secondary, &device);
+	D3D11_TEXTURE3D_DESC desc = { 4, 4, 4, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE };
+	ID3D11Texture3D *volume;
+	ID3D11ShaderResourceView *view;
+	CHECK(dev->CreateTexture3D(&desc, NULL, &volume));
+	CHECK(dev->CreateShaderResourceView(volume, NULL, &view));
+	volume->Release();
+	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
+	ID3DBlob *blob;
+	ID3D11VertexShader *vs, *other_vs;
+	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
+	CHECK(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &vs));
+	CHECK(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &other_vs));
+	blob->Release();
+	ID3D11DeviceContext *other_context;
+	device->GetImmediateContext(&other_context);
+	other_context->VSSetShader(other_vs, NULL, 0);
+	other_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	while (analysis_scene && !client_done && GetTickCount() - launch_tick < 120000) {
+		if (analysis_scene == TWO_SWAP_CHAINS) {
+			CHECK(secondary->Present(0, 0));
+			other_context->Draw(3, 0);
+		}
+		ctx->VSSetShader(vs, NULL, 0);
+		ctx->VSSetShaderResources(0, 1, &view);
+		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		ctx->Draw(3, 0);
+		CHECK(swap->Present(0, 0));
+		InterlockedIncrement(&analysis_frames);
+	}
+	ctx->ClearState();
+	other_context->ClearState();
+	other_context->Release();
+	other_vs->Release();
+	vs->Release();
+	view->Release();
+	secondary->Release();
+	device->Release();
+	DestroyWindow(other);
+}
+
+static void check_raw_mouse()
+{
+	MouseCapture capture;
+	std::vector<MouseRegion> regions = {
+		{MouseRegion::MOVE, 0, 0, 0.5f, 1},
+		{MouseRegion::WHEEL, 0, 0, 0.5f, 1, {1, 0}},
+		{VK_LBUTTON, 0, 0, 0.5f, 1}
+	};
+	capture.publish(regions);
+	RECT client = {0, 0, 100, 100};
+	POINT inside = {10, 50}, outside = {90, 50};
+	RAWMOUSE mouse = {};
+	mouse.lLastX = 1;
+	expect("a raw motion packet needs no button flags",
+		capture.raw(mouse, inside, client, false) && !capture.raw(mouse, outside, client, false));
+	mouse.lLastX = 0;
+	mouse.usButtonFlags = RI_MOUSE_WHEEL;
+	mouse.usButtonData = WHEEL_DELTA;
+	expect("legacy and raw delivery count the same wheel step once",
+		capture.raw(mouse, inside, client, false) && capture.wheel(inside, client, WHEEL_DELTA)
+		&& capture.pending.size() == 1 && capture.pending.front().delta == WHEEL_DELTA);
+	mouse.usButtonData = (USHORT)-60;
+	expect("raw-only wheel input preserves the sign and partial step",
+		capture.raw(mouse, inside, client, true) && capture.pending.size() == 1 && capture.pending.front().delta == 60);
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("the game receives a raw press outside", !capture.raw(mouse, outside, client, true));
+	mouse.lLastX = 3;
+	mouse.usButtonFlags = 0;
+	expect("the raw drag stays with the game inside", !capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_WHEEL | RI_MOUSE_LEFT_BUTTON_UP;
+	expect("a raw wheel packet cannot swallow the game's release",
+		!capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("a new raw drag starts inside", capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = 0;
+	expect("raw motion stays captured outside", capture.raw(mouse, outside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
+	expect("the mod keeps its raw release", capture.raw(mouse, outside, client, true));
+	mouse.usButtonFlags = 0;
+	expect("raw motion returns to the game after release", !capture.raw(mouse, outside, client, true));
+
+	regions = {{VK_LBUTTON, 0, 0, 0.5f, 1}, {MouseRegion::MOVE, 0.5f, 0, 1, 1}};
+	capture.publish(regions);
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("a separate MOVE region preserves a raw click with motion", capture.raw(mouse, inside, client, true));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
+	expect("the raw release with motion stays captured", capture.raw(mouse, inside, client, true));
+}
+
+static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
+{
+	IDXGISwapChain *secondary;
+	ID3D11Device *device;
+	HWND other = create_secondary(swap, create, &secondary, &device);
+
+	RECT rect;
+	GetClientRect(window, &rect);
+	LPARAM inside = MAKELPARAM(rect.right / 2, rect.bottom / 2);
+	LPARAM outside = MAKELPARAM(1, 1);
+	CHECK(swap->Present(0, 0));
+	expect("the last created window does not capture another window's menu",
+		SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(other, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+	CHECK(secondary->Present(0, 0));
+	expect("the secondary window captures its own panel",
+		SendMessageW(other, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(other, WM_LBUTTONUP, 0, inside) == 0);
+	expect("a secondary Present preserves the primary panel",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == 0);
+
+	CHECK(swap->Present(0, 0));
+	SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside);
+	expect("the secondary window takes capture from the mod drag", SetCapture(other) == window);
+	SendMessageW(other, WM_LBUTTONUP, 0, outside);
+	ReleaseCapture();
+	SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON, outside);
+	SendMessageW(window, WM_RBUTTONUP, 0, outside);
+	expect("a release in another window does not restart the mod drag", !GetCapture());
+	secondary->Release();
+	device->Release();
+	DestroyWindow(other);
+
+	expect("the game keeps a drag starting outside the panel",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, outside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+	expect("a second region captures only its selected button",
+		SendMessageW(window, WM_MBUTTONDBLCLK, MK_MBUTTON, outside) == 0
+		&& SendMessageW(window, WM_MBUTTONUP, 0, inside) == 0);
+	expect("the mod keeps capture when the game's drag ends first",
+		SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON, outside) == (GAME_MOUSE | MK_RBUTTON)
+		&& SendMessageW(window, WM_LBUTTONDOWN, MK_RBUTTON | MK_LBUTTON, inside) == 0
+		&& SendMessageW(window, WM_RBUTTONUP, MK_LBUTTON, outside) == GAME_MOUSE
+		&& GetCapture() == window);
+	expect("the mod releases capture at the end of its drag",
+		SendMessageW(window, WM_LBUTTONUP, 0, outside) == 0 && !GetCapture());
+	expect("the panel captures the press and hides its held state from moves",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == 0
+		&& SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON | MK_SHIFT, outside) == (GAME_MOUSE | MK_SHIFT));
+	expect("other buttons still reach the game",
+		SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON | MK_LBUTTON, inside) == (GAME_MOUSE | MK_RBUTTON)
+		&& SendMessageW(window, WM_RBUTTONUP, MK_LBUTTON, inside) == GAME_MOUSE);
+	CHECK(swap->Present(0, 0));
+	expect("a closed panel keeps the release of its drag outside",
+		SendMessageW(window, WM_LBUTTONUP, 0, outside) == 0);
+	expect("the next click at the former panel reaches the game",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_LBUTTONUP, 0, inside) == GAME_MOUSE);
+
+	CHECK(swap->Present(0, 0));
+	expect("motion is blocked only inside the panel",
+		SendMessageW(window, WM_MOUSEMOVE, 0, inside) == 0
+		&& SendMessageW(window, WM_MOUSEMOVE, 0, outside) == GAME_MOUSE);
+	expect("MOVE alone preserves clicks and keeps a drag outside the panel",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, outside) == 0
+		&& SendMessageW(window, WM_LBUTTONUP, 0, outside) == GAME_MOUSE
+		&& SendMessageW(window, WM_MOUSEMOVE, 0, outside) == GAME_MOUSE);
+	expect("the game keeps motion across the panel until the last button goes up",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, outside) == (GAME_MOUSE | MK_LBUTTON)
+		&& SendMessageW(window, WM_MBUTTONDOWN, MK_LBUTTON | MK_MBUTTON, inside) == (GAME_MOUSE | MK_LBUTTON | MK_MBUTTON)
+		&& SendMessageW(window, WM_LBUTTONUP, MK_MBUTTON, inside) == (GAME_MOUSE | MK_MBUTTON)
+		&& SendMessageW(window, WM_MOUSEMOVE, MK_MBUTTON, inside) == (GAME_MOUSE | MK_MBUTTON)
+		&& SendMessageW(window, WM_MBUTTONUP, 0, inside) == GAME_MOUSE
+		&& SendMessageW(window, WM_MOUSEMOVE, 0, inside) == 0);
+
+	POINT center = { rect.right / 2, rect.bottom / 2 }, corner = { 1, 1 };
+	ClientToScreen(window, &center);
+	ClientToScreen(window, &corner);
+	auto wheel = [&](POINT point, int delta) {
+		return SendMessageW(window, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), MAKELPARAM(point.x, point.y));
+	};
+	expect("only vertical wheel events over the panel are captured",
+		wheel(corner, 120) == GAME_MOUSE
+		&& SendMessageW(window, WM_MOUSEHWHEEL, MAKEWPARAM(0, 120), MAKELPARAM(center.x, center.y)) == GAME_MOUSE
+		&& wheel(center, 120) == 0 && wheel(center, 60) == 0 && wheel(center, -30) == 0);
+	CHECK(swap->Present(0, 0));
+	expect("the last registered panel alone receives 1.25 steps after changing order",
+		SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, outside) == 0
+		&& SendMessageW(window, WM_LBUTTONUP, 0, outside) == 0);
+	CHECK(swap->Present(0, 0));
+	expect("an idle frame clears the wheel output",
+		SendMessageW(window, WM_MBUTTONDOWN, MK_MBUTTON, outside) == 0
+		&& SendMessageW(window, WM_MBUTTONUP, 0, outside) == 0);
+	wheel(center, -120);
+	SendMessageW(window, WM_KILLFOCUS, 0, 0);
+	CHECK(swap->Present(0, 0));
+	expect("focus loss discards unclaimed wheel input",
+		SendMessageW(window, WM_MBUTTONDOWN, MK_MBUTTON, outside) == 0
+		&& SendMessageW(window, WM_MBUTTONUP, 0, outside) == 0);
+
+	POINT bottom_right = { rect.right - 1, rect.bottom - 1 };
+	ClientToScreen(window, &bottom_right);
+	wheel(bottom_right, 120);
+	CHECK(swap->Present(0, 0));
+	std::string settings = run_folder + "\\d3dx_user.ini";
+	ULONGLONG deadline = GetTickCount64() + 2000;
+	while (GetFileAttributesA(settings.c_str()) == INVALID_FILE_ATTRIBUTES && GetTickCount64() < deadline)
+		Sleep(5);
+	expect("a persistent wheel output triggers autosave",
+		GetPrivateProfileIntA("Constants", PERSIST_VARIABLE, 0, settings.c_str()) == 1);
 }
 
 static void write_mod_ini(const std::string &folder)
@@ -1162,7 +1583,24 @@ static void write_mod_ini(const std::string &folder)
 		printf("cannot write %s\\mod.ini\n", dir.c_str());
 		exit(1);
 	}
-	fprintf(f, "[Constants]\nglobal $test = 2\n");
+	if (mouse_test) {
+		fprintf(f, "[Constants]\nglobal $frames = 3\nglobal $x = 0.25\n"
+			"global $id = 0\nglobal $delta = 0\nglobal $first = 0\nglobal $second = 0\nglobal persist $preview = 0\n"
+			"[Present]\nif $frames > 0\nrun = CommandListPanel\nelse if $frames < 0\n"
+			"capture_mouse = MOVE, $x, $x, 0.5, 0.5\n"
+			"capture_mouse = WHEEL, 0.75, 0.75, 0.25, 0.25, $preview\n"
+			"$id = $frames == -1\nrun = CommandListWheel\n$first = $delta\n"
+			"$id = 1 - $id\nrun = CommandListWheel\n$second = $delta\n"
+			"if $first == 1.25 && $second == 0\ncapture_mouse = VK_LBUTTON, 0, 0, $x, $x\nendif\n"
+			"if $first == 0 && $second == 0\ncapture_mouse = VK_MBUTTON, 0, 0, $x, $x\nendif\n"
+			"endif\n$frames = $frames - 1\n"
+			"[CommandListWheel]\ncapture_mouse = WHEEL, $x, $x, 0.5, 0.5, $delta, $id\n"
+			"[CommandListPanel]\ncapture_mouse = VK_LBUTTON, $x, 0.25, 1 - 2 * $x, 0.5\n"
+			"capture_mouse = VK_MBUTTON, 0, 0, $x, $x\n");
+		fclose(f);
+		return;
+	}
+	fprintf(f, "[Constants]\nglobal $test = 2\nglobal persist $preview = 3\nglobal persist $other = 1\n");
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
 	fclose(f);
@@ -1171,7 +1609,7 @@ static void write_mod_ini(const std::string &folder)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		printf("channel.exe <run folder> [idle <seconds> | srgb]\n");
+		printf("channel.exe <run folder> [idle <seconds> | srgb | mouse]\n");
 		return 1;
 	}
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1182,6 +1620,7 @@ int main(int argc, char **argv)
 		run_folder.pop_back();
 	DWORD idle_ms = argc > 3 && !strcmp(argv[2], "idle") ? (DWORD)(atof(argv[3]) * 1000) : 0;
 	srgb_back_buffer = argc > 2 && !strcmp(argv[2], "srgb");
+	mouse_test = argc > 2 && !strcmp(argv[2], "mouse");
 	write_mod_ini(run_folder);
 	reload_delay_ms = GetPrivateProfileIntA("System", "config_initialization_delay", 0,
 			(run_folder + "\\d3dx.ini").c_str()) * 1000;
@@ -1243,7 +1682,11 @@ int main(int argc, char **argv)
 		blob->Release();
 	}
 
-	if (!idle_ms)
+	if (mouse_test) {
+		check_raw_mouse();
+		check_mouse_regions(window, swap, create);
+		client_done = true;
+	} else if (!idle_ms)
 		CloseHandle(CreateThread(NULL, 0, client, NULL, 0, NULL));
 	DWORD start = GetTickCount();
 	const float color[4] = { 0.1f, 0.2f, 0.3f, 1 };
@@ -1267,6 +1710,8 @@ int main(int argc, char **argv)
 			Sleep(1);
 			continue;
 		}
+		if (analysis_scene)
+			present_analysis_scene(swap, create, dev, ctx);
 		ctx->OMSetRenderTargets(1, &rtv, NULL);
 		ctx->ClearRenderTargetView(rtv, color);
 		if (InterlockedExchange(&hide_window_cursor, 0))

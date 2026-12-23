@@ -8,7 +8,8 @@
 #include "Dx12Device.h"
 #include "Dx12SwapChain.h"
 #include "FrameBoundary.h"
-#include "FrameDump.h"
+#include "RayTrace.h"
+#include "RasterCapture.h"
 #include "ShimObjects.h"
 #include "ShimPipeline.h"
 
@@ -24,18 +25,18 @@ public:
 	Dx12SwapChain *chain{};
 	bool usable() const override { return !chain->Resizing(); }
 	bool select_buffer(bool post) override;
-	bool resolution(UINT &width, UINT &height) const override;
-	uint64_t submitted_draws() override { return chain->mQueue->mDevice->mSubmittedDraws.load(std::memory_order_relaxed); }
+	bool resolution(UINT &width, UINT &height) override;
+	SubmittedDraws take_submitted_draws() override {
+		return chain->mQueue->mDevice->mSubmittedDraws.exchange({}, std::memory_order_relaxed);
+	}
 	ID3D11Resource *back_buffer() override;
 	bool buffer_usable(const ShimResource *resource) const override;
 	bool buffer_used() const override;
 	void submit(bool post) override;
 	void refresh_markers() override { Dx12HookLatencyMarkers(0); }
 	void prepare_pipelines() override { Dx12ShimMakeComputePipelinesAhead(); }
-	void capture_window() override { Dx12FrameDumpAdvanceCaptureWindow(); }
 	void frame_ended() override { Dx12DrawPathFrameEnded(); }
 	void frame_presented() override { Dx12ShimFramePresented(); }
-	void dump_presented() override { Dx12FrameDumpFramePresented(); }
 };
 static Dx12Presenter presenter;
 
@@ -98,6 +99,8 @@ static void restore_present_state()
 
 void Dx12Presenter::submit(bool post)
 {
+	if (!post)
+		Dx12RasterLog::Capture::Present(*this);
 	restore_present_state();
 	Dx12ShimSubmit();
 	Dx12LogDebugMessages();
@@ -166,9 +169,11 @@ void Dx12SwapChainBuffersReleased(Dx12SwapChain *swap_chain)
 {
 	Dx12ShimLock();
 	if (swap_chain == presenter.chain) {
+		Dx12RasterLog::Capture::Reset();
 		discard_back_buffers(swap_chain, false);
 		FramePresenterReleased(&presenter);
 		presenter.chain = nullptr;
+		presenter.window.hwnd = nullptr;
 	}
 	Dx12ShimUnlock();
 }
@@ -192,11 +197,12 @@ bool Dx12Presenter::select_buffer(bool post)
 	return true;
 }
 
-bool Dx12Presenter::resolution(UINT &width, UINT &height) const
+bool Dx12Presenter::resolution(UINT &width, UINT &height)
 {
 	DXGI_SWAP_CHAIN_DESC desc;
 	if (FAILED(chain->mOrig->GetDesc(&desc)))
 		return false;
+	window.hwnd = desc.OutputWindow;
 	width = desc.BufferDesc.Width;
 	height = desc.BufferDesc.Height;
 	return true;
@@ -255,6 +261,7 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 	if (!presenter.chain || presenter.chain == swap_chain) {
 		bool first = !presenter.chain;
 		presenter.chain = swap_chain;
+		Dx12ApplySkinDetections(swap_chain->mQueue->mDevice);
 		serial = FramePresentBegin(&presenter);
 		if (first && !serial)
 			presenter.chain = nullptr;

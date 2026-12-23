@@ -5,7 +5,7 @@
 // d3d11.dll without a game.
 //
 //   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
-//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
+//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer | --pool-no-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
 //               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal | --relay-signal] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--d3d11 N] [--reset-sets N]
@@ -57,6 +57,7 @@
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include "../common/window.h"
+#include "../common/wheel.h"
 #include "../common/isolate.h"
 #include "../common/lockstep.h"
 #include "../common/watchdog.h"
@@ -169,7 +170,8 @@ static std::vector<uint32_t> load(const char *name)
 static VkPhysicalDeviceMemoryProperties memory_properties;
 static VkDevice device;
 
-static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkDeviceMemory *memory)
+static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags wanted, VkDeviceMemory *memory,
+		const void *next = nullptr)
 {
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -179,6 +181,7 @@ static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemor
 
 	info.size = size;
 	info.usage = usage;
+	info.pNext = next;
 	CHECK(vk.CreateBuffer(device, &info, NULL, &buffer));
 	vk.GetBufferMemoryRequirements(device, buffer, &requirements);
 
@@ -228,6 +231,7 @@ int main(int argc, char **argv)
 	// Presents between those of the frames drawn, each with a submission
 	// that draws nothing, as frame generation makes them
 	int generated = 0;
+	bool wheel = false;
 	// --overlay: those presents are made by a thread of their own, as frame
 	// generation's pacer does, and their submissions draw 3 indices with the
 	// game's pipeline, as an overlay over every picture presented does
@@ -331,7 +335,7 @@ int main(int argc, char **argv)
 	// stream of bone indices are then (n * 7 + 3) & 255, which no shader makes anything of, for a
 	// hash of the region of the draw to be taken of (make_modular.py has it).
 	int vertex_offset = 0;
-	bool pool_transfer = false;
+	bool pool_transfer = false, pool_no_transfer = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -411,6 +415,8 @@ int main(int argc, char **argv)
 			bonetick = true;
 		else if (!strcmp(argv[i], "--pool-transfer"))
 			pool_transfer = true;
+		else if (!strcmp(argv[i], "--pool-no-transfer"))
+			pool_no_transfer = true;
 		else if (!strcmp(argv[i], "--reset-sets") && i + 1 < argc)
 			reset_sets = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--cbring") && i + 1 < argc)
@@ -513,6 +519,8 @@ int main(int argc, char **argv)
 			submits = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--markers"))
 			markers = true;
+		else if (!strcmp(argv[i], "--wheel"))
+			wheel = true;
 		else if (!strcmp(argv[i], "--rotate"))
 			rotate = true;
 		else if (!strcmp(argv[i], "--unsignalled-parts"))
@@ -588,6 +596,10 @@ int main(int argc, char **argv)
 	}
 	if (cbring < 0 || cbring > 32) {
 		printf("--cbring takes 0 to 32 places\n");
+		return 1;
+	}
+	if (pool_transfer && pool_no_transfer) {
+		printf("Use only one of --pool-transfer and --pool-no-transfer\n");
 		return 1;
 	}
 	if (submits < 1 || submits > 64) {
@@ -1284,10 +1296,13 @@ int main(int argc, char **argv)
 	// mapped: no copy for Vulkan to see, and the index buffer followed by
 	// the vertices after some padding
 	VkDeviceMemory pool_memory;
+	// A nonempty creation chain keeps the capture hook from adding TRANSFER_SRC.
+	// Zero handle types require no external memory.
+	VkExternalMemoryBufferCreateInfo local_memory = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	VkBuffer pool_buffer = make_buffer(bigpool ? 48 << 20 : 16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
 		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory);
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory, pool_no_transfer ? &local_memory : nullptr);
 	VkDeviceSize pool_ib = 256, pool_vb = 272;
 	void *pool_mapped;
 	// A white texture of two by two, so that a draw is the colour it was
@@ -2464,6 +2479,8 @@ int main(int argc, char **argv)
 				return 1;
 			}
 		}
+		if (wheel && frames >= 10 && !check_wheel(window, frames - 9))
+			return 1;
 		pacer_job = [&]() {
 			for (int n = 0; n < generated; n++) {
 				CHECK(vk.AcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired, VK_NULL_HANDLE, &image));

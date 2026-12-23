@@ -4,7 +4,9 @@
 #include <wrl/client.h>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <climits>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,6 +21,7 @@
 #include "ResourceHash.h"
 #include "HackerInputLayout.h"
 #include "VideoTexture.h"
+#include "WindowInput.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -120,6 +123,12 @@ struct PixelSlotMap {
 	bool operator==(const PixelSlotMap &) const = default;
 };
 
+struct PresentInput {
+	const PresentWindow &window;
+	WheelDeltas &wheel;
+	std::vector<MouseRegion> regions;
+};
+
 class CommandListState {
 public:
 	const PixelSlotMap *pixel_slots = nullptr;
@@ -147,7 +156,7 @@ public:
 	// the command of pass_top it is in began: what comes after them in the
 	// lists it runs may count on what they bind or write
 	unsigned boundary_skips = 0;
-	bool present = false;
+	PresentInput *present = nullptr;
 	bool aborted;
 
 	bool scissor_valid;
@@ -179,7 +188,6 @@ public:
 
 	// Resources resolved by a property read or a filter index comparison during a run,
 	// in storage ResolvedResourceScope owns for the length of that run.
-	// Emptied by anything that binds, which is what stops a resolve outliving what it read.
 	ResolvedResource *resolved_resources;
 	unsigned resolved_count;
 	unsigned resolved_capacity;
@@ -497,14 +505,13 @@ struct InitialTexturesSnapshot
 	// Non-null means that the slot is eligible for matching.
 	std::array<ID3D11ShaderResourceView*, SLOT_COUNT> initial_textures{};
 
-	// Hamming distance accepted for each slot during this draw.
-	std::array<uint8_t, SLOT_COUNT> hamming_distance{};
-
-	// What the filters of this draw compare, looked up once per slot: the
-	// format first, the dHash only once a filter's format lets it count.
-	enum class SlotDhash : uint8_t { UNKNOWN, FORMAT_ONLY, NONE, PENDING, KNOWN };
-	std::array<SlotDhash, SLOT_COUNT> dhash_state{};
-	std::array<uint64_t, SLOT_COUNT> dhash{};
+	struct Match {
+		unsigned distance = UINT_MAX;
+		bool fingerprint = false;
+	};
+	std::array<Match, SLOT_COUNT> accepted{};
+	using Queries = std::array<TextureHashQuery, SLOT_COUNT>;
+	std::unique_ptr<Queries> dhashes, fingerprints;
 	std::array<DXGI_FORMAT, SLOT_COUNT> srv_format{};
 
 	bool active = false;
@@ -513,11 +520,6 @@ struct InitialTexturesSnapshot
 
 	UINT first_srv_slot = 0;
 	UINT last_srv_slot = 0;
-
-	InitialTexturesSnapshot()
-	{
-		hamming_distance.fill(65);
-	}
 
 	~InitialTexturesSnapshot();
 	void Clear();
@@ -886,6 +888,8 @@ public:
 	uint64_t match_dhash = 0;
 	DXGI_FORMAT match_format = DXGI_FORMAT_UNKNOWN;
 	float match_confidence = 0.75f;
+	std::optional<TextureFingerprint> match_fingerprint;
+	int match_distance = 0;
 
 	ResourceFilter* ResolveFilter();
 	bool SetSource(ResourceFilter* source);
@@ -1273,6 +1277,8 @@ public:
 	size_t RingIndex(float id) const;
 	size_t GetElementIndex(float id, bool use_ring_index, bool is_assignment);
 	CustomResource* GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
+	CustomResource* GetLocalResource(float id, bool use_ring_index, bool is_assignment);
+	uint32_t GetSlotKey(size_t slot) const;
 	CommandListVariable* GetVariable(float id, bool template_lookup, bool use_ring_index, bool is_assignment);
 	size_t GetPoolSize();
 	unsigned GetLastUpdateFrame(float id, bool use_ring_index);
@@ -1362,9 +1368,13 @@ struct CustomResourceSavedState {
 };
 typedef std::vector<CustomResourceSavedState> CustomResourceUndoLog;
 extern CustomResourceUndoLog *custom_resource_undo_log;
-// While set as well, the custom resources assigned by commands that only the
-// presentation pass runs, like variable_keep_log
-extern std::vector<CustomResource*> *custom_resource_keep_log;
+struct PresentationResource {
+	CustomResource *resource;
+	uint32_t pool_key;
+
+	CustomResource *Resolve() const;
+};
+extern std::vector<PresentationResource> *custom_resource_keep_log;
 void SaveCustomResourceForUndo(CustomResource *custom_resource);
 CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource);
 void RestoreCustomResource(const CustomResourceSavedState &state);
@@ -1477,7 +1487,8 @@ enum class ResourceCopyTargetEvaluationMode : uint32_t {
 	RESOURCE_UINT             = 0b00000000000000001000000000000000,
 	RESOURCE_HAMMING_DISTANCE = 0b00000000000000010000000000000000,
 	RESOURCE_FLOAT            = 0b00000000000000100000000000000000,
-	RESOURCE_MASK             = 0b00000000000000111111111111111111,
+	RESOURCE_FINGERPRINT_DISTANCE = 1u << 30,
+	RESOURCE_MASK             = 0b01000000000000111111111111111111,
 
 	// POOL
 	POOL_IDENTITY             = 0b00000000000001000000000000000000,
@@ -1516,6 +1527,7 @@ static EnumName_t<const wchar_t*, ResourceCopyTargetEvaluationMode> ResourceCopy
 	{L"ResourceHeight", ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT},
 	{L"ResourceArray", ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY},
 	{L"ResourceMips", ResourceCopyTargetEvaluationMode::RESOURCE_MIPS},
+	{L"ResourceFingerprintDistance", ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE},
 	{L"ResourceHammingDistance", ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE},
 	{L"ResourceBindFlags", ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS},
 	{L"ResourceUint", ResourceCopyTargetEvaluationMode::RESOURCE_UINT},
@@ -1932,7 +1944,7 @@ public:
 	float GetResourceExtent(CommandListState* state);
 	float GetResourceArray(CommandListState* state);
 	float GetResourceMips(CommandListState* state);
-	float GetResourceHammingDistance(CommandListState* state);
+	float GetResourceTextureDistance(CommandListState* state);
 	D3D11_BIND_FLAG GetResourceBindFlags(CommandListState *state);
 	float GetPoolElementLastFrame(CommandListState* state);
 
@@ -2163,10 +2175,13 @@ public:
 
 	ResourceCopyOperation();
 	~ResourceCopyOperation();
+	CustomResource *StaticFileReference() const;
 
-	void CopyResourceToResource(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
-	void CopyResourceToPool(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
-	void CopyResolvedSource(CommandListState *state, const ResourceCopyInfo &info, DeferredBinding *deferred = nullptr);
+	bool CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
+	void CopyResourceToPool(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
+	// Copies a resolved source to the destination,
+	// then releases what the caller got from GetResource():
+	void CopyResolvedSource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
 
 	void run(CommandListState*) override;
 	bool optimise(HackerDevice *device) override;
@@ -2181,7 +2196,7 @@ public:
 
 private:
 	// src_info by value: each destination refines its own copy of it.
-	void CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred);
+	bool CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred);
 
 	// The stages of CopyResourceToTarget(), in the order it runs them:
 	bool PrepareDestination(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, ResourceCopyCache* cache);
@@ -2189,7 +2204,7 @@ private:
 	void LogBindFlags(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyCache& cache, const ResourceCopyInfo& src_info);
 	bool CopyToCachedResource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
 	void ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
-	void BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
+	bool BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
 	void SetOrDeferResource(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& binding, DeferredBinding *deferred);
 	bool TryBindReference(CommandListState *state, DeferredBinding *deferred);
 	ResourceCopyTargetType ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const;
@@ -2362,8 +2377,6 @@ class SlotFilterOperation : public ResourceCopyOperation
 {
 public:
 	static constexpr UINT SLOT_COUNT = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
-
-	void ReplaceBestMatchingTextures(CommandListState* state, const ResourceCopyInfo& source_info, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance);
 
 	void OverrideMatchingTextures(CommandListState* state);
 
@@ -2733,7 +2746,6 @@ struct ExpressionStep {
 
 // Holds the resolves made during one command list run,
 // so that every property read and every texture filter comparison of one resource shares a single resolve of it.
-// Anything that binds clears them all: see SetResource().
 class ResolvedResourceScope {
 public:
 	explicit ResolvedResourceScope(CommandListState *state);
@@ -2913,7 +2925,7 @@ public:
 	void RunMatches(CommandListState *state, TextureOverrideMatches &matches, ResourceCopyTarget *checked = NULL);
 	// Checks every slot or pool element of a range target in turn:
 	void RunRange(CommandListState *state);
-	// Fills in what this command matched earlier in the draw call, if
+	// Fills in what this slot matched earlier in the draw call, if
 	// HackerContext still remembers. False if it has to be looked up:
 	bool RecallMatches(CommandListState *state, TextureOverrideMatches *matches);
 };
@@ -2941,6 +2953,7 @@ public:
 		uint8_t fetch;
 		uint8_t refetch_first;
 		uint8_t refetch_count;
+		bool repeated;
 	};
 	// Slots read by all fetches of a batch together. Also bounds the number
 	// of fetches, which run() relies on to track them in a bitmask:
@@ -3130,6 +3143,9 @@ void RunCommandListInScope(HackerDevice *mHackerDevice,
 		CommandList *command_list, DrawCallInfo *call_info,
 		bool post, const CommandListFrame *frame = nullptr,
 		CommandListPass pass = CommandListPass::NORMAL);
+void RunPresentCommandList(HackerDevice *device, HackerContext *context,
+		const PresentWindow &window, WheelDeltas wheel, const CommandListFrame *frame = nullptr,
+		CommandListPass pass = CommandListPass::NORMAL);
 void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,
@@ -3141,6 +3157,9 @@ bool CommandListIsFrameStateOnly(CommandList *list, const CommandListCommand **f
 // The local variables of the list and of the command lists and custom shaders
 // it calls into, which live in those lists rather than command_list_globals
 void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals);
+void CommandListSkinSection(CommandList *enabled, const std::wstring &ini_namespace, PaletteDeclaration &range);
+bool CommandListPaletteRange(CommandList *list, const PaletteDeclaration::Inputs &inputs,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files);
 
 // An assignment that changes nothing while what it assigns to has the value
 // already
@@ -3157,25 +3176,31 @@ struct CommandListCheckedAssignment {
 	bool operator==(const CommandListCheckedAssignment &other) const
 	{
 		return var == other.var && param_idx == other.param_idx && param_component == other.param_component
-			&& expression == other.expression && val == other.val;
+			&& expression == other.expression && std::bit_cast<uint32_t>(val) == std::bit_cast<uint32_t>(other.val);
 	}
 };
 
 // The slots a command list may run checktextureoverride on, see
 // CommandListOnlyChecksTextureOverrides():
 struct CommandListCheckedSlots {
+	// Each expression has two bits (true, false). A slot keeps only the bits
+	// common to all paths that check it, including calls from other lists.
+	using Conditions = uint16_t;
+	CommandListExpression *conditions[sizeof(Conditions) * CHAR_BIT / 2];
+	unsigned condition_count;
+	Conditions path;
+	Conditions vb_conditions[32], ib_conditions;
 	UINT vbs;
 	bool ib;
+	struct Register {
+		wchar_t shader_type;
+		Conditions conditions;
+		unsigned slot;
+	};
 	unsigned cb_count;
-	struct {
-		wchar_t shader_type;
-		unsigned slot;
-	} cbs[8];
+	Register cbs[8];
 	unsigned texture_count;
-	struct {
-		wchar_t shader_type;
-		unsigned slot;
-	} textures[16];
+	Register textures[16];
 	// Besides the checks the list may assign these, so it only does
 	// nothing while they would change nothing
 	unsigned assignment_count;

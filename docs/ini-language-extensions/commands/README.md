@@ -26,6 +26,60 @@ It also resets per-slot best-match distances, allowing subsequent [textures filt
 
 It is generally recommended to restore the initial textures after the draw call that uses the replacements.
 
+## `capture_mouse`
+
+Use `capture_mouse` in `[Present]` or a command list it runs to reserve a rectangular area for a mod menu. Button, movement and vertical wheel regions are independent. The command does not require a Desktop connection.
+
+```ini
+[Present]
+if $menu_open && cursor_showing
+    capture_mouse = VK_LBUTTON, $x, $y, $width, $height
+    run = CustomShaderMenu
+endif
+```
+
+The four expressions after the input name give the left edge, top edge, width and height in the normalized client coordinates used by `cursor_x` and `cursor_y`. The origin is the upper left. Both dimensions must be positive. Use `0, 0, 1, 1` for the whole client area. Each execution registers a region for the displayed frame. Run the command only while drawing the menu.
+
+### Buttons and movement
+
+`VK_LBUTTON`, `VK_RBUTTON`, `VK_MBUTTON`, `VK_XBUTTON1` and `VK_XBUTTON2` capture individual buttons. The game window does not receive a press that starts inside the region or its release. A press outside stays with the game. Crossing the boundary or closing the menu during a drag does not change who receives the release. Existing `[Key]` bindings continue to read the button.
+
+`MOVE` blocks movement inside the region while the mod can still read cursor coordinates. During a drag, the position of the first press determines whether movement is blocked until the last button is released. To block clicks as well, register the buttons separately.
+
+### Vertical wheel
+
+```ini
+[Constants]
+global $menu_open = 1
+global $wheel = 0
+global $offset = 0
+
+[Present]
+if $menu_open
+    capture_mouse = MOVE, 0, 0, 1, 1
+    capture_mouse = WHEEL, 0.6, 0.2, 0.3, 0.5, $wheel
+    $offset = $offset - $wheel
+endif
+```
+
+`WHEEL` captures vertical scrolling over the region. If regions overlap, only the last matching wheel region registered for that window receives the input. Register a popup after the list underneath it. The wheel position is taken at the event, independently of drag ownership.
+
+The next game frame writes the accumulated steps into the specified writable variable. One notch up is `1`, one notch down is `-1` and partial notches retain their fractional value. A command that runs without input writes `0`. Read the result after the command in the same branch. A skipped command leaves the variable unchanged. Additional presents of a generated frame do not advance the total.
+
+When a shared command list draws several panels, pass a stable numeric ID as the last argument and use the output before the next call.
+
+```ini
+capture_mouse = WHEEL, $x, $y, $width, $height, $wheel, $panel_id
+```
+
+The ID is local to that command. Use a distinct integer from −16777216 through 16777216 for each panel, independent of its position or drawing order. Use a constant or a variable available at the game frame boundary. Expressions that require the current shader or render target dimensions are rejected. Omitting the ID is distinct from passing zero. An invalid numeric ID registers no region and returns zero. If the same command runs twice with the same ID in one pass, the first call receives the accumulated steps and the second receives zero.
+
+### Input delivery
+
+The DLL filters window messages and foreground raw mouse input. It counts vertical wheel steps from ordinary messages, or from raw input when the mouse is registered with `RIDEV_NOLEGACY`. Horizontal scrolling passes through.
+
+Raw packets cannot be filtered in parts. A captured click or release also blocks movement in the same packet, even outside a `MOVE` region. If the game needs a button or wheel event, it receives the entire packet. Games that recenter the cursor, poll devices directly or read input through another window may still respond.
+
 ## `store`
 
 Reads a 32-bit floating-point value from a GPU resource and stores it in an INI runtime variable or a [pool variable](../pools/variables.md).

@@ -268,6 +268,9 @@ bool ShimContext::IsOutput(const ShimView *input)
 {
 	unsigned long slot;
 
+	if (!mState->targets_set && !(mState->cs_uav_mask | mState->om_uav_mask))
+		return false;
+
 	for (auto *rtv : mState->rtvs)
 		if (rtv && ShimViewsOverlap(input, ShimViewOf(rtv), UINT_MAX))
 			return true;
@@ -950,11 +953,11 @@ static bool covers_texture(const ShimView *view)
 		&& view->range.mips == resource->desc.MipLevels && view->range.slices == resource->desc.DepthOrArraySize;
 }
 
-static bool dispatch_mod(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z)
+bool ShimContext::DispatchOnList(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z,
+		const ShimView *overwrite)
 {
 	const auto *shader = ShimShaderOf(state->stages[DX12_STAGE_CS].shader);
-	const ShimView *overwrite = nullptr;
-	if (shader && std::has_single_bit(shader->uav_used)) {
+	if (!overwrite && shader && std::has_single_bit(shader->uav_used)) {
 		const auto *view = ShimViewOf(state->cs_uavs[std::countr_zero(shader->uav_used)]);
 		if (view && view->incomplete() && ShimPlaneCount(view->resource) == 1
 		    && ShimOverwritesTexture2D(*shader, *view, x, y, z))
@@ -1021,7 +1024,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 			}
 		}
 		auto *game_list = Dx12ScopeShaderList(*mState, DX12_STAGE_CS);
-		prepared = dispatch_mod(mState, game_list, x, y, z);
+		prepared = DispatchOnList(mState, game_list, x, y, z);
 		if (!prepared)
 			Dx12ScopeFailedUavs(mState->cs_uavs, shader->uav_used, game_list != nullptr);
 		for (UINT mask = cbs; mask; mask &= mask - 1)
@@ -1033,7 +1036,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 		}
 		Dx12ScopeDispatched(prepared);
 	} else {
-		prepared = dispatch_mod(mState, nullptr, x, y, z);
+		prepared = DispatchOnList(mState, nullptr, x, y, z);
 		if (!prepared) {
 			// A mod that computes something once, a texture put together of
 			// layers or a mesh with its shape keys, has no other try

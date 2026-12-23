@@ -87,6 +87,7 @@ struct Dx12BufferWrite {
 	// Of the ranges the write last put in place, and whether with hashes
 	UINT64 version;
 	bool placed_hashed;
+	bool sample;
 };
 
 // The writes of a list. What the ranges of all resources have is as of the
@@ -125,9 +126,9 @@ struct Dx12BufferUpload {
 // For the command list proxy, before it forwards the call. Adds what it
 // records to the list's writes.
 void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src,
-		UINT64 src_offset, UINT64 bytes);
+		UINT64 src_offset, UINT64 bytes, bool sample);
 // Likewise for CopyResource, which does nothing unless both are buffers
-void Dx12CopyBuffer(Dx12ListBufferWrites *writes, ID3D12Resource *dst, ID3D12Resource *src);
+void Dx12CopyBuffer(Dx12ListBufferWrites *writes, ID3D12Resource *dst, ID3D12Resource *src, bool sample);
 // For the queue proxy, for each list it executes, in order, every time, with
 // the order Dx12QueueExecutes gave the execution. Adds the uploads whose hash
 // is left to a GPU copy to deferred, and the QueryPerformanceCounter ticks
@@ -144,7 +145,9 @@ void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_has
 // For a list reset or released without having been executed
 void Dx12AbandonBufferWrites(Dx12ListBufferWrites *writes);
 
-bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash *hash);
+bool Dx12UploadedWord(ID3D12Resource *resource, UINT64 offset, ID3D12CommandQueue *consumer, UINT64 order, UINT *word);
+bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash *hash,
+	ID3D12CommandQueue *consumer = nullptr);
 // The same for a draw recorded to a list with these writes, or NULL. *own is
 // set if the list's copies decided it, which then holds for the list alone.
 bool Dx12FindListBufferHash(const Dx12ListBufferWrites *writes, ID3D12Resource *resource, UINT64 offset, Dx12BufferHash *hash, bool *own);
@@ -156,11 +159,10 @@ void Dx12DescribeBufferRange(ID3D12Resource *resource, UINT64 offset, char *text
 // For remembering what Dx12FindBufferHash said about a range: a number that
 // has changed if anything was written to these bytes of the resource, or
 // forgotten about them, since. It may change without that as well. Taken
-// before asking, or what was written in between goes unnoticed. False if the
-// range is too large to be told apart from the rest of its resource.
-bool Dx12BufferHashStamp(ID3D12Resource *resource, UINT64 offset, UINT64 bytes, UINT64 *stamp);
+// before asking, or what was written in between goes unnoticed.
+UINT64 Dx12BufferHashStamp(ID3D12Resource *resource, UINT64 offset, UINT64 bytes);
 // The counters that stamp is the sum of, like Dx12FindBufferStampCounters:
-// how many of them, 0 where there is no stamp or they are more than max
+// how many of them, 0 if they are more than max
 UINT Dx12BufferHashStampCounters(ID3D12Resource *resource, UINT64 offset, UINT64 bytes, const volatile LONG64 **counters, UINT max);
 void Dx12ForgetBufferHashes(ID3D12Resource *resource);
 

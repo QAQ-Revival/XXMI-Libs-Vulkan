@@ -66,6 +66,7 @@
 #include "util.h"
 #include "globals.h"
 #include "Hunting.h"
+#include "desktop/Analysis.h"
 #include "Override.h"
 #include "IniHandler.h"
 #include "CommandList.h"
@@ -206,6 +207,9 @@ bool HackerSwapChain::RefuseD3D12Interface(REFIID riid, void **ppvObject)
 HackerSwapChain::HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDevice, HackerContext *pContext)
 {
 	mOrigSwapChain1 = pSwapChain;
+	DXGI_SWAP_CHAIN_DESC desc;
+	if (SUCCEEDED(pSwapChain->GetDesc(&desc)))
+		mPresentWindow.hwnd = desc.OutputWindow;
 
 	mHackerDevice = pDevice;
 	mHackerContext = pContext;
@@ -291,11 +295,11 @@ void HackerSwapChain::RunFrameActions()
 	// a pre-present command list. We have a separate post-present command
 	// list after the present call in case we need to restore state or
 	// affect something at the start of the frame.
-	RunCommandList(mHackerDevice, mHackerContext, &G->present_command_list, NULL, false);
+	RunPresentCommandList(mHackerDevice, mHackerContext, mPresentWindow, mPresentWindow.take_wheel());
 	PublishActivityChannel();
 	VideoFrameEnd(mHackerContext->GetPassThroughOrigContext1());
 
-	if (G->analyse_frame) {
+	if (G->analyse_frame && !DesktopAnalysis::Recording()) {
 		// We don't allow hold to be changed mid-frame due to potential
 		// for filename conflicts, so use def_analyse_options:
 		if (G->def_analyse_options & FrameAnalysisOptions::HOLD) {
@@ -495,6 +499,7 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 	{
 		if (desktop_channel_enabled)
 			DesktopChannelSwapChainReleased(this);
+		mPresentWindow.clear();
 		if (mHackerDevice) {
 			if (mHackerDevice->GetHackerSwapChain() == this) {
 				LogInfo("  Clearing mHackerDevice->mHackerSwapChain\n");

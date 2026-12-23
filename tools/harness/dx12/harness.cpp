@@ -24,6 +24,7 @@
 //   dump=file.bmp  the last frame as a picture and its checksum
 //   draw-from=K    only the meshes from index K on are drawn, for a scene of
 //                  a few draws a frame
+//   draw-from-after-warmup=K  change the first mesh to K after warmup
 //   capture=N,...  report pictures at these zero-based frames without BMP files
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
 //   sync=N      signal the test runner before frame N and wait for input
@@ -75,6 +76,9 @@
 //   move, evict    with test: see move_test and evict_test below
 //   lowmip         with test: see lowmip_test below
 //   decay          the meshes' buffers left to D3D12's state decay, see decay below
+//   ib-views       cycle the visible index buffer length without changing the drawn indices
+//   vb-views       bind copies of the same positions at different offsets up to the same buffer end
+//   padded-vb      test with four extra bytes after mesh A's indexed vertices
 //   scene=file     the parts of real mods (cpu/dx12.sh); appear=N: a mod at a time
 //                  for N frames, CYCLES=N in the environment repeats them,
 //                  STEADY profiles the steady frames in place of the first ones
@@ -103,6 +107,7 @@
 #include <limits.h>
 #include "../common/crc.h"
 #include "../common/window.h"
+#include "../common/wheel.h"
 #include "../common/isolate.h"
 #include "../common/lockstep.h"
 #include "../common/watchdog.h"
@@ -166,7 +171,7 @@ struct LatencyMarkerParams {
 };
 static_assert(sizeof(LatencyMarkerParams) == 88, "NV_LATENCY_MARKER_PARAMS_V1");
 static std::atomic<UINT> contend_rounds;
-static bool test;
+static bool test, padded_vb;
 // move (with test): the positions of mesh A are moved by copies between
 // buffers of the GPU, as an engine compacting its pools does: at frame 500 to
 // pool 1 +65792, at 600 to pool 2 +256, at 700 pool 2 whole to pool 3 by
@@ -251,7 +256,8 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // first, and with match_lower_mip_textures those with the second.
 static bool lowmip_test, bc5_fixture, bc7_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
 static bool split_fixture, placed_fixture, alias_fixture;
-static bool clamp_fixture, streamed_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
+static bool clamp_fixture, streamed_fixture, other_mip_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
+static bool animated_rt;
 static ID3D12Heap *fixture_heap;
 static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
 // decay: the vertex and index buffers of the meshes are left in COPY_DEST
@@ -259,6 +265,8 @@ static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
 // COMMON once its list is executed: the draws promote them from there, and
 // the buffers written again later go from COMMON
 static bool decay;
+static constexpr UINT VIEW_COUNT = 8, VIEW_SPACING = 1024;
+static bool ib_views, vb_views;
 static BYTE test_vb[VERTICES * 12], test_other_vb[VERTICES * 12];
 static UINT test_texels[TEXTURE_SIZE * TEXTURE_SIZE];
 static const UINT RING_VBS = 30;
@@ -1444,7 +1452,7 @@ static void create_scene(UINT mesh_count)
 {
 	const UINT64 vb_bytes[3] = { VERTICES * 12, VERTICES * 8, VERTICES * 16 };
 	const UINT strides[3] = { 12, 8, 16 };
-	const UINT64 ib_bytes = INDICES * 2;
+	const UINT64 ib_bytes = (INDICES + (ib_views ? VIEW_COUNT - 1 : 0)) * sizeof(UINT16);
 	const UINT64 per_mesh = 1024;
 	// lowmip: TEST_LOWMIP_FULL is the size of five of the others
 	UINT64 upload_bytes = mesh_count * per_mesh + (UINT64)(TEXTURES + 4) * TEXTURE_SIZE * TEXTURE_SIZE * 4 + 65536 + (root_uav ? WIDTH * HEIGHT * 4 : 0);
@@ -1496,13 +1504,22 @@ static void create_scene(UINT mesh_count)
 			for (v = 0; v < 6; v++)
 				indices[j * 6 + v] = (UINT16)(j * 4 + quad[v]);
 		}
+		if (ib_views)
+			std::fill_n(indices + INDICES, VIEW_COUNT - 1, UINT16(0));
 
 		for (j = 0; j < 3; j++) {
-			mesh->vb[j] = create_buffer(vb_bytes[j], D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
-			list->CopyBufferRegion(mesh->vb[j], 0, upload, offset, vb_bytes[j]);
+			const bool repeated = vb_views && j == 0;
+			// Include one float from the adjacent UV data in the upload, outside the index reach.
+			const UINT64 bytes = vb_bytes[j] + (padded_vb && i == TEST_A && j == 0 ? sizeof(float) : 0);
+			mesh->vb[j] = create_buffer(repeated ? VIEW_COUNT * VIEW_SPACING : bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+			if (repeated) {
+				for (UINT n = 0; n < VIEW_COUNT; n++)
+					list->CopyBufferRegion(mesh->vb[j], VIEW_SPACING / 2 + n * VIEW_SPACING, upload, offset, vb_bytes[j]);
+			} else
+				list->CopyBufferRegion(mesh->vb[j], 0, upload, offset, bytes);
 			if (!decay)
 				transition(list, mesh->vb[j], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-			mesh->views[j] = { mesh->vb[j]->GetGPUVirtualAddress(), (UINT)vb_bytes[j], strides[j] };
+			mesh->views[j] = { mesh->vb[j]->GetGPUVirtualAddress(), (UINT)bytes, strides[j] };
 			offset += vb_bytes[j];
 		}
 		mesh->ib = create_buffer(ib_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1621,8 +1638,9 @@ static void create_scene(UINT mesh_count)
 			view.Format = desc.Format;
 			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			view.Texture2D.MostDetailedMip = partial_fixture || streamed_fixture || clamp_fixture ? 0 : 1;
-			view.Texture2D.MipLevels = streamed_fixture || clamp_fixture ? 2 : 1;
+			const bool full_view = streamed_fixture || clamp_fixture || other_mip_fixture;
+			view.Texture2D.MostDetailedMip = partial_fixture || full_view ? 0 : 1;
+			view.Texture2D.MipLevels = full_view ? 2 : 1;
 			view.Texture2D.ResourceMinLODClamp = clamp_fixture ? 1.0f : 0.0f;
 			device->CreateShaderResourceView(textures[i], &view, cpu);
 			cpu.ptr += view_size;
@@ -1642,7 +1660,9 @@ static void create_scene(UINT mesh_count)
 		if (i == TEST_TEXTURE_B && (rt_fixture || uav_fixture))
 			desc.Flags = rt_fixture ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 		desc.DepthOrArraySize = 1;
-		desc.MipLevels = mip + 1;
+		// A multi-mip resource exercises the presentation-time capture path.
+		const bool animated = animated_rt && i == TEST_TEXTURE_B;
+		desc.MipLevels = animated ? 2 : mip + 1;
 		desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 		desc.SampleDesc.Count = 1;
 		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
@@ -1674,7 +1694,7 @@ static void create_scene(UINT mesh_count)
 		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		view.Texture2D.MostDetailedMip = mip;
 		view.Texture2D.MipLevels = 1;
-		device->CreateShaderResourceView(textures[i], mip ? &view : nullptr, cpu);
+		device->CreateShaderResourceView(textures[i], mip || animated ? &view : nullptr, cpu);
 		cpu.ptr += view_size;
 	}
 
@@ -1867,9 +1887,11 @@ static void report_appearances()
 int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
+	UINT draw_from_after_warmup = UINT_MAX;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	UINT sync_frame = UINT_MAX;
 	bool cycle_pipelines = false;
+	bool wheel = false;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
@@ -1898,7 +1920,9 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-streamed")) { bc5_fixture = streamed_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-other-mip")) { bc5_fixture = other_mip_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-rt")) { rt_fixture = true; continue; }
+		if (!strcmp(argv[a], "animated-rt")) { rt_fixture = animated_rt = true; continue; }
 		if (!strcmp(argv[a], "dhash-uav")) { uav_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-uav-mip")) { uav_fixture = uav_mip_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-between-draws")) { bc5_fixture = between_draws_fixture = true; continue; }
@@ -1913,6 +1937,26 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "pipelines=", 10)) {
 			pipelines.resize(max(1, atoi(argv[a] + 10)));
 			cycle_pipelines = true;
+			continue;
+		}
+		if (!strncmp(argv[a], "draw-from-after-warmup=", 23)) {
+			draw_from_after_warmup = atoi(argv[a] + 23);
+			continue;
+		}
+		if (!strcmp(argv[a], "wheel=1")) {
+			wheel = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "ib-views")) {
+			ib_views = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "vb-views")) {
+			vb_views = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "padded-vb")) {
+			test = padded_vb = true;
 			continue;
 		}
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
@@ -2111,6 +2155,10 @@ int main(int argc, char **argv)
 	}
 	if (scene_queue_mode && side_test) {
 		printf("queue2=1 and side cannot be combined\n");
+		return 1;
+	}
+	if ((ib_views || vb_views) && (test || move_test || !scene_parts.empty())) {
+		printf("ib-views and vb-views require the default mesh buffers\n");
 		return 1;
 	}
 
@@ -2412,6 +2460,8 @@ int main(int argc, char **argv)
 	const UINT first_list_passes = interleave ? (passes + 1) / 2 : 1;
 	QueryPerformanceCounter(&previous_end);
 	for (f = 0; f < frame_count; f++) {
+		if (f == warmup && draw_from_after_warmup != UINT_MAX)
+			draw_from = draw_from_after_warmup;
 		if (f + 1 == frame_count && previous_end.QuadPart - start.QuadPart < freq.QuadPart * min_ms / 1000)
 			frame_count++;
 		if (f >= warmup && lockstep.on()) {
@@ -2618,9 +2668,12 @@ int main(int argc, char **argv)
 		};
 		if (refresh_fixture && f == 100)
 			write_bc5_mip(lists[0], 0);
-		if (rt_fixture && f == 100) {
+		if (other_mip_fixture)
+			for (auto *list : lists)
+				write_bc5_mip(list, f % 2);
+		if (rt_fixture && (animated_rt || f == 100)) {
 			auto *texture = textures[TEST_TEXTURE_B];
-			const float red[] = {1, 0, 0, 1};
+			const float red[] = {animated_rt ? float(f % 2) : 1.f, 0, 0, 1};
 			transition(lists[0], texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
 			lists[0]->ClearRenderTargetView({rtv.ptr + (BACK_BUFFERS + 1) * rtv_size}, red, 0, nullptr);
 			transition(lists[0], texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -3043,7 +3096,11 @@ int main(int argc, char **argv)
 				// out from the upload buffer of the frame. Not a scene
 				// part's with slot=vb0: its positions carry the hash.
 				bool hashed_vb0 = scene_on_vb0 && m < scene_parts.size();
-				if (m % 17 == 3 && DYNAMIC_UPLOADS && !hashed_vb0) {
+				if (vb_views) {
+					const UINT start = VIEW_SPACING / 2 + (f % VIEW_COUNT) * VIEW_SPACING;
+					views[0].BufferLocation += start;
+					views[0].SizeInBytes = VIEW_COUNT * VIEW_SPACING - start;
+				} else if (m % 17 == 3 && DYNAMIC_UPLOADS && !hashed_vb0) {
 					views[0].BufferLocation = dynamic_buffers[(m / 17) % DYNAMIC_UPLOADS]->GetGPUVirtualAddress();
 				} else if (m % 12 == 5 && m / 12 < RING_VBS && !hashed_vb0) {
 					at = ring_alloc(frame, VERTICES * 12, &data);
@@ -3109,7 +3166,10 @@ int main(int argc, char **argv)
 				}
 
 				state->IASetVertexBuffers(0, 3, views);
-				state->IASetIndexBuffer(&mesh->index_view);
+				auto indices = mesh->index_view;
+				if (ib_views)
+					indices.SizeInBytes = (INDICES + f % VIEW_COUNT) * sizeof(UINT16);
+				state->IASetIndexBuffer(&indices);
 				state->SetGraphicsRootConstantBufferView(0, frame->ring->GetGPUVirtualAddress() + at);
 				if (!unset_srv_table)
 					state->SetGraphicsRootDescriptorTable(1, table);
@@ -3264,6 +3324,8 @@ int main(int argc, char **argv)
 			}
 		}
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		if (wheel && f >= GENERATED_FROM && !check_wheel(hwnd, f - GENERATED_FROM + 1))
+			return 1;
 		if (interleave)
 			deferred_generated = f >= GENERATED_FROM ? generated_presents : 0;
 		else

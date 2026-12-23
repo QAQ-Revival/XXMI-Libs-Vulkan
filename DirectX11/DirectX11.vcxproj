@@ -33,9 +33,19 @@
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
+    <ClCompile Include="WindowInput.cpp" />
     <ClCompile Include="cursor.cpp" />
     <ClCompile Include="VideoTexture.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
+    <ClCompile Include="TextureFingerprint.cpp" />
+    <ClInclude Include="TextureFingerprint.h" />
+    <FxCompile Include="Fingerprint.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)FingerprintDx11.h</HeaderFileOutput>
+      <VariableName>fingerprint_dx11</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
     <ClCompile Include="DHash64Gpu.cpp">
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
@@ -54,6 +64,7 @@
     <ClCompile Include="WaitTiming.cpp" />
     <ClCompile Include="D3D11GpuTiming.cpp" />
     <ClCompile Include="desktop\Channel.cpp" />
+    <ClCompile Include="desktop\Analysis.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
     <ClCompile Include="dx12\Dx12Hooks.cpp" />
@@ -67,6 +78,58 @@
     <ClCompile Include="dx12\Dx12PipelineLibrary.cpp" />
     <ClCompile Include="dx12\FrameDump.cpp" />
     <ClCompile Include="dx12\HashDump.cpp" />
+    <ClCompile Include="dx12\RayTrace.cpp" />
+    <ClCompile Include="dx12\RasterDiagnostics.cpp" />
+    <ClCompile Include="dx12\RasterCapture.cpp" />
+    <ClCompile Include="dx12\RayMesh.cpp" />
+    <ClCompile Include="dx12\RayGeometry.cpp" />
+    <ClCompile Include="dx12\RayScene.cpp">
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <FxCompile Include="dx12\RayGeometryCopy.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayGeometryCopyShader.h</HeaderFileOutput>
+      <VariableName>ray_geometry_copy_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RayIndexBounds.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayIndexBoundsShader.h</HeaderFileOutput>
+      <VariableName>ray_index_bounds_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RaySkin.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RaySkinShader.h</HeaderFileOutput>
+      <VariableName>ray_skin_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RayTables.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayTablesShader.h</HeaderFileOutput>
+      <VariableName>ray_tables_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RayDispatch.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayDispatchShader.h</HeaderFileOutput>
+      <VariableName>ray_dispatch_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <None Include="dx12\RayMaterial.hlsl" />
+    <None Include="dx12\RaySurface.hlsli" />
+    <FxCompile Include="dx12\RayInstance.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayInstanceShader.h</HeaderFileOutput>
+      <VariableName>ray_instance_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
     <ClCompile Include="dx12\PipelineRegistry.cpp" />
     <ClCompile Include="dx12\ResourceTracker.cpp" />
     <ClCompile Include="dx12\TextureHash.cpp" />
@@ -90,6 +153,7 @@
     <ClCompile Include="dx12\DeviceRemoved.cpp" />
     <ClCompile Include="dx12\MergeCheck.cpp" />
     <ClCompile Include="dx12\DrawPath.cpp" />
+    <ClCompile Include="dx12\SkinMeshTracker.cpp" />
     <ClCompile Include="dx12\Dxc.cpp" />
     <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
@@ -125,6 +189,7 @@
     <ClCompile Include="vk\VkPipelineCache.cpp" />
     <ClCompile Include="vk\VkHooks.cpp" />
     <ClCompile Include="FrameAnalysis.cpp" />
+    <ClCompile Include="FrameCapture.cpp" />
     <ClCompile Include="HackerContext.cpp" />
     <ClCompile Include="HackerDevice.cpp" />
     <ClCompile Include="HackerDXGI.cpp" />
@@ -163,6 +228,8 @@
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
+    <ClInclude Include="WindowInput.h" />
+    <ClInclude Include="MouseCapture.h" />
     <ClInclude Include="cursor.h" />
     <ClInclude Include="VideoTexture.h" />
     <ClInclude Include="D3D11Wrapper.h" />
@@ -174,12 +241,20 @@
     <ClInclude Include="dx12\Dx12PipelineLibrary.h" />
     <ClInclude Include="dx12\FrameDump.h" />
     <ClInclude Include="dx12\HashDump.h" />
+    <ClInclude Include="dx12\RayTrace.h" />
+    <ClInclude Include="dx12\RasterDiagnostics.h" />
+    <ClInclude Include="dx12\RasterCapture.h" />
+    <ClInclude Include="dx12\IndexBuffer.h" />
+    <ClInclude Include="dx12\RayMesh.h" />
+    <ClInclude Include="dx12\RayScene.h" />
     <ClInclude Include="dx12\PipelineRegistry.h" />
     <ClInclude Include="dx12\ResourceTracker.h" />
     <ClInclude Include="dx12\TextureHash.h" />
     <ClInclude Include="dx12\UploadHashReadback.h" />
     <ClInclude Include="dx12\ReadbackRing.h" />
     <ClInclude Include="desktop\Channel.h" />
+    <ClInclude Include="desktop\Analysis.h" />
+    <ClInclude Include="desktop\Profile.h" />
     <ClInclude Include="desktop\DesktopOverlay.h" />
     <ClInclude Include="desktop\Protocol.h" />
     <ClInclude Include="dx12\Dx12Hooks.h" />
@@ -192,6 +267,7 @@
     <ClInclude Include="dx12\DeviceRemoved.h" />
     <ClInclude Include="dx12\MergeCheck.h" />
     <ClInclude Include="dx12\DrawPath.h" />
+    <ClInclude Include="dx12\SkinMeshTracker.h" />
     <ClInclude Include="dx12\Dxc.h" />
     <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />
@@ -227,6 +303,7 @@
     <ClInclude Include="vk\VkObjectLifetime.h" />
     <ClInclude Include="vk\VkScope.h" />
     <ClInclude Include="FrameAnalysis.h" />
+    <ClInclude Include="FrameCapture.h" />
     <ClInclude Include="Globals.h" />
     <ClInclude Include="HackerContext.h" />
     <ClInclude Include="HackerDevice.h" />
@@ -484,11 +561,16 @@
   </ItemDefinitionGroup>
   <Import Project="..\tools\msbuild\Cxx23.props" />
   <Import Project="..\tools\msbuild\SafetyHook.targets" />
-  <Target Name="CompileTextureDHashSpirv" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)vk\DHash64.spv;$(ProjectDir)..\tools\build-dhash-spirv.py" Outputs="$(IntDir)DHash64Spv.h">
+  <Target Name="CompileTextureDHashSpirv" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)vk\DHash64.spv;$(ProjectDir)Fingerprint.hlsl;$(ProjectDir)vk\Fingerprint.spv;$(ProjectDir)..\tools\build-dhash-spirv.py" Outputs="$(IntDir)DHash64Spv.h">
     <Exec Command="python &quot;$(ProjectDir)..\tools\build-dhash-spirv.py&quot; &quot;$(IntDir)DHash64Spv.h&quot;" />
   </Target>
-  <Target Name="CompileTextureDHashDxil" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl" Outputs="$(IntDir)DHash64Dx12.h">
+  <Target Name="CompileTextureDHashDxil" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl;$(ProjectDir)Fingerprint.hlsl" Outputs="$(IntDir)DHash64Dx12.h;$(IntDir)FingerprintDx12.h">
     <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_0 -E main -D DHASH_DX12 -Fh &quot;$(IntDir)DHash64Dx12.h&quot; -Vn dhash_dx12 &quot;$(ProjectDir)DHash64.hlsl&quot;" />
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_0 -E main -D DHASH_DX12 -Fh &quot;$(IntDir)FingerprintDx12.h&quot; -Vn fingerprint_dx12 &quot;$(ProjectDir)Fingerprint.hlsl&quot;" />
+  </Target>
+  <Target Name="CompileRayMaterial" BeforeTargets="ClCompile" Inputs="$(ProjectDir)dx12\RayMaterial.hlsl;$(ProjectDir)dx12\RaySurface.hlsli" Outputs="$(IntDir)RayMaterialShader.h;$(IntDir)RayMaterialUintShader.h">
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_5 -Gis -Fh &quot;$(IntDir)RayMaterialShader.h&quot; -Vn ray_material_shader &quot;$(ProjectDir)dx12\RayMaterial.hlsl&quot;" />
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_5 -Gis -D UINT_MAP -Fh &quot;$(IntDir)RayMaterialUintShader.h&quot; -Vn ray_material_uint_shader &quot;$(ProjectDir)dx12\RayMaterial.hlsl&quot;" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="RestoreVcpkgDependencies"
@@ -497,7 +579,7 @@
     <Message Importance="High" Text="Checking pinned vcpkg dependencies..." />
     <Exec Command="powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\restore-deps.ps1&quot;"
           WorkingDirectory="$(SolutionDir)"
-          EchoOff="false" />
+          IgnoreStandardErrorWarningFormat="true" />
   </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

@@ -602,6 +602,7 @@ struct Globals
 	int texture_hash_version;
 	int dhash_mip_size = 0;
 	bool dhash_allow_rehash = false;
+	bool analyse_fingerprints = false;
 	// Which mips of each Texture2D hold uploaded data, for picking the mip
 	// a dhash is computed from: needed by ps-t[Filter] lines, by
 	// ->HammingDistance and by the dhash written in frame analysis logs.
@@ -738,6 +739,9 @@ struct Globals
 
 	ShaderOverrideMap mShaderOverrideMap;
 	TextureOverrideMap mTextureOverrideMap;
+	std::unordered_map<const TextureOverride*, PaletteDeclaration> dx12_palette_ranges;
+	std::shared_ptr<struct PaletteMeshCache> dx12_palette_meshes;
+	std::unordered_map<UINT, PaletteDeclaration::Registration> dx12_skin_registrations;
 	Dx12InferredSkinCandidates dx12_inferred_skin_candidates;
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 	std::array<std::vector<const FuzzyMatchResourceDesc *>, D3D11_RESOURCE_DIMENSION_TEXTURE3D + 1> fuzzy_texture_overrides_by_dimension;

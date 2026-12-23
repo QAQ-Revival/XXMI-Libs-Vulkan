@@ -8,7 +8,6 @@
 #include "DeviceRemoved.h"
 #include "DrawPath.h"
 #include "FrameBoundary.h"
-#include "PresentTimeline.h"
 #include "ShimContext.h"
 #include "ShimDevice.h"
 #include "ShimObjects.h"
@@ -20,6 +19,7 @@
 #include "../HackerContext.h"
 #include "../HackerDevice.h"
 #include "../Hunting.h"
+#include "../FrameCapture.h"
 #include "../IniHandler.h"
 #include "../input.h"
 #include "../Override.h"
@@ -64,6 +64,8 @@ bool Dx12ShimPresentBufferUsable(const ShimResource *resource)
 
 void FramePresenterResized()
 {
+	if (presenting)
+		presenting->window.clear();
 	resolution_known = false;
 	pending_present = 0;
 	invalidate_replay();
@@ -118,6 +120,7 @@ static VariableWriteLog frame_writes;
 static PoolUndoLog frame_pools;
 static std::vector<DirectX::XMFLOAT4> params_seen;
 static CommandListFrame pre_frame, post_frame;
+static WheelDeltas frame_wheel;
 static bool present_seen_valid;
 // Post of this present is still to go to frame_writes
 static bool frame_writes_open;
@@ -168,8 +171,8 @@ static CommandListFrame command_list_frame()
 // What [Present] reads of the game's frame, taken at its boundary: the values
 // of all variables and of the local variables of [Present], the ini params,
 // and the slots of pools and what custom resources refer to as they were
-// before the boundary pass first changed them. Pools and custom resources
-// that only the presentation pass changes are as they are.
+// before the boundary pass first changed them. For repeats this includes
+// pools first accessed while presenting the original picture.
 struct BoundarySnapshot {
 	uint64_t number = 0;
 	unsigned generation = 0;
@@ -181,6 +184,7 @@ struct BoundarySnapshot {
 	// The variables the input of the boundary wrote, between [Present] and
 	// its post commands, in the order of their addresses
 	std::vector<float*> input_written;
+	WheelDeltas wheel;
 	bool presented = false;
 	bool left_buffers = false;
 	// The commands the boundary pass left for the presentation pass
@@ -295,7 +299,7 @@ static bool frame_input_actions(HackerDevice *device)
 {
 	bool new_event;
 
-	presenting->capture_window();
+	FrameCapture::Advance();
 
 	if (G->hunting == HUNTING_MODE_ENABLED)
 		UpdateHuntingBufferSelection(device);
@@ -359,6 +363,7 @@ static void take_snapshot()
 	ReleaseCustomResourceStates(snapshot.resources);
 	part_over(3);
 	snapshot.pre = command_list_frame();
+	snapshot.wheel = presenting->window.take_wheel();
 	snapshot.number = boundary_stamp.number;
 	snapshot.generation = config_generation;
 	snapshot.presented = false;
@@ -447,7 +452,7 @@ static void boundary_pass(uint64_t ticks)
 		stop_noting_writes();
 		return;
 	}
-	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] at the frame boundary");
+	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PASS, L"[Present] at the frame boundary");
 	Dx12PerfScope perf(DX12_PERF_BOUNDARY);
 	// For the lines of a game that stops presenting: which part it is in
 	Dx12ShimDoing doing("noting the variables at a frame boundary");
@@ -474,8 +479,8 @@ static void boundary_pass(uint64_t ticks)
 		custom_resource_undo_log = &snapshot.resources;
 		doing.Now("running [Present] at a frame boundary");
 		command_list_trace_run = "the boundary pass";
-		RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
-			&snapshot.pre, CommandListPass::BOUNDARY);
+		RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
+			snapshot.wheel, &snapshot.pre, CommandListPass::BOUNDARY);
 		command_list_trace_run = NULL;
 		part_over(DX12_PERF_BOUNDARY_PRESENT);
 		PublishActivityChannel();
@@ -570,10 +575,11 @@ static void run_present_list_for_frame()
 	pool_undo_epoch++;
 	params_seen = G->iniParams;
 	pre_frame = command_list_frame();
+	frame_wheel = presenting->window.take_wheel();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
 	command_list_trace_run = "[Present] at a present, with no frame boundary known";
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false, nullptr, pending_pass);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, frame_wheel, nullptr, pending_pass);
 	command_list_trace_run = NULL;
 	PublishActivityChannel();
 	variable_write_log = NULL;
@@ -602,7 +608,7 @@ static void repeat_present_list()
 	static VariableWriteLog repeat_writes;
 	static PoolUndoLog pool_states;
 	static std::vector<DirectX::XMFLOAT4> params_kept;
-	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] of the game's frame run again");
+	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PASS, L"[Present] of the game's frame run again");
 
 	InterlockedIncrement64(&dx12_stats.present_reruns);
 
@@ -637,7 +643,7 @@ static void repeat_present_list()
 	// What it sets free of resources, such as references, is kept.
 	command_list_trace_run = "[Present] run again for a picture frame generation added, with no frame boundary known";
 	command_list_trace_undone = true;
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false, &pre);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, frame_wheel, &pre);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, &post);
 	command_list_trace_run = NULL;
@@ -669,7 +675,7 @@ static void presentation_pass(bool picture)
 	static PoolUndoLog pools;
 	static CustomResourceUndoLog resources, resources_kept;
 	static std::vector<float*> keep;
-	static std::vector<CustomResource*> keep_resources;
+	static std::vector<PresentationResource> keep_resources;
 	static std::vector<std::pair<float*, float>> kept;
 	static std::vector<DirectX::XMFLOAT4> params_kept;
 
@@ -687,7 +693,7 @@ static void presentation_pass(bool picture)
 		skip_present_list();
 		return;
 	}
-	Profiling::Spike::Scope spike(Profiling::Spike::COMMAND_LIST, L"[Present] for the picture presented");
+	Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PASS, L"[Present] for the picture presented");
 
 	const bool first = !snapshot.presented;
 	if (!first)
@@ -754,6 +760,7 @@ static void presentation_pass(bool picture)
 		RestoreCustomResource(resource);
 	}
 	command_list_trace_step = NULL;
+	const size_t restored_pools = pools.size(), restored_resources = resources.size();
 	params_kept = G->iniParams;
 	set_params(snapshot.params);
 
@@ -770,8 +777,8 @@ static void presentation_pass(bool picture)
 	command_list_trace_run = !picture ? "the presentation pass without a picture, for a frame none was presented of"
 		: first ? "the presentation pass, the first picture of the frame" : "the presentation pass, a later picture of the frame";
 	command_list_trace_undone = true;
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false,
-		&pre, CommandListPass::PRESENTATION);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
+		snapshot.wheel, &pre, CommandListPass::PRESENTATION);
 	const size_t kept_before_input = keep.size();
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
@@ -797,8 +804,14 @@ static void presentation_pass(bool picture)
 		}
 		kept.emplace_back(keep[i], *keep[i]);
 	}
-	for (CustomResource *resource : keep_resources)
-		resources_kept.push_back(SaveCustomResourceState(resource));
+	for (const auto &target : keep_resources) {
+		// Even evicted keys must advance the FIFO in order. Their slots
+		// already contain another binding, which belongs to a later write.
+		if (target.pool_key != UINT32_MAX && target.resource->pool->GetSlotKey(target.resource->pool_index) != target.pool_key)
+			resources_kept.emplace_back();
+		else
+			resources_kept.push_back(SaveCustomResourceState(target.resource));
+	}
 	command_list_trace_step = "as before [Present] ran for the picture, now that it has";
 	for (auto write = writes.rbegin(); write != writes.rend(); ++write) {
 		TraceVariableSet(write->first, write->second);
@@ -808,6 +821,16 @@ static void presentation_pass(bool picture)
 		pool->first->RestoreState(pool->second);
 	for (auto resource = resources.rbegin(); resource != resources.rend(); ++resource)
 		RestoreCustomResource(*resource);
+	if (first && !left_buffers) {
+		// A repeat must see the keys and bindings from before this picture
+		// evicted them, even for pools the boundary pass never accessed.
+		for (size_t i = restored_pools; i < pools.size(); ++i)
+			snapshot.pools.push_back(std::move(pools[i]));
+		for (size_t i = restored_resources; i < resources.size(); ++i) {
+			if (resources[i].custom_resource->pool_index >= 0)
+				snapshot.resources.push_back(std::exchange(resources[i], CustomResourceSavedState{}));
+		}
+	}
 	ReleaseCustomResourceStates(resources);
 	set_params(params_kept);
 	command_list_trace_step = "as a command that only the pictures run left it in [Present] for the first picture of the frame, which is kept";
@@ -815,8 +838,14 @@ static void presentation_pass(bool picture)
 		TraceVariableSet(variable.first, variable.second);
 		*variable.first = variable.second;
 	}
-	for (auto &resource : resources_kept)
-		RestoreCustomResource(resource);
+	for (size_t i = 0; i < resources_kept.size(); ++i) {
+		CustomResource *destination = keep_resources[i].Resolve();
+		auto &state = resources_kept[i];
+		if (state.custom_resource) {
+			state.custom_resource = destination;
+			RestoreCustomResource(state);
+		}
+	}
 	ReleaseCustomResourceStates(resources_kept);
 	command_list_trace_step = NULL;
 
@@ -894,11 +923,6 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 
 	if (new_event)
 		G->huntTime = time(NULL);
-	if (difftime(time(NULL), G->huntTime) > 60) {
-		EnterCriticalSectionPretty(&G->mCriticalSection);
-		TimeoutHuntingBuffers();
-		LeaveCriticalSection(&G->mCriticalSection);
-	}
 }
 
 uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
@@ -919,8 +943,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 		const bool by_submission = !ShimNative() && VkModsFramesBySubmission(ticks);
 		const RenderFrameStamp boundary = external_boundary(ticks);
 		const bool external = boundary.number != 0;
-		const uint64_t draws = swap_chain->submitted_draws();
-		const PresentFrame frame = timeline.Classify(ticks, draws, boundary);
+		const PresentFrame frame = timeline.Classify(ticks, swap_chain->take_submitted_draws(), GetCurrentThreadId(), boundary);
 		const bool new_frame = frame != PresentFrame::Repeat;
 		// The presentation pass runs post together with [Present]
 		pending_post = new_frame && !external;
@@ -940,6 +963,8 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 			presenting->prepare_pipelines();
 			frame_actions(by_submission, external, ticks);
 		}
+		if (dx12_mods_disabled)
+			presenting->window.clear();
 		if (!state_only && external) {
 			presentation_pass(true);
 		} else if (!state_only && !new_frame && !dx12_mods_disabled && present_seen_valid && params_seen.size() == G->iniParams.size()) {
@@ -952,6 +977,12 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 		Profiling::Spike::sample_mod_state();
 		if (desktop_channel_enabled)
 			DesktopChannelFrame(dx12_shim->hacker_device, NULL, (ShimNative() || vk_mods_active) ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
+		if (new_frame && G->hunting == HUNTING_MODE_ENABLED && difftime(time(NULL), G->huntTime) > 60) {
+			CriticalSectionGuard(&G->mCriticalSection);
+			TimeoutHuntingBuffers();
+		}
+		if (!state_only)
+			FrameCapture::BeforeOverlay();
 		if (!state_only && !G->suppress_overlay)
 			Dx12DrawOverlay();
 		G->suppress_overlay = false;
@@ -961,7 +992,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 			presenting->frame_ended();
 		swap_chain->submit(false);
 		if (new_frame)
-			presenting->dump_presented();
+			FrameCapture::Presented();
 		swap_chain->phase_buffer = UINT_MAX;
 	}
 	const uint64_t serial = active ? pending_present : 0;

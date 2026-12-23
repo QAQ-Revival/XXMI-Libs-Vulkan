@@ -1047,29 +1047,15 @@ void HackerContext::RestoreInputLayout()
 	mInputLayoutOverridden = false;
 }
 
-HRESULT HackerContext::ComputeDHash(ID3D11Texture2D* texture, UINT mipLevel, DXGI_FORMAT srvFormat, uint64_t& outHash)
+HRESULT HackerContext::ComputeTextureHashes(std::span<DHash64Gpu::Job> jobs)
 {
-	if (!mDHasher.IsInitialized()) {
-		// The hash is read back synchronously, which a deferred context
-		// cannot do, and the shim's game textures have no data to sample
-		if (mDHashUnavailable || IsDx12ShimContext() || mOrigContext1->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
-			mDHashUnavailable = true;
-			return E_NOTIMPL;
-		}
-
-		HRESULT hr = mDHasher.Initialize(mOrigDevice1);
-		if (FAILED(hr)) {
-			mDHashUnavailable = true;
-			LogOverlayW(LOG_WARNING, L"Failed to initialize DHash64Gpu: 0x%08X\n", hr);
-			return hr;
-		}
-	}
-
+	if (mOrigContext1->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+		return E_NOTIMPL;
 	ForgetGameBindings();
-	return mDHasher.ComputeHash(GetPassThroughOrigContext1(), texture, mipLevel, srvFormat, outHash);
+	return mDHasher.Compute(GetPassThroughOrigContext1(), jobs);
 }
 
-void HackerContext::BeforeDraw(DrawContext &data)
+void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::DRAW_PRE);
 
@@ -1102,7 +1088,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 	if (G->hunting == HUNTING_MODE_ENABLED)
 	{
 		// Register currently set index and vertex buffers for browsing in Shader Hunting Mode overlay.
-		if (G->track_region_hashes) 
+		if (G->track_region_hashes && !IsDx12ShimContext())
 		{
 			// Register Index Buffer hash.
 			if (G->mSelectedIndexBuffer != 0 && G->mSelectedIndexBuffer != UINT32_MAX || G->mSelectedIndexBufferPos == INT_MAX) {
@@ -1222,7 +1208,8 @@ void HackerContext::BeforeDraw(DrawContext &data)
 					if (mCurrentIndexBuffer)
 						G->mSelectedPixelShader_IndexBuffer.insert(mCurrentIndexBuffer);
 				}
-				if (G->marking_mode == MarkingMode::SKIP)
+				data.marking = G->marking_mode;
+				if (data.marking == MarkingMode::SKIP)
 				{
 					data.call_info.skip = true;
 
@@ -1233,7 +1220,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 					// use a second skip flag specifically for hunting:
 					data.call_info.hunting_skip = true;
 				}
-				else if (G->marking_mode == MarkingMode::PINK)
+				else if (data.marking == MarkingMode::PINK && !IsDx12ShimContext())
 				{
 					if (G->mPinkingShader)
 						data.oldPixelShader = SwitchPSShader(G->mPinkingShader);
@@ -1243,7 +1230,7 @@ void HackerContext::BeforeDraw(DrawContext &data)
 		LeaveCriticalSection(&G->mCriticalSection);
 	}
 
-	if (!G->fix_enabled)
+	if (!G->fix_enabled || hunting_only || (data.marking == MarkingMode::ORIGINAL && IsDx12ShimContext()))
 		goto out_profile;
 
 	DeferredShaderReplacementBeforeDraw();
@@ -2021,17 +2008,8 @@ void HackerContext::TrackAndDivertUnmap(ID3D11Resource *pResource, UINT Subresou
 		}
 	}
 
-	// A writable mapping has now completed.
-	// Treat it as an upload to this subresource.
 	if (map_info->tracks_texture_subresource && map_info->mapped_writable)
-	{
-		const bool discard = map_info->map_type == D3D11_MAP_WRITE_DISCARD;
-
-		// Map doesn't tell us which pixels/bytes were written.
-		const bool full_subresource = true;
-
-		UpdateTextureSubresourceState(pResource, map_info->subresource, full_subresource, discard);
-	}
+		TrackTextureUpload(pResource, map_info->subresource, nullptr, map_info->map_type == D3D11_MAP_WRITE_DISCARD);
 
 	// Remove only this mapped subresource.
 	mMappedResources[i] = mMappedResources.back();
@@ -2300,6 +2278,7 @@ STDMETHODIMP_(void) HackerContext::SOSetTargets(THIS_
 
 bool HackerContext::BeforeDispatch(DispatchContext *context)
 {
+	Profiling::Spike::Scope dispatch_timing(Profiling::Spike::DISPATCH_PRE);
 	dispatch_number++;
 
 	if (mShaderResourceViewCacheCount && mShaderResourceViewCacheFrame != G->frame_no)
@@ -2683,9 +2662,8 @@ STDMETHODIMP_(void) HackerContext::UpdateSubresource(THIS_
 	 mOrigContext1->UpdateSubresource(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch,
 		SrcDepthPitch);
 
-	 // Handle full subresource upload.
-	 if (writes)
-		 UpdateTextureSubresourceState(pDstResource, DstSubresource, pDstBox == nullptr, false);
+	if (writes)
+		TrackTextureUpload(pDstResource, DstSubresource, pDstBox, false);
 
 	// We only update the destination resource hash when the entire
 	// subresource 0 is updated and pDstBox is NULL. We could check if the
@@ -2718,7 +2696,7 @@ STDMETHODIMP_(void) HackerContext::ClearUnorderedAccessViewUint(THIS_
 {
 	RunViewCommandList(mHackerDevice, this, &G->clear_uav_uint_command_list, pUnorderedAccessView, false);
 	mOrigContext1->ClearUnorderedAccessViewUint(pUnorderedAccessView, Values);
-	InvalidateViewBuffer(pUnorderedAccessView);
+	InvalidateViewWrite(pUnorderedAccessView);
 	RunViewCommandList(mHackerDevice, this, &G->post_clear_uav_uint_command_list, pUnorderedAccessView, true);
 }
 
@@ -2730,7 +2708,7 @@ STDMETHODIMP_(void) HackerContext::ClearUnorderedAccessViewFloat(THIS_
 {
 	RunViewCommandList(mHackerDevice, this, &G->clear_uav_float_command_list, pUnorderedAccessView, false);
 	mOrigContext1->ClearUnorderedAccessViewFloat(pUnorderedAccessView, Values);
-	InvalidateViewBuffer(pUnorderedAccessView);
+	InvalidateViewWrite(pUnorderedAccessView);
 	RunViewCommandList(mHackerDevice, this, &G->post_clear_uav_float_command_list, pUnorderedAccessView, true);
 }
 
@@ -2793,10 +2771,11 @@ STDMETHODIMP_(void) HackerContext::ResolveSubresource(THIS_
 }
 
 namespace {
-constexpr GUID deferred_buffer_writes_guid = {0x3c68b8ba, 0x137a, 0x489d, {0xa7,0x0e,0xb3,0x48,0x2c,0xe5,0x03,0x77}};
+constexpr GUID deferred_writes_guid = {0x3c68b8ba, 0x137a, 0x489d, {0xa7,0x0e,0xb3,0x48,0x2c,0xe5,0x03,0x77}};
 
-struct DeferredBufferWrites : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
-	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> resources;
+struct DeferredWrites : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> buffers;
+	std::vector<DeferredTextureWrite> textures;
 };
 }
 
@@ -2812,7 +2791,7 @@ void HackerContext::RecordCommandListBufferWrite(ID3D11Resource *resource)
 	resource->GetType(&type);
 	if (type != D3D11_RESOURCE_DIMENSION_BUFFER)
 		return;
-	if (mDeferredBufferWriteSet.insert(resource).second)
+	if (mDeferredWriteSet.insert(resource).second)
 		mDeferredBufferWrites.emplace_back(resource);
 }
 
@@ -2822,9 +2801,9 @@ ResourceHandleInfo *HackerContext::GetDeferredBufferData(ID3D11Resource *resourc
 	return found != mDeferredBufferData.end() && found->second.valid ? found->second.info.get() : nullptr;
 }
 
-bool HackerContext::DeferredBufferWritten(ID3D11Resource *resource) const
+bool HackerContext::DeferredResourceWritten(ID3D11Resource *resource) const
 {
-	return mUntrackedDeferredWrites || mDeferredBufferWriteSet.count(resource);
+	return mUntrackedDeferredWrites || mDeferredWriteSet.contains(resource);
 }
 
 void HackerContext::InvalidateBufferWrite(ID3D11Resource *resource)
@@ -2843,11 +2822,11 @@ void HackerContext::InvalidateBufferWrite(ID3D11Resource *resource)
 
 void HackerContext::ApplyCommandListWrites(ID3D11CommandList *list)
 {
-	if (!list || G->cache_resource_data == DataCacheBindFlags::INVALID)
+	if (!list || (G->cache_resource_data == DataCacheBindFlags::INVALID && !G->track_texture_subresources))
 		return;
 	Microsoft::WRL::ComPtr<IUnknown> data;
 	UINT size = sizeof(IUnknown*);
-	if (FAILED(list->GetPrivateData(deferred_buffer_writes_guid, &size, data.GetAddressOf())) || !data) {
+	if (FAILED(list->GetPrivateData(deferred_writes_guid, &size, data.GetAddressOf())) || !data) {
 		if (mImmediateContext)
 			InvalidateUntrackedCommandList();
 		else {
@@ -2856,8 +2835,11 @@ void HackerContext::ApplyCommandListWrites(ID3D11CommandList *list)
 		}
 		return;
 	}
-	for (const auto &resource : static_cast<DeferredBufferWrites*>(data.Get())->resources)
-		InvalidateBufferWrite(resource.Get());
+	const auto &writes = *static_cast<DeferredWrites*>(data.Get());
+	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
+		for (const auto &resource : writes.buffers)
+			InvalidateBufferWrite(resource.Get());
+	ApplyTextureWrites(writes.textures);
 }
 
 STDMETHODIMP_(void) HackerContext::ExecuteCommandList(THIS_
@@ -3613,15 +3595,18 @@ STDMETHODIMP HackerContext::FinishCommandList(THIS_
 	mDeferredBufferData.clear();
 
 	if (SUCCEEDED(ret)) {
-		if (ppCommandList && *ppCommandList && !mUntrackedDeferredWrites && G->cache_resource_data != DataCacheBindFlags::INVALID) {
-			auto writes = Microsoft::WRL::Make<DeferredBufferWrites>();
+		if (ppCommandList && *ppCommandList && !mUntrackedDeferredWrites &&
+			(G->cache_resource_data != DataCacheBindFlags::INVALID || G->track_texture_subresources)) {
+			auto writes = Microsoft::WRL::Make<DeferredWrites>();
 			if (writes) {
-				writes->resources.swap(mDeferredBufferWrites);
-				(*ppCommandList)->SetPrivateDataInterface(deferred_buffer_writes_guid, writes.Get());
+				writes->buffers.swap(mDeferredBufferWrites);
+				writes->textures.swap(mDeferredTextureWrites);
+				(*ppCommandList)->SetPrivateDataInterface(deferred_writes_guid, writes.Get());
 			}
 		}
 		mDeferredBufferWrites.clear();
-		mDeferredBufferWriteSet.clear();
+		mDeferredTextureWrites.clear();
+		mDeferredWriteSet.clear();
 		mUntrackedDeferredWrites = false;
 	}
 	if (SUCCEEDED(ret) && !RestoreDeferredContextState) {
@@ -4182,7 +4167,7 @@ void STDMETHODCALLTYPE HackerContext::UpdateSubresource1(
 		return;
 
 	const bool discard = (CopyFlags & D3D11_COPY_DISCARD) != 0;
-	UpdateTextureSubresourceState(pDstResource, DstSubresource, pDstBox == nullptr, discard);
+	TrackTextureUpload(pDstResource, DstSubresource, pDstBox, discard);
 	if (G->track_texture_updates == 1 && DstSubresource == 0 && !pDstBox)
 		UpdateResourceHashFromCPU(pDstResource, pSrcData, SrcRowPitch, SrcDepthPitch, true);
 }
@@ -4196,15 +4181,20 @@ void STDMETHODCALLTYPE HackerContext::DiscardResource(
 		InvalidateBufferWrite(pResource);
 
 	mOrigContext1->DiscardResource(pResource);
+	DiscardTexture(pResource);
 }
 
-void HackerContext::InvalidateViewBuffer(ID3D11View *view)
+void HackerContext::InvalidateViewWrite(ID3D11View *view, bool discard)
 {
-	if (view && G->cache_resource_data != DataCacheBindFlags::INVALID) {
-		Microsoft::WRL::ComPtr<ID3D11Resource> resource;
-		view->GetResource(resource.GetAddressOf());
+	if (!view || (G->cache_resource_data == DataCacheBindFlags::INVALID && !(discard && G->track_texture_subresources)))
+		return;
+
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	view->GetResource(&resource);
+	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
 		InvalidateBufferWrite(resource.Get());
-	}
+	if (discard && G->track_texture_subresources)
+		DiscardTextureView(resource.Get(), view);
 }
 
 void STDMETHODCALLTYPE HackerContext::DiscardView(
@@ -4212,7 +4202,7 @@ void STDMETHODCALLTYPE HackerContext::DiscardView(
 	_In_  ID3D11View *pResourceView)
 {
 	mOrigContext1->DiscardView(pResourceView);
-	InvalidateViewBuffer(pResourceView);
+	InvalidateViewWrite(pResourceView, true);
 }
 
 
@@ -4560,7 +4550,7 @@ void STDMETHODCALLTYPE HackerContext::ClearView(
 	// compatibility with engines that might use this if the feature level
 	// is high enough, and the others if it is not.
 	mOrigContext1->ClearView(pView, Color, pRect, NumRects);
-	InvalidateViewBuffer(pView);
+	InvalidateViewWrite(pView);
 }
 
 
@@ -4572,5 +4562,5 @@ void STDMETHODCALLTYPE HackerContext::DiscardView1(
 	UINT NumRects)
 {
 	mOrigContext1->DiscardView1(pResourceView, pRects, NumRects);
-	InvalidateViewBuffer(pResourceView);
+	InvalidateViewWrite(pResourceView, true);
 }

@@ -5,6 +5,8 @@
 
 #include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
+#include "FrameCapture.h"
+#include "desktop/Analysis.h"
 #include "Globals.h"
 #include "input.h"
 
@@ -46,8 +48,16 @@ FrameAnalysisContext::FrameAnalysisContext(ID3D11Device1 *pDevice, ID3D11DeviceC
 
 FrameAnalysisContext::~FrameAnalysisContext()
 {
-	if (frame_analysis_log)
-		fclose(frame_analysis_log);
+	CloseAnalysisLog();
+}
+
+bool FrameAnalysisContext::CloseAnalysisLog()
+{
+	auto file = std::exchange(frame_analysis_log, nullptr);
+	if (!file)
+		return false;
+	bool ok = !ferror(file);
+	return fclose(file) == 0 && ok;
 }
 
 void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
@@ -57,10 +67,8 @@ void FrameAnalysisContext::vFrameAnalysisLog(const char *fmt, va_list ap)
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebug(fmt, ap);
 
-	if (!G->analyse_frame) {
-		if (frame_analysis_log)
-			fclose(frame_analysis_log);
-		frame_analysis_log = NULL;
+	if (!G->analyse_frame || !DesktopAnalysis::IncludesContext(this)) {
+		CloseAnalysisLog();
 		return;
 	}
 
@@ -110,10 +118,8 @@ void FrameAnalysisContext::vFrameAnalysisLogW(const wchar_t* fmt, va_list ap)
 	LogDebugNoNL("FrameAnalysisContext(%s@%p)::", type_name(this), this);
 	vLogDebugW(fmt, ap);
 
-	if (!G->analyse_frame) {
-		if (frame_analysis_log)
-			fclose(frame_analysis_log);
-		frame_analysis_log = NULL;
+	if (!G->analyse_frame || !DesktopAnalysis::IncludesContext(this)) {
+		CloseAnalysisLog();
 		return;
 	}
 
@@ -187,6 +193,7 @@ void FrameAnalysisContext::FrameAnalysisLogW(const wchar_t* fmt, ...)
 } while (0)
 
 #define FALogErr(fmt, ...) { \
+	DesktopAnalysis::Missing("D3D11 resource unavailable, see capture log"); \
 	LogInfoW("Frame Analysis: " fmt, __VA_ARGS__); \
 	FrameAnalysisLogW("3DMigoto " fmt, __VA_ARGS__); \
 } while (0)
@@ -236,10 +243,15 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 	if (!G->analyse_frame || !frame_analysis_log || !resource)
 		return;
 
-	// GetDhash may dispatch and read back on the GPU, which must not
-	// happen under the locks below
-	uint64_t dhash = 0;
-	bool has_dhash = GetDhash(this, resource, G->dhash_mip_size, G->dhash_allow_rehash, dhash, view);
+	// GPU readback must finish outside the resource locks.
+	TextureHashQuery dhash{resource, view}, fingerprint{resource, view};
+	auto *request = &dhash;
+	GetTextureHashes(this, {&request, 1});
+	if (G->analyse_fingerprints) {
+		fingerprint.hash.value = TextureFingerprint{};
+		request = &fingerprint;
+		GetTextureHashes(this, {&request, 1});
+	}
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 	EnterCriticalSectionPretty(&G->mResourcesLock);
@@ -273,8 +285,11 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 	} catch (std::out_of_range) {
 	}
 
-	if (has_dhash)
-		fprintf(frame_analysis_log, " dhash=%016llx", dhash);
+	if (dhash.known)
+		fputs(dhash.hash.log_field(dhash.sample.mip).c_str(), frame_analysis_log);
+	if (fingerprint.known)
+		fprintf(frame_analysis_log, "%s fp_format=%u", fingerprint.hash.log_field(fingerprint.sample.mip).c_str(),
+			fingerprint.sample.format);
 
 	LeaveCriticalSection(&G->mResourcesLock);
 	LeaveCriticalSection(&G->mCriticalSection);
@@ -538,6 +553,29 @@ void FrameAnalysisContext::Dump2DResourceImmediateCtx(ID3D11Texture2D *staging,
 	const wchar_t *wic_ext = L".jpg";
 	size_t ext, save_ext;
 
+	if (DesktopAnalysis::Recording()) {
+		DirectX::ScratchImage image;
+		hr = DirectX::CaptureTexture(GetHackerDevice()->GetPassThroughOrigDevice1(), GetDumpingContext(), staging, image);
+		if (FAILED(hr) || !image.GetImageCount()) {
+			FALogErr(L"Texture readback failed: 0x%x\n", hr);
+			return;
+		}
+		ext = filename.find_last_of(L'.');
+		if (ext == wstring::npos) {
+			DesktopAnalysis::Missing("missing texture extension");
+			return;
+		}
+		filename.replace(ext, wstring::npos, L".dds");
+		auto size = image.GetPixelsSize();
+		DesktopAnalysis::QueueWrite(size, [image = std::move(image), filename = std::move(filename), mips = G->dump_mips]() {
+			if (mips)
+				return SUCCEEDED(DirectX::SaveToDDSFile(image.GetImages(), image.GetImageCount(), image.GetMetadata(),
+					DirectX::DDS_FLAGS_NONE, filename.c_str()));
+			return SUCCEEDED(DirectX::SaveToDDSFile(*image.GetImages(), DirectX::DDS_FLAGS_NONE, filename.c_str()));
+		});
+		return;
+	}
+
 	save_filename = dedupe_tex2d_filename(staging, orig_desc, dedupe_filename, MAX_PATH, filename.c_str(), format);
 
 	ext = filename.find_last_of(L'.');
@@ -624,6 +662,20 @@ void FrameAnalysisContext::Dump2DResource(ID3D11Texture2D *resource, wchar_t
 	// reverse stereo blit). DirectXTK will notice this has been done and
 	// skip doing it again.
 	resource->GetDesc(&staging_desc);
+	if (DesktopAnalysis::Recording()) {
+		uint64_t bytes = 0;
+		for (UINT level = 0; level < staging_desc.MipLevels; ++level) {
+			size_t pitch, slice;
+			if (FAILED(DirectX::ComputePitch(staging_desc.Format, max(1u, staging_desc.Width >> level),
+					max(1u, staging_desc.Height >> level), pitch, slice))) {
+				DesktopAnalysis::Missing("unsupported texture format");
+				return;
+			}
+			bytes += slice * staging_desc.ArraySize;
+		}
+		if (!DesktopAnalysis::ReserveResource() || !DesktopAnalysis::Reserve(bytes))
+			return;
+	}
 	if ((staging_desc.Usage != D3D11_USAGE_STAGING) || !(staging_desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ) || (staging_desc.Format != format)) {
 		hr = StageResource(resource, &staging_desc, &staging, format);
 		if (FAILED(hr))
@@ -809,7 +861,7 @@ void FrameAnalysisContext::dedupe_buf_filename_txt(const wchar_t *bin_filename,
  * try to use the reflection information in the shaders to add names and
  * correct types.
  */
-void FrameAnalysisContext::DumpBufferTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE *map,
+bool DumpBufferTxt(const wchar_t *filename, D3D11_MAPPED_SUBRESOURCE *map,
 		UINT size, char type, int idx, UINT stride, UINT offset)
 {
 	FILE *fd = NULL;
@@ -820,8 +872,8 @@ void FrameAnalysisContext::DumpBufferTxt(wchar_t *filename, D3D11_MAPPED_SUBRESO
 
 	err = wfopen_ensuring_access(&fd, filename, L"w");
 	if (!fd) {
-		FALogErr(L"Unable to create %ls: %u\n", filename, err);
-		return;
+		LogInfoW(L"Unable to create %ls: %u\n", filename, err);
+		return false;
 	}
 
 	if (offset)
@@ -838,7 +890,8 @@ void FrameAnalysisContext::DumpBufferTxt(wchar_t *filename, D3D11_MAPPED_SUBRESO
 		}
 	}
 
-	fclose(fd);
+	bool ok = !ferror(fd);
+	return fclose(fd) == 0 && ok;
 }
 
 static const char* TopologyStr(D3D11_PRIMITIVE_TOPOLOGY topology)
@@ -932,11 +985,12 @@ void FrameAnalysisContext::dedupe_buf_filename_vb_txt(const wchar_t *bin_filenam
 		FALogErr(L"Failed to create vertex buffer filename\n");
 }
 
-static void dump_ia_layout(FILE *fd, const D3D11_INPUT_ELEMENT_DESC *layout_desc, size_t layout_elements, int slot, bool *per_vert, bool *per_inst)
+static void dump_ia_layout(FILE *fd, const D3D11_INPUT_ELEMENT_DESC *layout_desc, size_t layout_elements, int slot,
+		std::vector<D3D11_INPUT_ELEMENT_DESC> &vertices, std::vector<D3D11_INPUT_ELEMENT_DESC> &instances)
 {
-	UINT i;
+	UINT next = 0;
 
-	for (i = 0; i < layout_elements; i++) {
+	for (UINT i = 0; i < layout_elements; i++) {
 		fprintf(fd, "element[%i]:\n", i);
 		fprintf(fd, "  SemanticName: %s\n", layout_desc[i].SemanticName);
 		fprintf(fd, "  SemanticIndex: %u\n", layout_desc[i].SemanticIndex);
@@ -949,19 +1003,26 @@ static void dump_ia_layout(FILE *fd, const D3D11_INPUT_ELEMENT_DESC *layout_desc
 		switch(layout_desc[i].InputSlotClass) {
 			case D3D11_INPUT_PER_VERTEX_DATA:
 				fprintf(fd, "  InputSlotClass: per-vertex\n");
-				if (layout_desc[i].InputSlot == slot)
-					*per_vert = true;
 				break;
 			case D3D11_INPUT_PER_INSTANCE_DATA:
 				fprintf(fd, "  InputSlotClass: per-instance\n");
-				if (layout_desc[i].InputSlot == slot)
-					*per_inst = true;
 				break;
 			default:
 				fprintf(fd, "  InputSlotClass: %u\n", layout_desc[i].InputSlotClass);
 				break;
 		}
 		fprintf(fd, "  InstanceDataStepRate: %u\n", layout_desc[i].InstanceDataStepRate);
+		if (layout_desc[i].InputSlot != slot)
+			continue;
+		auto element = layout_desc[i];
+		UINT size = dxgi_format_size(element.Format);
+		if (element.AlignedByteOffset == D3D11_APPEND_ALIGNED_ELEMENT && size) {
+			UINT alignment = min(size, 4u);
+			element.AlignedByteOffset = (next + alignment - 1) & ~(alignment - 1);
+		}
+		next = size ? element.AlignedByteOffset + size : 0;
+		auto &elements = element.InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA ? instances : vertices;
+		elements.push_back(element);
 	}
 }
 
@@ -992,81 +1053,6 @@ static void dump_vb_unknown_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 			fprintf(fd, "vb%i[%u]+%03u: 0x%02x\n", slot, vertex - start, j, buf8[buf_idx]);
 		}
 	}
-}
-
-static UINT dxgi_format_alignment(DXGI_FORMAT format)
-{
-	// I'm not positive what the alignment constraints actually are - MSDN
-	// mentions they exist, but I don't think they go so far as being
-	// aligned to the size of the full format (I'm seeing vertex buffers
-	// that clearly are not). For now I'm going with the assumption that
-	// the alignment must match the individual components, and skipping
-	// those with variable sized components or unusual formats.
-	switch (format) {
-		case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-		case DXGI_FORMAT_R32G32B32A32_FLOAT:
-		case DXGI_FORMAT_R32G32B32A32_UINT:
-		case DXGI_FORMAT_R32G32B32A32_SINT:
-		case DXGI_FORMAT_R32G32B32_TYPELESS:
-		case DXGI_FORMAT_R32G32B32_FLOAT:
-		case DXGI_FORMAT_R32G32B32_UINT:
-		case DXGI_FORMAT_R32G32B32_SINT:
-		case DXGI_FORMAT_R32G32_TYPELESS:
-		case DXGI_FORMAT_R32G32_FLOAT:
-		case DXGI_FORMAT_R32G32_UINT:
-		case DXGI_FORMAT_R32G32_SINT:
-		case DXGI_FORMAT_R32_TYPELESS:
-		case DXGI_FORMAT_D32_FLOAT:
-		case DXGI_FORMAT_R32_FLOAT:
-		case DXGI_FORMAT_R32_UINT:
-		case DXGI_FORMAT_R32_SINT:
-			return 4;
-		case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-		case DXGI_FORMAT_R16G16B16A16_FLOAT:
-		case DXGI_FORMAT_R16G16B16A16_UNORM:
-		case DXGI_FORMAT_R16G16B16A16_UINT:
-		case DXGI_FORMAT_R16G16B16A16_SNORM:
-		case DXGI_FORMAT_R16G16B16A16_SINT:
-		case DXGI_FORMAT_R16G16_TYPELESS:
-		case DXGI_FORMAT_R16G16_FLOAT:
-		case DXGI_FORMAT_R16G16_UNORM:
-		case DXGI_FORMAT_R16G16_UINT:
-		case DXGI_FORMAT_R16G16_SNORM:
-		case DXGI_FORMAT_R16G16_SINT:
-		case DXGI_FORMAT_R16_TYPELESS:
-		case DXGI_FORMAT_R16_FLOAT:
-		case DXGI_FORMAT_D16_UNORM:
-		case DXGI_FORMAT_R16_UNORM:
-		case DXGI_FORMAT_R16_UINT:
-		case DXGI_FORMAT_R16_SNORM:
-		case DXGI_FORMAT_R16_SINT:
-			return 2;
-		case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-		case DXGI_FORMAT_R8G8B8A8_UNORM:
-		case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-		case DXGI_FORMAT_R8G8B8A8_UINT:
-		case DXGI_FORMAT_R8G8B8A8_SNORM:
-		case DXGI_FORMAT_R8G8B8A8_SINT:
-		case DXGI_FORMAT_R8G8_TYPELESS:
-		case DXGI_FORMAT_R8G8_UNORM:
-		case DXGI_FORMAT_R8G8_UINT:
-		case DXGI_FORMAT_R8G8_SNORM:
-		case DXGI_FORMAT_R8G8_SINT:
-		case DXGI_FORMAT_R8_TYPELESS:
-		case DXGI_FORMAT_R8_UNORM:
-		case DXGI_FORMAT_R8_UINT:
-		case DXGI_FORMAT_R8_SNORM:
-		case DXGI_FORMAT_R8_SINT:
-		case DXGI_FORMAT_A8_UNORM:
-		case DXGI_FORMAT_B8G8R8A8_UNORM:
-		case DXGI_FORMAT_B8G8R8X8_UNORM:
-		case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-		case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-		case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-		case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-			return 1;
-	}
-	return 0;
 }
 
 static float float16(uint16_t f16)
@@ -1293,116 +1279,59 @@ static int fprint_dxgi_format(FILE *fd, DXGI_FORMAT format, uint8_t *buf)
 }
 
 
-static void dump_vb_elem(FILE *fd, uint8_t *buf,
-		const D3D11_INPUT_ELEMENT_DESC *layout_desc, size_t layout_elements,
-		int slot, UINT vb_idx, UINT elem, UINT stride)
+static void dump_vb_elem(FILE *fd, uint8_t *buf, const D3D11_INPUT_ELEMENT_DESC &element, UINT vb_idx, UINT stride)
 {
-	UINT offset = 0, alignment, size;
-
-	if (layout_desc[elem].InputSlot != slot)
-		return;
-
-	if (layout_desc[elem].AlignedByteOffset != D3D11_APPEND_ALIGNED_ELEMENT) {
-		offset = layout_desc[elem].AlignedByteOffset;
-	} else {
-		alignment = dxgi_format_alignment(layout_desc[elem].Format);
-		if (!alignment) {
-			fprintf(fd, "# WARNING: Unknown format alignment, vertex buffer may be decoded incorrectly\n");
-		} else if (offset % alignment) {
-			fprintf(fd, "# WARNING: Untested alignment code in use, please report incorrectly decoded vertex buffers\n");
-			// XXX: Also, what if the entire vertex is misaligned in the buffer?
-			offset += alignment - (offset % alignment);
-		}
-	}
-
-	fprintf(fd, "vb%i[%u]+%03u %s", slot, vb_idx, offset, layout_desc[elem].SemanticName);
-	if (layout_desc[elem].SemanticIndex)
-		fprintf(fd, "%u", layout_desc[elem].SemanticIndex);
+	UINT offset = element.AlignedByteOffset;
+	fprintf(fd, "vb%u[%u]+%03u %s", element.InputSlot, vb_idx, offset, element.SemanticName);
+	if (element.SemanticIndex)
+		fprintf(fd, "%u", element.SemanticIndex);
 	fprintf(fd, ": ");
 
-	fprint_dxgi_format(fd, layout_desc[elem].Format, buf + offset);
+	UINT size = dxgi_format_size(element.Format);
+	if (!size || offset > stride || size > stride - offset) {
+		fprintf(fd, "# WARNING: Unknown format or element exceeds vertex stride\n");
+		return;
+	}
+	fprint_dxgi_format(fd, element.Format, buf + offset);
 	fprintf(fd, "\n");
-
-	size = dxgi_format_size(layout_desc[elem].Format);
-	if (!size)
-		fprintf(fd, "# WARNING: Unknown format size, vertex buffer may be decoded incorrectly\n");
-	offset += size;
-	if (offset > stride)
-		fprintf(fd, "# WARNING: Offset exceeded stride, vertex buffer may be decoded incorrectly\n");
 }
 
 static void dump_vb_known_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
-		const D3D11_INPUT_ELEMENT_DESC *layout_desc, size_t layout_elements,
-		UINT size, int slot, UINT offset, UINT first, UINT count, UINT stride)
+		std::span<const D3D11_INPUT_ELEMENT_DESC> elements,
+		UINT size, UINT offset, UINT first, UINT count, UINT stride)
 {
-	UINT vertex, elem, start, end;
-
-	start = offset / stride + first;
-	end = size / stride;
-	if (count)
-		end = min(end, start + count);
-
-	for (vertex = start; vertex < end; vertex++) {
+	const UINT start = offset / stride + first;
+	const UINT end = size / stride;
+	for (UINT i = 0; start + i < end && (!count || i < count); ++i) {
 		fprintf(fd, "\n");
-		for (elem = 0; elem < layout_elements; elem++) {
-			if (layout_desc[elem].InputSlotClass != D3D11_INPUT_PER_VERTEX_DATA)
-				continue;
-
-			dump_vb_elem(fd, (uint8_t*)map->pData + stride*vertex,
-					layout_desc, layout_elements, slot,
-					vertex - start, elem, stride);
+		for (const auto &element : elements) {
+			UINT index = element.InstanceDataStepRate ? i / element.InstanceDataStepRate : i;
+			dump_vb_elem(fd, (uint8_t*)map->pData + stride * (start + index), element, index, stride);
 		}
 	}
 }
 
-static void dump_vb_instance_data(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
-		const D3D11_INPUT_ELEMENT_DESC *layout_desc, size_t layout_elements,
-		UINT size, int slot, UINT offset, UINT first, UINT count, UINT stride)
-{
-	UINT instance, idx, elem, start, end;
-
-	start = offset / stride + first;
-	end = size / stride;
-	if (count)
-		end = min(end, start + count);
-
-	for (instance = start; instance < end; instance++) {
-		fprintf(fd, "\n");
-		for (elem = 0; elem < layout_elements; elem++) {
-			if (layout_desc[elem].InputSlotClass != D3D11_INPUT_PER_INSTANCE_DATA)
-				continue;
-
-			if (layout_desc[elem].InstanceDataStepRate)
-				idx = (instance-start) / layout_desc[elem].InstanceDataStepRate + start;
-			else
-				idx = instance;
-
-			dump_vb_elem(fd, (uint8_t*)map->pData + stride*idx,
-					layout_desc, layout_elements, slot,
-					idx - start, elem, stride);
-		}
-	}
-}
-
-/*
- * Dumps the vertex buffer in several formats.
- * FIXME: We should wrap the input layout object to get the correct format (and
- * other info like the semantic).
- */
-void FrameAnalysisContext::DumpVBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE *map,
+bool DumpVBTxt(const wchar_t *filename, D3D11_MAPPED_SUBRESOURCE *map,
 		UINT size, int slot, UINT stride, UINT offset, UINT first, UINT count, HackerInputLayout *layout,
-		D3D11_PRIMITIVE_TOPOLOGY topology, DrawCallInfo *call_info)
+		D3D11_PRIMITIVE_TOPOLOGY topology, const DrawCallInfo *call_info)
 {
 	FILE *fd = NULL;
 	errno_t err;
-	const D3D11_INPUT_ELEMENT_DESC *layout_desc = NULL;
-	size_t layout_elements;
-	bool per_vert = false, per_inst = false;
+	if (call_info && call_info->IndexCount && INT(first) < 0) {
+		// Indexed counts include the prefix removed by a negative base vertex.
+		if (count) {
+			INT64 end = INT64(count) + INT(first);
+			if (end <= 0)
+				return false;
+			count = UINT(end);
+		}
+		first = 0;
+	}
 
 	err = wfopen_ensuring_access(&fd, filename, L"w");
 	if (!fd) {
-		FALogErr(L"Unable to create %ls: %u\n", filename, err);
-		return;
+		LogInfoW(L"Unable to create %ls: %u\n", filename, err);
+		return false;
 	}
 
 	if (offset)
@@ -1412,42 +1341,37 @@ void FrameAnalysisContext::DumpVBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		fprintf(fd, "first vertex: %u\n", first);
 		fprintf(fd, "vertex count: %u\n", count);
 	}
-	if (call_info && call_info->FirstInstance || call_info->InstanceCount) {
+	if (call_info && (call_info->FirstInstance || call_info->InstanceCount)) {
 		fprintf(fd, "first instance: %u\n", call_info->FirstInstance);
 		fprintf(fd, "instance count: %u\n", call_info->InstanceCount);
 	}
 	if (topology != D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED)
 		fprintf(fd, "topology: %s\n", TopologyStr(topology));
-	if (layout) {
-		layout_desc = layout->GetElements();
-		layout_elements = layout->GetElementCount();
-		dump_ia_layout(fd, layout_desc, layout_elements, slot, &per_vert, &per_inst);
-	}
 	if (!stride) {
-		FALogErr(L"Cannot dump vertex buffer with stride=0\n");
-		goto out_close;
+		LogInfoW(L"Cannot dump vertex buffer with stride=0\n");
+		fclose(fd);
+		return false;
 	}
 
-	if (layout_desc) {
-		if (per_vert) {
+	if (layout && layout->GetElementCount()) {
+		std::vector<D3D11_INPUT_ELEMENT_DESC> vertices, instances;
+		dump_ia_layout(fd, layout->GetElements(), layout->GetElementCount(), slot, vertices, instances);
+		if (!vertices.empty()) {
 			fprintf(fd, "\nvertex-data:\n");
-			dump_vb_known_layout(fd, map, layout_desc, layout_elements,
-					size, slot, offset, first, count, stride);
+			dump_vb_known_layout(fd, map, vertices, size, offset, first, count, stride);
 		}
 
-		if (per_inst && call_info) {
+		if (!instances.empty() && call_info) {
 			fprintf(fd, "\ninstance-data:\n");
-			dump_vb_instance_data(fd, map, layout_desc,
-					layout_elements, size, slot, offset,
-					call_info->FirstInstance,
-					call_info->InstanceCount, stride);
+			dump_vb_known_layout(fd, map, instances, size, offset,
+					call_info->FirstInstance, call_info->InstanceCount, stride);
 		}
 	} else {
 		dump_vb_unknown_layout(fd, map, size, slot, offset, first, count, stride);
 	}
 
-out_close:
-	fclose(fd);
+	bool ok = !ferror(fd);
+	return fclose(fd) == 0 && ok;
 }
 
 void FrameAnalysisContext::dedupe_buf_filename_ib_txt(const wchar_t *bin_filename,
@@ -1480,7 +1404,7 @@ void FrameAnalysisContext::dedupe_buf_filename_ib_txt(const wchar_t *bin_filenam
 		FALogErr(L"Failed to create index buffer filename\n");
 }
 
-void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE *map,
+bool DumpIBTxt(const wchar_t *filename, D3D11_MAPPED_SUBRESOURCE *map,
 		UINT size, DXGI_FORMAT format, UINT offset, UINT first, UINT count,
 		D3D11_PRIMITIVE_TOPOLOGY topology)
 {
@@ -1493,8 +1417,8 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 
 	err = wfopen_ensuring_access(&fd, filename, L"w");
 	if (!fd) {
-		FALogErr(L"Unable to create %ls: %u\n", filename, err);
-		return;
+		LogInfoW(L"Unable to create %ls: %u\n", filename, err);
+		return false;
 	}
 
 	fprintf(fd, "byte offset: %u\n", offset);
@@ -1556,7 +1480,8 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		break;
 	}
 
-	fclose(fd);
+	bool ok = !ferror(fd);
+	return fclose(fd) == 0 && ok;
 }
 
 template <typename DescType>
@@ -1644,7 +1569,7 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 		for (FrameAnalysisDeferredDumpBufferArgs &i : *deferred_buffers) {
 			// Process key inputs to allow user to abort long running frame analysis sessions:
 			DispatchInputEvents(GetHackerDevice());
-			if (!G->analyse_frame)
+			if (!G->analyse_frame || DesktopAnalysis::Recording())
 				break;
 
 			this->analyse_options = i.analyse_options;
@@ -1664,7 +1589,7 @@ void FrameAnalysisContext::dump_deferred_resources(ID3D11CommandList *command_li
 		for (FrameAnalysisDeferredDumpTex2DArgs &i : *deferred_tex2d) {
 			// Process key inputs to allow user to abort long running frame analysis sessions:
 			DispatchInputEvents(GetHackerDevice());
-			if (!G->analyse_frame)
+			if (!G->analyse_frame || DesktopAnalysis::Recording())
 				break;
 
 			this->analyse_options = i.analyse_options;
@@ -1697,24 +1622,28 @@ void FrameAnalysisContext::finish_deferred_resources(ID3D11CommandList *command_
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
+UINT IndexedVertexCount(std::span<const BYTE> data, DXGI_FORMAT format, const DrawCallInfo &call)
+{
+	UINT stride = format == DXGI_FORMAT_R16_UINT ? 2 : format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	if (!stride || call.FirstIndex >= data.size() / stride)
+		return 0;
+	auto indices = data.subspan(size_t(call.FirstIndex) * stride);
+	UINT count = UINT((std::min)(size_t(call.IndexCount), indices.size() / stride));
+	UINT largest = 0;
+	for (UINT i = 0; i < count; ++i) {
+		UINT index = 0;
+		memcpy(&index, indices.data() + size_t(i) * stride, stride);
+		largest = (std::max)(index, largest);
+	}
+	return count ? largest + 1 : 0;
+}
+
 void FrameAnalysisContext::determine_vb_count(UINT *count, ID3D11Buffer *staged_ib_for_vb,
 		DrawCallInfo *call_info, UINT ib_off_for_vb, DXGI_FORMAT ib_fmt)
 {
 	D3D11_MAPPED_SUBRESOURCE ib_map;
-	UINT i, ib_start, ib_end, max_vertex = 0;
 	D3D11_BUFFER_DESC ib_desc;
-	uint16_t *buf16;
-	uint32_t *buf32;
 	HRESULT hr;
-
-	// If an indexed draw call is in use, we don't explicitly know how many
-	// vertices we will need to dump from the vertex buffer, so we used to
-	// dump every vertex from the offset/first to the end of the buffer.
-	// This worked, but resulted in many quite large text files with lots
-	// of overlap for games that used larger vertex buffers to cover many
-	// objects (e.g. Witcher 3). This function scans over the staged index
-	// buffer from the draw call to find the largest vertex it refers to
-	// determine how many vertices we will need to dump.
 
 	if (!staged_ib_for_vb || !call_info || call_info->IndexCount == 0)
 		return;
@@ -1725,33 +1654,10 @@ void FrameAnalysisContext::determine_vb_count(UINT *count, ID3D11Buffer *staged_
 		return;
 	}
 
-	buf16 = (uint16_t*)ib_map.pData;
-	buf32 = (uint32_t*)ib_map.pData;
-
 	staged_ib_for_vb->GetDesc(&ib_desc);
-
-	switch(ib_fmt) {
-	case DXGI_FORMAT_R16_UINT:
-		ib_start = ib_off_for_vb / 2 + call_info->FirstIndex;
-		ib_end = ib_desc.ByteWidth / 2;
-		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
-
-		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf16[i]);
-		*count = max_vertex + 1;
-		break;
-	case DXGI_FORMAT_R32_UINT:
-		ib_start = ib_off_for_vb / 4 + call_info->FirstIndex;
-		ib_end = ib_desc.ByteWidth / 4;
-		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
-
-		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf32[i]);
-		*count = max_vertex + 1;
-		break;
-	}
+	if (ib_off_for_vb < ib_desc.ByteWidth)
+		*count = IndexedVertexCount({static_cast<const BYTE*>(ib_map.pData) + ib_off_for_vb,
+			ib_desc.ByteWidth - ib_off_for_vb}, ib_fmt, *call_info);
 
 	GetDumpingContext()->Unmap(staged_ib_for_vb, 0);
 }
@@ -1776,6 +1682,44 @@ void FrameAnalysisContext::DumpBufferImmediateCtx(ID3D11Buffer *staging, D3D11_B
 		return;
 	}
 
+	if (DesktopAnalysis::Recording()) {
+		using Kind = CapturedBuffer::Kind;
+		CapturedBuffer desc{Kind::Resource, idx, stride, ib_fmt};
+		desc.offset = offset;
+		if (buf_type_mask & FrameAnalysisOptions::DUMP_CB)
+			desc.kind = Kind::Constant;
+		else if ((analyse_options & FrameAnalysisOptions::FMT_BUF_TXT) && (buf_type_mask & FrameAnalysisOptions::DUMP_XB_MASK)) {
+			auto mesh = std::make_shared<CapturedMesh>();
+			mesh->topology = topology;
+			if (call_info)
+				mesh->call = *call_info;
+			if (buf_type_mask & FrameAnalysisOptions::DUMP_VB) {
+				desc.kind = Kind::Vertex;
+				determine_vb_count(&count, staged_ib_for_vb, call_info, ib_off_for_vb, ib_fmt);
+				mesh->call.VertexCount = count;
+				mesh->call.FirstVertex = first;
+				if (layout)
+					mesh->layout = std::make_unique<HackerInputLayout>(nullptr, layout->GetElements(), layout->GetElementCount(), nullptr, 0);
+			} else {
+				desc.kind = Kind::Index;
+				mesh->call.IndexCount = count;
+				mesh->call.FirstIndex = first;
+			}
+			desc.mesh = std::move(mesh);
+		}
+		ext = filename.find_last_of(L'.');
+		if (ext == wstring::npos) {
+			DesktopAnalysis::Missing("missing buffer extension");
+			GetDumpingContext()->Unmap(staging, 0);
+			return;
+		}
+		filename.resize(ext);
+		FrameCapture::QueueBuffer(std::move(filename), std::move(desc), analyse_options,
+			{static_cast<BYTE*>(map.pData), orig_desc->ByteWidth});
+		GetDumpingContext()->Unmap(staging, 0);
+		return;
+	}
+
 	dedupe_buf_filename(staging, orig_desc, &map, bin_filename, MAX_PATH);
 
 	ext = filename.find_last_of(L'.');
@@ -1796,8 +1740,11 @@ void FrameAnalysisContext::DumpBufferImmediateCtx(ID3D11Buffer *staging, D3D11_B
 				FALogErr(L"Unable to create %ls: %u\n", bin_filename, err);
 				goto out_unmap;
 			}
-			fwrite(map.pData, 1, orig_desc->ByteWidth, fd);
-			fclose(fd);
+			size_t written = fwrite(map.pData, 1, orig_desc->ByteWidth, fd);
+			if (fclose(fd) || written != orig_desc->ByteWidth) {
+				FALogErr(L"Incomplete buffer write to %ls\n", bin_filename);
+				goto out_unmap;
+			}
 		}
 		link_deduplicated_files(filename.c_str(), bin_filename);
 	}
@@ -1871,6 +1818,8 @@ void FrameAnalysisContext::DumpBuffer(ID3D11Buffer *buffer, wchar_t *filename,
 		return;
 
 	buffer->GetDesc(&desc);
+	if (DesktopAnalysis::Recording() && (!DesktopAnalysis::ReserveResource() || !DesktopAnalysis::Reserve(desc.ByteWidth)))
+		return;
 	memcpy(&orig_desc, &desc, sizeof(D3D11_BUFFER_DESC));
 
 	desc.Usage = D3D11_USAGE_STAGING;
@@ -1923,6 +1872,7 @@ void FrameAnalysisContext::DumpResource(ID3D11Resource *resource, wchar_t *filen
 				FALogInfo(L"Skipped dumping Buffer (No buffer formats enabled): %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
+			DesktopAnalysis::Missing("D3D11 Texture1D capture is unsupported");
 			FALogInfo(L"Skipped dumping Texture1D: %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
@@ -1933,6 +1883,7 @@ void FrameAnalysisContext::DumpResource(ID3D11Resource *resource, wchar_t *filen
 				FALogInfo(L"Skipped dumping Texture2D (No Texture2D formats enabled): %ls\n", filename);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
+			DesktopAnalysis::Missing("D3D11 Texture3D capture is unsupported");
 			FALogInfo(L"Skipped dumping Texture3D: %ls\n", filename);
 			break;
 		default:
@@ -2846,6 +2797,8 @@ void FrameAnalysisContext::FrameAnalysisClearUAV(ID3D11UnorderedAccessView *uav)
 
 void FrameAnalysisContext::FrameAnalysisTrigger(FrameAnalysisOptions new_options)
 {
+	if (DesktopAnalysis::Recording())
+		return;
 	if (new_options & FrameAnalysisOptions::PERSIST) {
 		G->cur_analyse_options = new_options;
 	} else {
@@ -2860,6 +2813,8 @@ void FrameAnalysisContext::FrameAnalysisTrigger(FrameAnalysisOptions new_options
 void FrameAnalysisContext::update_per_draw_analyse_options()
 {
 	analyse_options = G->cur_analyse_options;
+	if (DesktopAnalysis::Recording())
+		return;
 
 	// Log whenever new persistent options take effect, but only once:
 	if (G->cur_analyse_options & FrameAnalysisOptions::PERSIST) {
@@ -2901,6 +2856,15 @@ void FrameAnalysisContext::set_default_dump_formats(bool draw)
 
 void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *call_info)
 {
+	if (DesktopAnalysis::Recording()) {
+		const uint64_t stages[] = { mCurrentVertexShader, mCurrentHullShader, mCurrentDomainShader,
+			mCurrentGeometryShader, mCurrentPixelShader, mCurrentComputeShader };
+		if (!DesktopAnalysis::IncludesContext(this) ||
+				!DesktopAnalysis::Matches(draw_call, stages + (compute ? 5 : 0), compute ? 1 : 5)) {
+			++draw_call;
+			return;
+		}
+	}
 	update_per_draw_analyse_options();
 
 	// Update: We now have an option to allow analysis on deferred
@@ -3021,6 +2985,8 @@ void FrameAnalysisContext::FrameAnalysisAfterUpdate(ID3D11Resource *resource)
 void FrameAnalysisContext::FrameAnalysisDump(ID3D11Resource *resource, FrameAnalysisOptions options,
 		const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset)
 {
+	if (DesktopAnalysis::Recording())
+		return;
 	wchar_t filename[MAX_PATH];
 	HRESULT hr;
 

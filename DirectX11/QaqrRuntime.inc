@@ -37,7 +37,7 @@ void ResetPersistentTracking()
 static bool HasPersistentChanges()
 {
 	for (auto var : dirty_persistent_variables)
-		if (!SamePersistentValue(var->fval, var->persist_saved_value))
+		if (!SamePersistentValue(DesktopPersistentValue(var), var->persist_saved_value))
 			return true;
 	for (auto var : dirty_persistent_variables)
 		var->persist_queued = false;
@@ -55,7 +55,7 @@ static bool SaveIncrementalSettings()
 	std::string changes;
 	std::vector<std::pair<CommandListVariable*, float>> values;
 	for (auto var : dirty_persistent_variables) {
-		const float value = var->fval;
+		const float value = DesktopPersistentValue(var);
 		if (SamePersistentValue(value, var->persist_saved_value)) continue;
 		const wstring& key = persistent_variable_save_name(var);
 		int size = WideCharToMultiByte(CP_UTF8, 0, key.data(), (int)key.size(), NULL, 0, NULL, NULL);

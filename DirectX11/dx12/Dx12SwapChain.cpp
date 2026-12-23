@@ -9,6 +9,7 @@
 #include "Dx12GpuTiming.h"
 #include "DrawPath.h"
 #include "PresentPass.h"
+#include "RayTrace.h"
 #include "../profiling.h"
 #include "../WaitTiming.h"
 
@@ -192,6 +193,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 		serial = Dx12PresentBegin(this);
 		Dx12FramePresented();
+		Dx12RayFramePresented(mQueue->mDevice);
 	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);
@@ -219,6 +221,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT Presen
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_PRE);
 		serial = Dx12PresentBegin(this);
 		Dx12FramePresented();
+		Dx12RayFramePresented(mQueue->mDevice);
 	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::PRESENT_CALL);

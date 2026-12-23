@@ -33,6 +33,7 @@
 #include "GpuWatch.h"
 #include "ByteCodeReader.h"
 #include "cursor.h"
+#include "vkeys.h"
 #include "dx12/Bridge.h"
 #include "dx12/DrawPath.h"
 #include "dx12/PipelineRegistry.h"
@@ -63,7 +64,7 @@ unsigned presentation_owned_depth;
 PoolUndoLog *pool_undo_log;
 unsigned pool_undo_epoch = 1;
 CustomResourceUndoLog *custom_resource_undo_log;
-std::vector<CustomResource*> *custom_resource_keep_log;
+std::vector<PresentationResource> *custom_resource_keep_log;
 
 static CustomResourceSavedState save_custom_resource_state(CustomResource *custom_resource)
 {
@@ -91,6 +92,13 @@ CustomResourceSavedState SaveCustomResourceState(CustomResource *custom_resource
 {
 	auto video_lock = custom_resource->LockVideo();
 	return save_custom_resource_state(custom_resource);
+}
+
+CustomResource *PresentationResource::Resolve() const
+{
+	// Undo can restore a proxy. The key still belongs to the pool that accepted the write.
+	return pool_key == UINT32_MAX ? resource
+		: resource->pool->GetLocalResource(BitCastToFloat(pool_key), false, true);
 }
 
 static void save_custom_resource_for_undo(CustomResource *custom_resource)
@@ -316,16 +324,16 @@ void invalidate_resolved_resources(CommandListState *state)
 	state->resolved_count = 0;
 }
 
-// Drops the resolves a bind to one t or cb slot makes stale, and keeps the rest.
-// "this" goes too, since it may be a view of the same slot.
+// "this" may be a view of any slot in the range.
 // A dropped entry in the middle leaves a hole that is only reused once the entries after it are gone.
-static void invalidate_resolved_slot(CommandListState *state, ResourceCopyTargetType type, wchar_t shader_type, unsigned slot)
+static void invalidate_resolved_slots(CommandListState *state, ResourceCopyTargetType type, wchar_t shader_type,
+		unsigned first, unsigned count = 1)
 {
 	for (unsigned i = 0; i < state->resolved_count; i++) {
 		const ResolvedResourceKey &key = state->resolved_resources[i].key;
 
 		if (key.type == ResourceCopyTargetType::THIS_RESOURCE
-				|| (key.type == type && key.shader_type == shader_type && key.slot == slot))
+				|| (key.type == type && key.shader_type == shader_type && key.slot - first < count))
 			state->resolved_resources[i].Release();
 	}
 
@@ -363,7 +371,7 @@ struct ResolvedSlotInvalidator : SlotCache::DropListener {
 
 	void OnSlotDropped(wchar_t shader_type, unsigned slot) override
 	{
-		invalidate_resolved_slot(state, ResourceCopyTargetType::CONSTANT_BUFFER, shader_type, slot);
+		invalidate_resolved_slots(state, ResourceCopyTargetType::CONSTANT_BUFFER, shader_type, slot);
 	}
 };
 
@@ -961,7 +969,7 @@ struct CommandProgram {
 		const ExpressionStep *operation{};
 
 		explicit Value(CommandListExpression &expression);
-		float evaluate(CommandListState *state) const;
+		float evaluate(CommandListState *state, HackerDevice *device = nullptr) const;
 	};
 	struct CachePlan {
 		static constexpr size_t max_inputs = 4;
@@ -1030,6 +1038,7 @@ struct CommandProgram {
 	std::unique_ptr<VulkanCommands> vulkan;
 
 	unsigned inline_depth{};
+	bool guarded = false;
 	void compile(CommandList &list, unsigned depth = 0, unsigned nested = 0);
 	void compile_call(CommandList &target, bool post, unsigned depth, unsigned nested);
 	void specialize();
@@ -1042,7 +1051,7 @@ struct CommandProgram {
 	size_t plan_path(uint32_t start);
 	void assign(const Instruction &instruction, CommandListState *state) const;
 	float assignment_value(const Instruction &inst, CommandListState *state) const;
-	uint32_t branch(uint32_t pc, CommandListState *state) const;
+	uint32_t branch(uint32_t pc, CommandListState *state, HackerDevice *device = nullptr) const;
 	bool can_run(const CommandList &list, const CommandListState &state) const;
 	void execute(CommandListState *state, ShimShader *compute = nullptr) const;
 	static void call(CommandList &list, CommandListState *state, bool recursive);
@@ -1529,6 +1538,13 @@ static bool direct_shim_commands()
 	return ShimNative() || !VkModsHaveDevice();
 }
 
+static HWND CommandListWindow(const CommandListState *state)
+{
+	if (state->present)
+		return state->present->window.hwnd;
+	return ShimNative() ? VkShimPresentWindow() : G->hWnd;
+}
+
 static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
@@ -1536,13 +1552,25 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		ID3D11Resource **resource,
 		ID3D11View *view,
 		bool post, const CommandListFrame *frame = nullptr,
-		CommandListPass pass = CommandListPass::NORMAL)
+		CommandListPass pass = CommandListPass::NORMAL, PresentInput *present = nullptr)
 {
 	// Empty command lists are common (the built-in Clear* lists and shader
 	// overrides that only use the old style filters are empty unless the
 	// user defines them) and _RunCommandList() would return immediately for
 	// them anyway, so bail out before constructing the state:
-	if (command_list->ResolveCommandList()->commands.empty())
+	auto *list = command_list->ResolveCommandList();
+	if (list->commands.empty()) {
+		if (present && pass != CommandListPass::BOUNDARY)
+			present->window.clear();
+		return;
+	}
+	// A shader patch can require the draw even when its callbacks have no work.
+	// Read the guards at entry, since pre commands may change the post conditions.
+	if (call_info && list->program && list->program->guarded && list->post == post &&
+			!list->material_scope() && !list->runtime_populated && pass == CommandListPass::NORMAL &&
+			mHackerContext->IsDx12ShimContext() && !G->analyse_frame && !GpuWatch::enabled &&
+			Profiling::mode == Profiling::Mode::NONE && gLogVerbosity < LogVerbosity::DEBUG &&
+			list->program->branch(0, nullptr, mHackerDevice) == list->program->code.size())
 		return;
 	if (Dx12ModsBelongElsewhere(mHackerContext))
 		return;
@@ -1568,7 +1596,7 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	state.frame = frame;
 	state.pass = pass;
 	state.pass_top = pass != CommandListPass::NORMAL ? command_list->ResolveCommandList() : nullptr;
-	state.present = command_list == &G->present_command_list;
+	state.present = present;
 
 	// Every resource this run reads is resolved once,
 	// however many conditions and properties ask for it, until something binds:
@@ -1602,6 +1630,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		dx12_perf.list_commands[perf_kinds_timed] += dx12_perf.commands - perf_commands;
 	}
 	perf_lists_running--;
+	if (present && pass != CommandListPass::BOUNDARY)
+		present->window.publish(present->regions);
 	CommandListFlushState(&state);
 }
 
@@ -1634,6 +1664,15 @@ void RunCommandListInScope(HackerDevice *mHackerDevice,
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
 		call_info, resource, NULL, post, frame, pass);
+}
+
+void RunPresentCommandList(HackerDevice *device, HackerContext *context,
+		const PresentWindow &window, WheelDeltas wheel, const CommandListFrame *frame, CommandListPass pass)
+{
+	PresentInput input{window, wheel};
+	RunCommandListComplete(device, context, &G->present_command_list, nullptr, nullptr, nullptr,
+		false, frame, pass, &input);
+	EndSlotCacheScope(context);
 }
 
 void RunCommandList(HackerDevice *mHackerDevice,
@@ -2527,12 +2566,100 @@ bool ParseStoreCommand(const wchar_t* section,
 	return AddCommandToList(operation.release(), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
 }
 
+static bool is_frame_state_expression(const CommandListEvaluatable *node);
+
+class CaptureMouseCommand : public CommandListCommand {
+public:
+	int input;
+	std::unique_ptr<CommandListExpression> bounds[4];
+	std::unique_ptr<CommandListExpression> panel;
+	CommandListVariable *output = nullptr;
+	uint32_t wheel_id = 0;
+
+	void run(CommandListState *state) override
+	{
+		if (!state->present)
+			return;
+		WheelTarget target{wheel_id, INT_MIN};
+		if (output) {
+			float id = panel ? panel->evaluate(state) : 0;
+			constexpr float max_exact_id = 1 << FLT_MANT_DIG;
+			bool valid = std::abs(id) <= max_exact_id && std::trunc(id) == id;
+			if (valid && panel)
+				target.panel = (int)id;
+			float steps = 0;
+			if (valid && !G->disable_input) {
+				auto &wheel = state->present->wheel;
+				auto it = std::ranges::find(wheel, target, &WheelDelta::target);
+				if (it != wheel.end())
+					steps = (float)std::exchange(it->delta, 0) / WHEEL_DELTA;
+			}
+			const float before = output->fval;
+			LogVariableWrite(&output->fval);
+			output->fval = steps;
+			TraceVariableWrite(output, before);
+			if ((output->flags & VariableFlags::PERSIST) && before != steps)
+				MarkPersistentVariableDirty(output);
+			if (!valid)
+				return;
+		}
+		if (state->pass == CommandListPass::BOUNDARY || G->disable_input)
+			return;
+		float x = bounds[0]->evaluate(state);
+		float y = bounds[1]->evaluate(state);
+		float right = x + bounds[2]->evaluate(state);
+		float bottom = y + bounds[3]->evaluate(state);
+		if (std::isfinite(x) && std::isfinite(y) && std::isfinite(right) && std::isfinite(bottom)
+				&& right > x && bottom > y)
+			state->present->regions.push_back({input, x, y, right, bottom, target});
+	}
+};
+
 bool ParseCommandListGeneralCommands(const wchar_t *section,
 		const wchar_t *key, wstring *val,
 		CommandList *explicit_command_list,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
+	if (!wcscmp(key, L"capture_mouse")) {
+		CommandArgumentReader args(key, *val, section, ini_namespace, pre_command_list->scope);
+		wstring name;
+		if (!args.GetToken(&name))
+			return args.Fail();
+		auto command = std::make_unique<CaptureMouseCommand>();
+		if (!_wcsicmp(name.c_str(), L"move"))
+			command->input = MouseRegion::MOVE;
+		else if (!_wcsicmp(name.c_str(), L"wheel"))
+			command->input = MouseRegion::WHEEL;
+		else {
+			int button = ParseVKey(name.c_str());
+			if (button != VK_LBUTTON && button != VK_RBUTTON && button != VK_MBUTTON
+					&& button != VK_XBUTTON1 && button != VK_XBUTTON2)
+				return false;
+			command->input = button;
+		}
+		for (auto &bound : command->bounds) {
+			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&bound))
+				return args.Fail();
+		}
+		if (command->input == MouseRegion::WHEEL) {
+			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetVariable(command->output, false))
+				return args.Fail();
+			if (!args.Finished()) {
+				if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&command->panel))
+					return args.Fail();
+				if (!is_frame_state_expression(command->panel->evaluatable.get()))
+					return false;
+			}
+			static std::atomic<uint32_t> next_id{0};
+			command->wheel_id = ++next_id;
+		}
+		if (!args.Finished())
+			return args.Fail();
+		command->leaves_bindings_alone = true;
+		return AddCommandToList(command.release(), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
+	}
+
 	if (!wcscmp(key, L"material") || !wcscmp(key, L"material_textures") || !wcscmp(key, L"material_effects") || !wcscmp(key, L"material_color") ||
 	    !wcscmp(key, L"capture_emission") || !wcscmp(key, L"clear_emission") || !wcscmp(key, L"expire_emission")) {
 		auto *command = ParseMaterialCommand(key, *val, ini_namespace);
@@ -2656,7 +2783,7 @@ bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, Texture
 {
 	const CheckTextureOverrideResult *result;
 
-	result = state->mHackerContext->FindCheckTextureOverrideResult(this, state->call_info);
+	result = state->mHackerContext->FindCheckTextureOverrideResult(target, state->call_info);
 	if (!result)
 		return false;
 
@@ -2675,6 +2802,7 @@ bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, Texture
 
 void CheckTextureOverrideCommand::run(CommandListState *state)
 {
+	Profiling::Spike::Scope override_timing(Profiling::Spike::OVERRIDE_CHECK);
 	if (target.IsRange()) {
 		RunRange(state);
 		return;
@@ -2709,7 +2837,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
 		if (memoise && can_use_game_bindings() && game_binding_known_miss(state->mHackerContext, target.type, srv_stage_index, target.slot)) {
-			state->mHackerContext->NoteCheckTextureOverrideResult(this, state->call_info, matches);
+			state->mHackerContext->NoteCheckTextureOverrideResult(target, state->call_info, matches);
 			return;
 		}
 		if (srv_stage_index >= 0) {
@@ -2735,7 +2863,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 
 		// Before running the matches, see RecallMatches():
 		if (memoise)
-			state->mHackerContext->NoteCheckTextureOverrideResult(this, state->call_info, matches);
+			state->mHackerContext->NoteCheckTextureOverrideResult(target, state->call_info, matches);
 	}
 
 	if (!matches.empty())
@@ -2860,42 +2988,40 @@ bool CheckTextureOverrideCommand::noop(bool post, bool ignore_cto_pre, bool igno
 
 static bool note_checked_slot(CheckTextureOverrideCommand *check, CommandListCheckedSlots *slots)
 {
-	unsigned i;
-
 	if (!is_static_pipeline_slot(check->target))
 		return false;
 
+	auto note_register = [&](auto &registers, unsigned &count) {
+		for (unsigned i = 0; i < count; i++) {
+			auto &reg = registers[i];
+			if (reg.shader_type == check->target.shader_type && reg.slot == check->target.slot) {
+				reg.conditions &= slots->path;
+				return true;
+			}
+		}
+		if (count == std::size(registers))
+			return false;
+		registers[count++] = { check->target.shader_type, slots->path, check->target.slot };
+		return true;
+	};
 	switch (check->target.type) {
-		case ResourceCopyTargetType::VERTEX_BUFFER:
-			if (check->target.slot >= 32)
+		case ResourceCopyTargetType::VERTEX_BUFFER: {
+			const auto slot = check->target.slot;
+			if (slot >= std::size(slots->vb_conditions))
 				return false;
-			slots->vbs |= 1u << check->target.slot;
+			auto &required = slots->vb_conditions[slot];
+			required = (slots->vbs & (1u << slot)) ? required & slots->path : slots->path;
+			slots->vbs |= 1u << slot;
 			return true;
+		}
 		case ResourceCopyTargetType::INDEX_BUFFER:
+			slots->ib_conditions = slots->ib ? slots->ib_conditions & slots->path : slots->path;
 			slots->ib = true;
 			return true;
 		case ResourceCopyTargetType::CONSTANT_BUFFER:
-			for (i = 0; i < slots->cb_count; i++) {
-				if (slots->cbs[i].shader_type == check->target.shader_type && slots->cbs[i].slot == check->target.slot)
-					return true;
-			}
-			if (slots->cb_count == ARRAYSIZE(slots->cbs))
-				return false;
-			slots->cbs[slots->cb_count].shader_type = check->target.shader_type;
-			slots->cbs[slots->cb_count].slot = check->target.slot;
-			slots->cb_count++;
-			return true;
+			return note_register(slots->cbs, slots->cb_count);
 		case ResourceCopyTargetType::SHADER_RESOURCE:
-			for (i = 0; i < slots->texture_count; i++) {
-				if (slots->textures[i].shader_type == check->target.shader_type && slots->textures[i].slot == check->target.slot)
-					return true;
-			}
-			if (slots->texture_count == ARRAYSIZE(slots->textures))
-				return false;
-			slots->textures[slots->texture_count].shader_type = check->target.shader_type;
-			slots->textures[slots->texture_count].slot = check->target.slot;
-			slots->texture_count++;
-			return true;
+			return note_register(slots->textures, slots->texture_count);
 		default:
 			return false;
 	}
@@ -2971,10 +3097,26 @@ static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheck
 	// Evaluating the condition changes nothing, and either branch may be
 	// the one that runs, unless only one of them will do and the condition
 	// is one that can be watched:
+	using Conditions = CommandListCheckedSlots::Conditions;
+	const Conditions parent = slots->path;
+	Conditions positive = 0;
+	if (expression_is_stateless(guard->evaluatable.get())) {
+		unsigned i = 0;
+		while (i < slots->condition_count && slots->conditions[i] != guard)
+			++i;
+		if (i < std::size(slots->conditions)) {
+			if (i == slots->condition_count)
+				slots->conditions[slots->condition_count++] = guard;
+			positive = 1u << (2 * i);
+		}
+	}
+	slots->path = parent | positive;
 	bool if_true = branch_only_checks_texture_overrides(branch->true_commands_pre.get(),
 			branch->true_commands_post.get(), slots, depth + 1);
+	slots->path = parent | (positive << 1);
 	bool if_false = branch_only_checks_texture_overrides(branch->false_commands_pre.get(),
 			branch->false_commands_post.get(), slots, depth + 1);
+	slots->path = parent;
 
 	if (!if_true && !if_false)
 		return false;
@@ -5114,14 +5256,38 @@ static void UpdateScissorInfo(CommandListState *state)
 static bool find_native_output_filter_overrides(ResourceCopyTarget &target, CommandListState *state,
 		TextureOverrideMatches *matches);
 
-static float matches_filter_index(TextureOverrideMatches &matches);
+static float matches_filter_index(std::span<TextureOverride *const> matches);
 
 float CommandListOperand::process_texture_filter(CommandListState *state)
 {
+	// A skinning dispatch has no GPU binding for the draw's UV stream.
+	// Keep its observed identity out of resource copies and command execution.
+	const auto mode = texture_filter_target.evaluation_mode;
+	if (texture_filter_target.type == ResourceCopyTargetType::VERTEX_BUFFER && state->texture_override &&
+		dx12_shim && state->mOrigContext1 == dx12_shim->shim_context && Dx12InSkinDispatch() &&
+		(mode == ResourceCopyTargetEvaluationMode::RESOURCE || mode == ResourceCopyTargetEvaluationMode::RESOURCE_SIZE ||
+		 mode == ResourceCopyTargetEvaluationMode::RESOURCE_STRIDE) && texture_filter_target.ResolveSlot(state) == 1) {
+		if (const auto *uv = Dx12SkinTexcoord(state->texture_override)) {
+			if (mode == ResourceCopyTargetEvaluationMode::RESOURCE_SIZE)
+				return float(uv->bytes);
+			if (mode == ResourceCopyTargetEvaluationMode::RESOURCE_STRIDE)
+				return float(uv->stride);
+			TextureOverrideMatches matches;
+			find_texture_override_for_hash(uv->hash, &matches, state->call_info);
+			return matches_filter_index(matches);
+		}
+	}
 	switch (texture_filter_target.evaluation_mode)
 	{
 		case ResourceCopyTargetEvaluationMode::RESOURCE:
 		{
+			// An empty check does not distinguish an unbound slot (-0) from a bound miss (+0).
+			if (state->call_info && !state->pixel_slots && !G->track_region_hashes && !G->analyse_frame
+					&& is_static_pipeline_slot(texture_filter_target) && !(state->shim && Dx12InSkinDispatch())) {
+				const auto *result = state->mHackerContext->FindCheckTextureOverrideResult(texture_filter_target, state->call_info);
+				if (result && result->count)
+					return matches_filter_index({result->matches, result->count});
+			}
 			TextureOverrideMatches matches;
 			bool resource_found;
 
@@ -5137,7 +5303,23 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 				resource_found = find_native_output_filter_overrides(texture_filter_target, state, &matches);
 			else
 				return texture_filter_target.TextureFilterIndex(state);
-			return resource_found ? matches_filter_index(matches) : -0.0f;
+
+			// If there is no resource bound we want to return a special value that
+			// is distinct from simply not finding a texture override section. For
+			// backwards compatibility we use negative zero -0.0, because any
+			// existing fixes that test for zero/non-zero to check if a matching
+			// [TextureOverride] is present would expect an unbound texture to
+			// never have a hash and therefore be equal to 0, and -0.0 *is* equal
+			// to +0, so these will continue to work. To explicitly test for an
+			// unassigned resource, use this HLSL to reinterpret the values as
+			// integers and check the sign bit:
+			//
+			// if (asint(IniParams[0].x) == asint(-0.0)) { ... }
+			//
+			if (!resource_found)
+				return -0.0f;
+
+			return matches_filter_index(matches);
 		}
 
 		case ResourceCopyTargetEvaluationMode::VARIABLE:
@@ -5162,8 +5344,9 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 		case ResourceCopyTargetEvaluationMode::RESOURCE_MIPS:
 			return texture_filter_target.GetResourceMips(state);
 
+		case ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE:
 		case ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE:
-			return texture_filter_target.GetResourceHammingDistance(state);
+			return texture_filter_target.GetResourceTextureDistance(state);
 
 		case ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS:
 			return (float)texture_filter_target.GetResourceBindFlags(state);
@@ -5607,17 +5790,12 @@ CommandListState::~CommandListState()
 
 #pragma region WindowCursorHelpers
 
-static HWND CommandListWindow()
-{
-	return ShimNative() ? VkShimPresentWindow() : G->hWnd;
-}
-
 static void UpdateWindowInfo(CommandListState *state)
 {
 	if (state->window_rect.right)
 		return;
 
-	if (HWND window = CommandListWindow())
+	if (HWND window = CommandListWindow(state))
 		CursorUpscalingBypass_GetClientRect(window, &state->window_rect);
 	else
 		LogDebug("UpdateWindowInfo: No hWnd\n");
@@ -5633,7 +5811,7 @@ static void UpdateCursorInfo(CommandListState *state)
 	CursorUpscalingBypass_GetCursorInfo(&state->cursor_info);
 	state->cursor_window_coords = state->cursor_info.ptScreenPos;
 
-	if (HWND window = CommandListWindow())
+	if (HWND window = CommandListWindow(state))
 		CursorUpscalingBypass_ScreenToClient(window, &state->cursor_window_coords);
 	else
 		LogDebug("UpdateCursorInfo: No hWnd\n");
@@ -9379,6 +9557,8 @@ void ResourceFilter::CopyMetadataFrom(const ResourceFilter& src)
 {
 	is_empty = src.is_empty;
 
+	match_fingerprint = src.match_fingerprint;
+	match_distance = src.match_distance;
 	match_dhash = src.match_dhash;
 	match_format = src.match_format;
 	match_confidence = src.match_confidence;
@@ -11022,6 +11202,11 @@ size_t CustomResourcePool::GetElementIndex(float id, bool use_ring_index, bool i
 	}
 }
 
+uint32_t CustomResourcePool::GetSlotKey(size_t slot) const
+{
+	return index_map && slot < index_table.size() ? index_table[slot].key : UINT32_MAX;
+}
+
 CustomResource* CustomResourcePool::GetResource(float id, bool template_lookup, bool use_ring_index, bool is_assignment)
 {
 	if (source_pool)
@@ -11032,6 +11217,11 @@ CustomResource* CustomResourcePool::GetResource(float id, bool template_lookup, 
 	if (template_lookup)
 		return resource_template;
 
+	return GetLocalResource(id, use_ring_index, is_assignment);
+}
+
+CustomResource* CustomResourcePool::GetLocalResource(float id, bool use_ring_index, bool is_assignment)
+{
 	size_t pool_index = GetElementIndex(id, use_ring_index, is_assignment);
 
 	if (pool_index == SIZE_MAX)
@@ -11184,6 +11374,11 @@ void CustomResourcePool::ResetPool(bool reset_elements)
 
 	// Reset index state.
 	if (index_type & PoolIndexType::INDEX_TABLE_MASK) {
+		if (custom_resource_keep_log) {
+			std::erase_if(*custom_resource_keep_log, [this](const PresentationResource &target) {
+				return target.resource->pool == this && target.pool_key != UINT32_MAX;
+			});
+		}
 		last_replacement_index = elements.empty() ? 0 : pool_size - 1;
 		index_map->clear();
 	}
@@ -11855,11 +12050,15 @@ IniParserResult ResourceCopyTarget::ParseTargetMember(
 		{ L"->hammingdistance", 17, ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE, {{
 			MemberArg::Type::Filter,  // Dhash Filter
 		}} },
+		{ L"->fingerprintdistance", 21, ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE, {{
+			MemberArg::Type::Filter,
+		}} },
 	};
 
 	IniParserResult ret = SyntaxTarget::ParseTargetMember(members, target, length, temp_target, evaluation_mode, ini_namespace, scope);
 
-	if (ret == IniParserResult::TOKEN_FOUND && evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE)
+	if (ret == IniParserResult::TOKEN_FOUND && (evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_HAMMING_DISTANCE ||
+		evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE))
 		G->track_texture_subresources = true;
 
 	return ret;
@@ -12510,18 +12709,8 @@ InitialTexturesSnapshot::~InitialTexturesSnapshot()
 
 void InitialTexturesSnapshot::ResetMatches()
 {
-	if (!active)
-		return;
-
-	for (UINT slot = first_srv_slot; slot <= last_srv_slot; ++slot)
-	{
-		if (initial_textures[slot])
-		{
-			// Reset the best accepted Hamming distance for this slot.
-			// 65 indicates that no matching filter has been accepted.
-			hamming_distance[slot] = 65;
-		}
-	}
+	if (active)
+		std::fill(accepted.begin() + first_srv_slot, accepted.begin() + last_srv_slot + 1, Match{});
 }
 
 // Release the references acquired by the most recent snapshot and reset its state.
@@ -12538,11 +12727,9 @@ void InitialTexturesSnapshot::Clear()
 			// Release the reference acquired by PSGetShaderResources.
 			initial_textures[slot]->Release();
 			initial_textures[slot] = nullptr;
-			dhash_state[slot] = SlotDhash::UNKNOWN;
-
-			// Reset the best accepted Hamming distance for this slot.
-			// 65 indicates that no matching filter has been accepted.
-			hamming_distance[slot] = 65;
+			srv_format[slot] = DXGI_FORMAT_UNKNOWN;
+			if (dhashes) (*dhashes)[slot].view = nullptr;
+			if (fingerprints) (*fingerprints)[slot].view = nullptr;
 		}
 	}
 
@@ -12640,14 +12827,8 @@ void InitialTexturesSnapshot::SnapshotInitialTextures(CommandListState* state)
 		// These references are retained by the cache until next SnapshotInitialTextures or Clear.
 		GetCommandListSrvs(state, L'p', first, count, initial_textures.data() + first);
 
-		// Initialize the best Hamming distance for each captured, non-null initial SRV.
-		// A value of 65 means no filter has matched yet.
-		for (UINT i = first; i < first + count; ++i)
-		{
-			if (initial_textures[i])
-				hamming_distance[i] = 65;
-		}
 	}
+	ResetMatches();
 }
 
 // Capture the initial pixel-shader SRV references for the current draw.
@@ -12734,109 +12915,81 @@ void RestoreInitialTexturesOperation::run(CommandListState* state)
 	snapshot.ResetMatches();
 }
 
-// Calculate the Hamming distance between a filter and each captured
-// initial SRV whose format matches the filter.
-// Returns the smallest valid distance, or 65 if no comparison succeeds.
-unsigned FindBestMatchingTextureDistance(CommandListState* state, ResourceFilter* slot_filter, std::array<uint8_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>& distances)
+static unsigned texture_distance(const ResourceFilter &filter, const TextureHash &hash)
 {
-	// Initialize every slot as having no valid comparison.
-	// This also excludes undeclared slots and slots without initial SRVs.
-	distances.fill(65);
+	if (filter.match_fingerprint)
+		return filter.match_fingerprint->distance(std::get<TextureFingerprint>(hash.value));
+	return HammingDistance(filter.match_dhash, std::get<uint64_t>(hash.value));
+}
 
-	InitialTexturesSnapshot& snapshot = state->mHackerContext->GetInitialTexturesSnapshot();
-	using SlotDhash = InitialTexturesSnapshot::SlotDhash;
+static unsigned find_best_texture(CommandListState *state, const ResourceFilter &filter,
+	std::array<unsigned, InitialTexturesSnapshot::SLOT_COUNT> &distances)
+{
+	auto &snapshot = state->mHackerContext->GetInitialTexturesSnapshot();
+	const bool fingerprint = filter.match_fingerprint.has_value();
+	auto &cache = fingerprint ? snapshot.fingerprints : snapshot.dhashes;
+	if (!cache)
+		cache = std::make_unique<InitialTexturesSnapshot::Queries>();
 
-	unsigned best_distance = 65;
+	std::array<TextureHashQuery*, InitialTexturesSnapshot::SLOT_COUNT> requests;
+	UINT count = 0;
+	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
+		auto *srv = snapshot.initial_textures[slot];
+		if (!srv)
+			continue;
+		auto &format = snapshot.srv_format[slot];
+		if (format == DXGI_FORMAT_UNKNOWN) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+			srv->GetDesc(&desc);
+			format = desc.Format;
+		}
+		if (filter.match_format != DXGI_FORMAT_UNKNOWN && format != filter.match_format)
+			continue;
+		auto &query = (*cache)[slot];
+		if (query.view)
+			continue;
+		query = {};
+		query.view = srv;
+		if (fingerprint)
+			query.hash.value = TextureFingerprint{};
+		srv->GetResource(&query.resource);
+		if (query.resource)
+			requests[count++] = &query;
+	}
+	if (count) {
+		GetTextureHashes(state->mHackerContext, {requests.data(), count});
+		for (UINT i = 0; i < count; ++i)
+			requests[i]->resource->Release();
+	}
+
+	distances.fill(UINT_MAX);
+	unsigned best = UINT_MAX, second = UINT_MAX;
+	UINT winner = 0;
 	bool pending = false;
-
-	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot)
-	{
-		ID3D11ShaderResourceView* initial_srv = snapshot.initial_textures[slot];
-
-		// Only slots containing an initial SRV can participate in matching.
-		if (!initial_srv)
+	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
+		auto &query = (*cache)[slot];
+		if (!query.view || (filter.match_format != DXGI_FORMAT_UNKNOWN && snapshot.srv_format[slot] != filter.match_format))
 			continue;
-
-		if (snapshot.dhash_state[slot] == SlotDhash::UNKNOWN)
-		{
-			D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-			initial_srv->GetDesc(&srv_desc);
-			snapshot.srv_format[slot] = srv_desc.Format;
-			snapshot.dhash_state[slot] = SlotDhash::FORMAT_ONLY;
+		pending |= query.pending;
+		if (!query.known)
+			continue;
+		const unsigned distance = texture_distance(filter, query.hash);
+		distances[slot] = distance;
+		if (distance < best) {
+			second = best;
+			best = distance;
+			winner = slot;
+		} else if (fingerprint && distance < second && (distance != best ||
+			query.sample != (*cache)[winner].sample)) {
+			second = distance;
 		}
-
-		// If match_format is provided, only compare textures with the same SRV format as the filter.
-		if (slot_filter->match_format != DXGI_FORMAT_UNKNOWN && snapshot.srv_format[slot] != slot_filter->match_format)
-			continue;
-
-		if (snapshot.dhash_state[slot] == SlotDhash::FORMAT_ONLY)
-		{
-			// Retrieve the initial resource so its dHash can be calculated.
-			ID3D11Resource* initial_resource = nullptr;
-			initial_srv->GetResource(&initial_resource);
-
-			bool has_dhash = false, waiting = false;
-			if (initial_resource)
-			{
-				has_dhash = GetDhash(state->mHackerContext, initial_resource, G->dhash_mip_size, G->dhash_allow_rehash, snapshot.dhash[slot], initial_srv, &waiting);
-				initial_resource->Release();
-			}
-
-			snapshot.dhash_state[slot] = has_dhash ? SlotDhash::KNOWN : waiting ? SlotDhash::PENDING : SlotDhash::NONE;
-		}
-
-		pending |= snapshot.dhash_state[slot] == SlotDhash::PENDING;
-		// A failed dHash calculation makes this slot ineligible for matching.
-		if (snapshot.dhash_state[slot] != SlotDhash::KNOWN)
-			continue;
-
-		// Store this filter's distance for the slot.
-		const unsigned distance = HammingDistance(slot_filter->match_dhash, snapshot.dhash[slot]);
-
-		// Keep track of the smallest valid distance across all eligible slots.
-		distances[slot] = static_cast<uint8_t>(distance);
-
-		if (distance < best_distance)
-			best_distance = distance;
 	}
-
-	return pending && best_distance != 0 ? 65 : best_distance;
+	if (!fingerprint)
+		return pending && best != 0 ? UINT_MAX : best;
+	// Repeated bindings of one sample may tie. Distinct samples must have a clear winner.
+	return pending || best == UINT_MAX || 2 * best >= second ? UINT_MAX : best;
 }
 
-// Replace the initial SRVs whose distance equals the best distance found for the current filter,
-// provided that distance is no worse than the best distance accepted for each slot.
-void SlotFilterOperation::ReplaceBestMatchingTextures(
-	CommandListState* state, const ResourceCopyInfo& source_info, const std::array<uint8_t, SLOT_COUNT>& distances, unsigned best_distance
-)
-{
-	InitialTexturesSnapshot& snapshot = state->mHackerContext->GetInitialTexturesSnapshot();
-
-	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot)
-	{
-		// Only slots with a captured initial SRV are eligible for replacement.
-		if (!snapshot.initial_textures[slot])
-			continue;
-
-		const uint8_t distance = distances[slot];
-
-		// Replace only slots tied at this filter's global best distance.
-		if (distance != best_distance || distance > snapshot.hamming_distance[slot])
-			continue;
-
-		// Configure the inherited destination to target this pixel-shader slot.
-		dst.slot = slot;
-
-		// Use the base resource-copy operation to create and bind the compatible SRV reference in the destination slot.
-		CopyResourceToResource(state, source_info);
-
-		// A less accurate filter cannot replace this match later in the draw.
-		snapshot.hamming_distance[slot] = distance;
-	}
-}
-
-// Find the best matching initial texture slots for this filter and replace
-// every slot tied at the best distance when the match is within the confidence
-// threshold and at least as close as that slot's previously accepted match.
 void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 {
 	if (!state || !state->mHackerContext || !dst.slot_filter)
@@ -12861,19 +13014,14 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 
 	ResourceFilter* slot_filter = dst.GetSlotFilter();
 
-	// Convert confidence into the maximum acceptable Hamming distance.
-	// For example, 0.75 confidence permits a distance of 16.
-	// The comparison below is inclusive: a distance equal to this limit is accepted.
-	const unsigned max_distance = static_cast<unsigned>((1.0f - slot_filter->match_confidence) * 64.0f);
-
-	std::array<uint8_t, SLOT_COUNT> distances;
-
-	// Pass 1: calculate the filter's distance against every eligible
-	// initial SRV in the shared snapshot and identify the global best distance.
-	const unsigned best_distance = FindBestMatchingTextureDistance(state, slot_filter, distances);
-
-	// Reject the filter if no valid match was found within the threshold.
-	if (best_distance > max_distance)
+	if (slot_filter->match_distance < 0)
+		return;
+	const bool fingerprint = slot_filter->match_fingerprint.has_value();
+	const unsigned limit = fingerprint ? unsigned(slot_filter->match_distance) :
+		static_cast<unsigned>((1.0f - slot_filter->match_confidence) * 64.0f);
+	std::array<unsigned, SLOT_COUNT> distances;
+	const unsigned best = find_best_texture(state, *slot_filter, distances);
+	if (best > limit)
 		return;
 
 	ResourceCopyInfo source_info;
@@ -12885,7 +13033,15 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 	if (!source_info.resource && src.type != ResourceCopyTargetType::EMPTY)
 		return;
 
-	ReplaceBestMatchingTextures(state, source_info, distances, best_distance);
+	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
+		auto &previous = snapshot.accepted[slot];
+		// An accepted fingerprint takes precedence across metrics, regardless of command order.
+		if (distances[slot] != best || (previous.fingerprint == fingerprint ? best > previous.distance : previous.fingerprint))
+			continue;
+		dst.slot = slot;
+		if (CopyResourceToResource(state, source_info))
+			previous = {best, fingerprint};
+	}
 }
 
 void SlotFilterOperation::run(CommandListState* state)
@@ -14430,8 +14586,12 @@ void ResourceCopyTarget::StoreInCustomResource(CommandListState *state, const Re
 
 	if (custom_resource_undo_log) {
 		save_custom_resource_for_undo(custom_resource);
-		if (custom_resource_keep_log && presentation_owned_depth)
-			custom_resource_keep_log->push_back(custom_resource);
+		if (custom_resource_keep_log && presentation_owned_depth) {
+			// A later write in this pass can reuse the same slot for another key.
+			uint32_t key = pool_dynamic_index_expression
+				? custom_resource->pool->GetSlotKey(custom_resource->pool_index) : UINT32_MAX;
+			custom_resource_keep_log->push_back({ custom_resource, key });
+		}
 	}
 	if (variable_trace && custom_resource->traced)
 		trace_resource_assigned(custom_resource, binding.resource);
@@ -14508,7 +14668,7 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 		return;
 
 	if (cached_slot)
-		invalidate_resolved_slot(state, type, shader_type, slot);
+		invalidate_resolved_slots(state, type, shader_type, slot);
 
 	// Binding an output unbinds the t slots that view it, so t writes pending until now must land before it:
 	bool output_bind = type == ResourceCopyTargetType::STREAM_OUTPUT
@@ -14865,7 +15025,7 @@ void ResourceCopyTarget::FindTextureOverridesForResource(CommandListState *state
 }
 
 // The filter_index of the highest priority match for a resource that was bound.
-static float matches_filter_index(TextureOverrideMatches &matches)
+static float matches_filter_index(std::span<TextureOverride *const> matches)
 {
 	// A resource was bound, but no matching texture override was found:
 	if (matches.empty())
@@ -14878,7 +15038,7 @@ static float matches_filter_index(TextureOverrideMatches &matches)
 	// appearing in the same namespace or with a given prefix (but we don't
 	// want to do string processing on the namespace here - the candidates
 	// should already be narrowed down during ini parsing):
-	for (auto rit = matches.rbegin(); rit != matches.rend(); rit++) {
+	for (auto rit = matches.rbegin(); rit != matches.rend(); ++rit) {
 		if ((*rit)->filter_index != FLT_MAX)
 			return (*rit)->filter_index;
 	}
@@ -14930,6 +15090,13 @@ float ResourceCopyTarget::GetResourceId(CommandListState* state)
 
 	if (!resolved->info.resource)
 		return 0.0f;
+
+	// Stream output and vertex bindings can wrap the same game range with different sizes.
+	if (state->shim && !ShimNative() && ShimResourceOf(resolved->info.resource)->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+		const auto &identity = static_cast<ShimBuffer*>(resolved->info.resource)->game_identity;
+		if (identity.serial)
+			return EncodeFloat30(crc32c_hw(0, &identity, sizeof(identity)));
+	}
 
 	// Hash 64-bit pointer to mix bits
 	uint64_t hash = HashPointer(resolved->info.resource);
@@ -15304,50 +15471,28 @@ float ResourceCopyTarget::GetResourceMips(CommandListState* state)
 	}, custom_resource);
 }
 
-float ResourceCopyTarget::GetResourceHammingDistance(CommandListState* state)
+float ResourceCopyTarget::GetResourceTextureDistance(CommandListState* state)
 {
-	float ret = ResourcePropertyResult::UNKNOWN;
-
-	uint64_t resource_dhash = 0;
-	bool has_resource_dhash = false;
+	auto *target = member_args[0].filter.get();
+	auto *filter = target ? target->GetFilter() : nullptr;
+	const bool fingerprint = evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_FINGERPRINT_DISTANCE;
+	if (!filter || filter->match_distance < 0 || filter->match_fingerprint.has_value() != fingerprint)
+		return ResourcePropertyResult::UNKNOWN;
 
 	ResourceCopyInfo info;
-	ID3D11Resource* resource = GetResource(state, &info);
-	ID3D11View* view = info.view;
-
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	resource.Attach(GetResource(state, &info));
+	Microsoft::WRL::ComPtr<ID3D11View> view;
+	view.Attach(info.view);
 	if (!resource)
-	{
-		ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
-		goto cleanup;
-	}
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
-	has_resource_dhash = GetDhash(state->mHackerContext, resource, G->dhash_mip_size, G->dhash_allow_rehash, resource_dhash, view);
-
-	if (has_resource_dhash)
-	{
-		auto* target_ptr = member_args[0].filter.get();
-
-		if (target_ptr)
-		{
-			ResourceFilter* resource_filter = target_ptr->GetFilter();
-
-			if (resource_filter)
-			{
-				const uint64_t reference_dhash = resource_filter->match_dhash;
-				ret = static_cast<float>(HammingDistance(reference_dhash, resource_dhash));
-			}
-		}
-	}
-
-cleanup:
-
-	if (resource)
-		resource->Release();
-
-	if (view)
-		view->Release();
-
-	return ret;
+	TextureHashQuery query{resource.Get(), view.Get()};
+	if (fingerprint)
+		query.hash.value = TextureFingerprint{};
+	auto *request = &query;
+	GetTextureHashes(state->mHackerContext, {&request, 1});
+	return query.known ? float(texture_distance(*filter, query.hash)) : ResourcePropertyResult::UNKNOWN;
 }
 
 // Returns the D3D11_BIND_FLAGs of a resource.
@@ -16820,7 +16965,7 @@ void ClearViewCommand::clear_unknown_view(ID3D11View *view, CommandListState *st
 			COMMAND_LIST_LOG(state, "  clearing UAV (float)\n");
 			state->mOrigContext1->ClearUnorderedAccessViewFloat(uav, fval);
 		}
-		state->mHackerContext->InvalidateViewBuffer(uav);
+		state->mHackerContext->InvalidateViewWrite(uav);
 		Profiling::views_cleared++;
 	}
 
@@ -16977,8 +17122,11 @@ void ResourceCopyOperation::NoteFailedView(CommandListState *state, const Resour
 	failed_view = { resource, ViewTargetType(state, target), stride, offset, size, format, options };
 }
 
-static bool ViewMatchesResource(ID3D11View *view, ID3D11Resource *resource)
+static bool ViewMatchesResource(const CommandListState *state, ID3D11View *view, ID3D11Resource *resource)
 {
+	if (state->shim)
+		return ShimViewOf(view)->resource11 == resource;
+
 	ID3D11Resource *tmp_resource = NULL;
 
 	view->GetResource(&tmp_resource);
@@ -17005,8 +17153,7 @@ static ResourceCopyTargetType EquivTarget(ResourceCopyTargetType type)
 
 // The source's own view, if it is a view of dst_resource of the kind the
 // destination takes. A custom resource holds a view of any kind; a pipeline
-// slot needs one of its own kind, which only a QueryInterface can confirm,
-// since the target type a view came from says nothing about what it is.
+// slot needs one of its own kind, regardless of the target it came from.
 //
 // Widening the target type comparison this replaces to also accept a custom
 // resource on either side would be shorter, but SetResource casts a view
@@ -17022,9 +17169,10 @@ static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState
 {
 	ResourceCopyTargetType type = dst->type;
 	const IID *iid;
+	ShimView::Kind kind;
 	void *typed = NULL;
 
-	if (!view || !ViewMatchesResource(view, resource))
+	if (!view || !ViewMatchesResource(state, view, resource))
 		return NULL;
 
 	if (type == ResourceCopyTargetType::THIS_RESOURCE) {
@@ -17038,19 +17186,26 @@ static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState
 			return view;
 		case ResourceCopyTargetType::SHADER_RESOURCE:
 			iid = &__uuidof(ID3D11ShaderResourceView);
+			kind = ShimView::SRV;
 			break;
 		case ResourceCopyTargetType::RENDER_TARGET:
 			iid = &__uuidof(ID3D11RenderTargetView);
+			kind = ShimView::RTV;
 			break;
 		case ResourceCopyTargetType::DEPTH_STENCIL_TARGET:
 			iid = &__uuidof(ID3D11DepthStencilView);
+			kind = ShimView::DSV;
 			break;
 		case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 			iid = &__uuidof(ID3D11UnorderedAccessView);
+			kind = ShimView::UAV;
 			break;
 		default:
 			return NULL;
 	}
+
+	if (state->shim)
+		return ShimViewOf(view)->kind == kind ? view : nullptr;
 
 	if (FAILED(view->QueryInterface(*iid, &typed)))
 		return NULL;
@@ -17076,12 +17231,12 @@ static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState
 // the cache's by this operation, or by the custom resource being copied to.
 // Nothing in between takes one of its own:
 // SetResource() and the batches AddRef() what they are handed.
-void ResourceCopyOperation::CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
 {
-	CopyResourceToTarget(state, dst, src_info, deferred);
+	return CopyResourceToTarget(state, dst, src_info, deferred);
 }
 
-void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
 {
 	if (!src_info.resource) {
 		COMMAND_LIST_LOG(state, "  Copy source was NULL\n");
@@ -17092,13 +17247,14 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 			// something that doesn't exist. This behaviour can be
 			// overridden with the unless_null keyword.
 			SetOrDeferResource(state, dst_target, ResourceCopyInfo(), deferred);
+			return true;
 		}
-		return;
+		return false;
 	}
 
 	ResourceCopyCache cache;
 	if (!PrepareDestination(state, dst_target, &src_info, &cache))
-		return;
+		return false;
 
 	cache.source_dimension = FillInMissingInfo(src.type, src_info.resource, &src_info, &cache.view_byte_count);
 
@@ -17155,7 +17311,7 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 
 	if (have_destination) {
 		dst_info.TakeLayoutFrom(src_info);
-		BindCopyResult(state, dst_target, src_info, cache, &dst_info, deferred);
+		have_destination = BindCopyResult(state, dst_target, src_info, cache, &dst_info, deferred);
 	}
 
 	// A cached view holds a reference on its resource until the next run.
@@ -17166,6 +17322,7 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 		(*cache.view)->Release();
 		*cache.view = NULL;
 	}
+	return have_destination;
 }
 
 // Settles where this copy caches what it creates,
@@ -17380,7 +17537,7 @@ void ResourceCopyOperation::ReferenceSource(CommandListState* state, ResourceCop
 		dst_info->view = UsableRefView(&dst_target, state, src_info->view, dst_info->resource);
 	}
 	if (!dst_info->view && *cache.view) {
-		if (ViewMatchesResource(*cache.view, dst_info->resource)) {
+		if (ViewMatchesResource(state, *cache.view, dst_info->resource)) {
 			dst_info->view = *cache.view;
 		} else {
 			LogDebug("Resource copying: Releasing stale view cache\n");
@@ -17390,7 +17547,7 @@ void ResourceCopyOperation::ReferenceSource(CommandListState* state, ResourceCop
 	}
 }
 
-void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred)
+bool ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred)
 {
 	if (cache.video_destination && !dst_info->view) {
 		auto video_lock = cache.custom_resource->LockVideo();
@@ -17428,9 +17585,9 @@ void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopy
 						dst_info->stride, dst_info->offset, dst_info->format, src_info.size, options);
 			}
 		}
-		// Not checking for NULL return as view's are not applicable to
-		// all types. Legitimate failures are logged.
 		*cache.view = dst_info->view;
+		if (!dst_info->view && dst_target.slot_filter)
+			return false;
 	}
 
 	// SetResource supports branching to SetConstantBuffers1 when a buffer range is specified.
@@ -17453,6 +17610,7 @@ void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopy
 		SetOrDeferResource(state, dst_target, *dst_info, deferred);
 	if ((options & ResourceCopyOptions::SET_VIEWPORT) && dst_info->resource)
 		SetViewportFromResource(state, dst_info->resource);
+	return true;
 }
 
 void ResourceCopyOperation::CopyResourceToPool(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred)
@@ -17541,15 +17699,10 @@ static ID3D11View *borrow_reference_view(const ResourceCopyOperation &op, const 
 {
 	if (!live_resource(source, state))
 		return nullptr;
-	if (source.view) {
-		if (!state->shim)
-			return UsableRefView(&op.dst, state, source.view, source.resource);
-		const auto *view = ShimViewOf(source.view);
-		const auto kind = op.dst.type == ResourceCopyTargetType::SHADER_RESOURCE ? ShimView::SRV : ShimView::UAV;
-		return view->resource11 == source.resource && view->kind == kind ? source.view : nullptr;
-	}
+	if (source.view)
+		return UsableRefView(&op.dst, state, source.view, source.resource);
 	// The operation's cached view can predate a device change.
-	return op.cached_view && ViewMatchesResource(op.cached_view, source.resource) ? op.cached_view : nullptr;
+	return op.cached_view && ViewMatchesResource(state, op.cached_view, source.resource) ? op.cached_view : nullptr;
 }
 
 CommandProgram::Value::Value(CommandListExpression &source) : expression(&source)
@@ -17573,10 +17726,10 @@ CommandProgram::Value::Value(CommandListExpression &source) : expression(&source
 	}
 }
 
-inline float CommandProgram::Value::evaluate(CommandListState *state) const
+inline float CommandProgram::Value::evaluate(CommandListState *state, HackerDevice *device) const
 {
 	if (!right)
-		return expression->evaluate(state);
+		return expression->evaluate(state, device);
 	if (!operation)
 		return *right;
 	return apply_operator(*operation, left ? *left : std::numeric_limits<float>::quiet_NaN(), *right);
@@ -17697,7 +17850,7 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 			return false;
 		if (kind == Srv) {
 			const auto resolved = copy.dst.ResolveSlot(state);
-			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, resolved);
+			invalidate_resolved_slots(state, copy.dst.type, copy.dst.shader_type, resolved);
 			auto *srv = static_cast<ID3D11ShaderResourceView*>(view);
 			context->SetShaderResources(stage, resolved, 1, &srv);
 		} else {
@@ -17743,7 +17896,7 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 				first = size ? offset / 16 : 0;
 				count = size / 16;
 			}
-			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, slot);
+			invalidate_resolved_slots(state, copy.dst.type, copy.dst.shader_type, slot);
 		}
 		context->SetConstantBuffers(stage, slot, 1, &buffer, &first, &count);
 	}
@@ -18133,6 +18286,10 @@ void CommandProgram::plan_caches()
 				test.cache = index;
 				pc = next;
 			}
+			// CachePlan accepts only constants, globals and IniParams. If these
+			// tests can reach the end, they can run before a draw state exists.
+			if (!start && code[pc].target == code.size())
+				guarded = true;
 			if (simple && pc == start)
 				continue;
 			first.op = Op::CachedBranch;
@@ -18175,15 +18332,17 @@ float CommandProgram::assignment_value(const Instruction &inst, CommandListState
 	return slot.value;
 }
 
-uint32_t CommandProgram::branch(uint32_t pc, CommandListState *state) const
+uint32_t CommandProgram::branch(uint32_t pc, CommandListState *state, HackerDevice *device) const
 {
 	const uint16_t index = code[pc].cache;
+	if (!index)
+		return values[code[pc].operand].evaluate(state, device) ? pc + 1 : code[pc].target;
 	bool hit;
 	auto &slot = caches[index - 1].lookup(hit);
 	if (!hit) {
 		do {
 			const auto &test = code[pc];
-			pc = values[test.operand].evaluate(state) ? pc + 1 : test.target;
+			pc = values[test.operand].evaluate(state, device) ? pc + 1 : test.target;
 		} while (pc < code.size() && code[pc].op == Op::BranchFalse && code[pc].cache == index);
 		slot.next = pc;
 	}
@@ -18616,7 +18775,7 @@ bool ShaderResourceBindBatch::TryBindReferences(CommandListState *state, unsigne
 	}
 	Profiling::resource_reference_copies += (unsigned)operations.size();
 	BindCommandListSrvs(state, shader_type, first, count, views);
-	invalidate_resolved_resources(state);
+	invalidate_resolved_slots(state, ResourceCopyTargetType::SHADER_RESOURCE, shader_type, first, count);
 	return true;
 }
 
@@ -18637,7 +18796,7 @@ void ShaderResourceBindBatch::run(CommandListState *state)
 	if (null_only && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG) {
 		static ID3D11ShaderResourceView *const null_views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
 		BindCommandListSrvs(state, shader_type, first, count, null_views);
-		invalidate_resolved_resources(state);
+		invalidate_resolved_slots(state, ResourceCopyTargetType::SHADER_RESOURCE, shader_type, first, count);
 		return;
 	}
 
@@ -18952,8 +19111,6 @@ static bool expression_reads_pipeline(CommandListEvaluatable *node)
 	return false;
 }
 
-static bool is_frame_state_expression(const CommandListEvaluatable *node);
-
 // Reading what is in a resource waits for the GPU or depends on the draws of
 // the game, which a boundary pass must not
 static bool reads_resource_contents(ResourceCopyTargetEvaluationMode mode)
@@ -18961,7 +19118,8 @@ static bool reads_resource_contents(ResourceCopyTargetEvaluationMode mode)
 	using Mode = ResourceCopyTargetEvaluationMode;
 	const unsigned contents = (unsigned)Mode::RESOURCE_UINT | (unsigned)Mode::RESOURCE_FLOAT
 		| (unsigned)Mode::RESOURCE_REGION | (unsigned)Mode::RESOURCE_REGION_HASH
-		| (unsigned)Mode::RESOURCE_SPATIAL_HASH | (unsigned)Mode::RESOURCE_HAMMING_DISTANCE;
+		| (unsigned)Mode::RESOURCE_SPATIAL_HASH | (unsigned)Mode::RESOURCE_HAMMING_DISTANCE
+		| (unsigned)Mode::RESOURCE_FINGERPRINT_DISTANCE;
 	return ((unsigned)mode & contents) != 0;
 }
 
@@ -19011,6 +19169,8 @@ static bool is_frame_state_expression(const CommandListEvaluatable *node)
 // post lists of a section, and those it calls into are judged on their own
 static bool command_is_frame_state(CommandListCommand *command)
 {
+	if (auto capture = dynamic_cast<CaptureMouseCommand *>(command))
+		return capture->output != nullptr;
 	if (auto branch = dynamic_cast<IfCommand *>(command))
 		return is_frame_state_expression(branch->expression.evaluatable.get());
 	if (dynamic_cast<RunExplicitCommandList *>(command) || dynamic_cast<RunLinkedCommandList *>(command)
@@ -19055,7 +19215,8 @@ static bool is_frame_state_list(CommandList *list, unsigned depth, std::unordere
 		return entry->second;
 
 	for (const auto &command : list->commands) {
-		if (!command->frame_state) {
+		// WHEEL writes at the boundary but still needs the presentation pass to publish its region.
+		if (!command->frame_state || dynamic_cast<CaptureMouseCommand *>(command.get())) {
 			if (first_other && !*first_other)
 				*first_other = command.get();
 			return false;
@@ -19267,6 +19428,694 @@ static void visit_command_lists(CommandList *list, unsigned depth, std::unordere
 			}
 		}
 	}
+}
+
+static bool palette_runs(CommandList *list, const CommandListVariable *count, const std::unordered_map<const float*, UINT> &writes,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files);
+
+static bool palette_input(CommandListEvaluatable *node, const std::unordered_map<const float*, UINT> &writes,
+		const PaletteDeclaration::Guard::Assignments *assignments = nullptr)
+{
+	if (auto *op = dynamic_cast<CommandListOperator*>(node))
+		return is_deterministic_operator(op) && (!op->lhs || palette_input(op->lhs.get(), writes, assignments)) &&
+			palette_input(op->rhs.get(), writes, assignments);
+	auto *operand = dynamic_cast<CommandListOperand*>(node);
+	return operand && (operand->type == ParamOverrideType::VALUE ||
+		(operand->type == ParamOverrideType::VARIABLE && expression_is_stateless(operand) &&
+			(!writes.contains(operand->var_ftarget) || (assignments && assignments->contains(operand->var_ftarget)))));
+}
+
+// This describes an INI declaration. Traversing both sides of a condition
+// cannot establish whether the override or the merger actually ran.
+bool CommandListPaletteRange(CommandList *list, const PaletteDeclaration::Inputs &inputs,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files)
+{
+	const auto &[offset, count, scale, merger] = inputs;
+	std::unordered_set<CommandList*> seen;
+	std::unordered_map<const float*, UINT> writes;
+	bool found = false, ambiguous = false;
+	visit_command_lists(list, 0, seen, [&](CommandList *child) {
+		VariableAssignment *previous = nullptr;
+		VariableAssignment *factor = nullptr;
+		for (const auto &command : child->commands) {
+			auto *assignment = dynamic_cast<VariableAssignment*>(command.get());
+			if (assignment && assignment->var)
+				++writes[&assignment->var->fval];
+			if (scale && assignment && assignment->var == scale) {
+				factor = assignment;
+			} else if (auto *run = dynamic_cast<RunCustomShaderCommand*>(command.get());
+					merger && run && run->custom_shader == merger) {
+				if (factor)
+					range.scales.push_back(factor->expression.evaluatable);
+				else
+					range.scale_known = false;
+			} else if (!assignment && !dynamic_cast<ResourceCopyOperation*>(command.get())) {
+				factor = nullptr;
+			}
+			if (assignment && (assignment->var == offset || assignment->var == count)) {
+				if (!previous) {
+					previous = assignment;
+					continue;
+				}
+				auto *a = previous, *b = assignment;
+				if (a->var == count)
+					std::swap(a, b);
+				float start, size;
+				if (a->var != offset || b->var != count || !a->expression.static_evaluate(&start) ||
+						!b->expression.static_evaluate(&size) || !(start >= 0 && start < 16777216 &&
+						size >= 1 && size <= 256 && start == UINT(start) && size == UINT(size)) ||
+						(found && (range.first != UINT(start) || range.count != UINT(size)))) {
+					ambiguous = true;
+					return;
+				}
+				range.first = UINT(start);
+				range.count = UINT(size);
+				found = true;
+				previous = nullptr;
+			} else if (previous) {
+				ambiguous = true;
+				return;
+			}
+		}
+		ambiguous |= previous != nullptr;
+	});
+	if (!found || ambiguous)
+		return false;
+	if ((scale || merger) && range.scales.empty())
+		range.scale_known = false;
+	for (const auto &expression : range.scales)
+		if (!palette_input(expression.get(), writes))
+			range.scale_known = false;
+	if (!palette_runs(list, count, writes, range, files))
+		range.runs.clear();
+	return true;
+}
+
+CustomResource *ResourceCopyOperation::StaticFileReference() const
+{
+	if (typeid(*this) != typeid(ResourceCopyOperation) || options != ResourceCopyOptions::REFERENCE ||
+			src.type != ResourceCopyTargetType::CUSTOM_RESOURCE || src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
+		return nullptr;
+	auto *file = src.StaticCustomResource();
+	if (!file || file->filename.empty() || file->written_by_command_list || file->pool)
+		return nullptr;
+	return file;
+}
+
+std::optional<PaletteDeclaration::Texture> PaletteDeclaration::Texture::FromOverride(
+		TextureOverride &override, const CommandListVariable *detected)
+{
+	if (override.has_draw_context_match || !override.iterations.empty())
+		return std::nullopt;
+	Texture texture;
+	std::vector<Guard> guards;
+	auto visit = [&](auto &self, CommandList *list) -> bool {
+		if (!list)
+			return true;
+		if (guards.size() > MAX_COMMAND_LIST_RECURSION)
+			return false;
+		for (const auto &entry : list->ResolveCommandList()->commands) {
+			if (auto *branch = dynamic_cast<IfCommand*>(entry.get())) {
+				auto *condition = branch->expression.evaluatable.get();
+				// The registered section detects this owner at draw time, after projection.
+				if (condition && condition->as_operand && condition->as_operand->type == ParamOverrideType::VARIABLE &&
+						condition->as_operand->var_ftarget == &detected->fval) {
+					if (!self(self, branch->true_commands_pre.get()))
+						return false;
+					continue;
+				}
+				if (!palette_input(condition, {}))
+					return false;
+				guards.push_back({branch->expression.evaluatable, true});
+				if (!self(self, branch->true_commands_pre.get()))
+					return false;
+				guards.back().nonzero = false;
+				if (!self(self, branch->false_commands_pre.get()))
+					return false;
+				guards.pop_back();
+			} else {
+				auto *copy = dynamic_cast<ResourceCopyOperation*>(entry.get());
+				if (!copy || copy->dst.type != ResourceCopyTargetType::THIS_RESOURCE)
+					return false;
+				auto *file = copy->StaticFileReference();
+				if (!file)
+					return false;
+				texture.choices.push_back({{file}, guards});
+			}
+		}
+		return true;
+	};
+	if (!visit(visit, &override.command_list) || texture.choices.empty())
+		return std::nullopt;
+	return texture;
+}
+
+static bool palette_value(CommandListEvaluatable *node, const PaletteDeclaration::Guard::Assignments &assignments, float &value)
+{
+	if (auto *op = dynamic_cast<CommandListOperator*>(node)) {
+		float lhs = std::numeric_limits<float>::quiet_NaN(), rhs;
+		if ((op->lhs && !palette_value(op->lhs.get(), assignments, lhs)) || !palette_value(op->rhs.get(), assignments, rhs))
+			return false;
+		value = op->evaluate(lhs, rhs);
+		return true;
+	}
+	if (auto *operand = node->as_operand; operand && operand->type == ParamOverrideType::VARIABLE) {
+		auto it = assignments.find(operand->var_ftarget);
+		if (it != assignments.end()) {
+			const auto &[condition, yes, no] = it->second;
+			float test;
+			return condition->static_evaluate(&test, StaticEvaluation::CONFIG_VALUE) &&
+				(test ? yes : no)->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE);
+		}
+	}
+	return node->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE);
+}
+
+static std::optional<bool> palette_selected(const std::vector<PaletteDeclaration::Guard> &guards,
+		const PaletteDeclaration::Registration *registration = nullptr)
+{
+	for (const auto &guard : guards) {
+		// Registration needs the projection even before the mod is enabled.
+		const auto *operand = guard.expression->as_operand;
+		if (registration && guard.nonzero && operand && operand->type == ParamOverrideType::VARIABLE &&
+				operand->var_ftarget == &registration->enabled->fval)
+			continue;
+		float value;
+		if (!(guard.assignments ? palette_value(guard.expression.get(), *guard.assignments, value) :
+				guard.expression->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE)))
+			return std::nullopt;
+		if (bool(value) != guard.nonzero)
+			return false;
+	}
+	return true;
+}
+
+std::optional<PaletteDeclaration::Texture::Binding> PaletteDeclaration::Texture::Resolve(UINT run, const FilterValues &filters) const
+{
+	for (const auto &choice : std::views::reverse(choices)) {
+		if (choice.first_run > run)
+			continue;
+		auto active = palette_selected(choice.guards);
+		if (!active)
+			return Binding{};
+		if (!*active)
+			continue;
+		bool matched = true;
+		for (const auto &filter : choice.filters) {
+			auto it = filters.find(filter.slot);
+			if (it == filters.end())
+				return Binding{};
+			if ((it->second == filter.index) != filter.equal) {
+				matched = false;
+				break;
+			}
+		}
+		if (matched)
+			return choice.binding;
+	}
+	return std::nullopt;
+}
+
+// Only a whole-buffer reference can relate a file range to an IA binding.
+struct PaletteBindings {
+	PaletteDeclaration &range;
+	const std::unordered_map<const float*, UINT> &writes;
+	std::vector<PaletteDeclaration::Guard> guards;
+	std::vector<PaletteDeclaration::Texture::Filter> filters;
+	std::unordered_set<const CustomResource*> references;
+	std::shared_ptr<PaletteDeclaration::Guard::Assignments> assignments;
+	UINT remaining = 4096;
+	void CheckTexture(const CheckTextureOverrideCommand &command)
+	{
+		const auto &target = command.target;
+		if (!command.run_pre_and_post_together && target.type == ResourceCopyTargetType::SHADER_RESOURCE &&
+				target.shader_type == L'p' && target.slot < 32 && !target.slot_expression && !target.slot_filter &&
+				target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE)
+			range.pixel_checks |= 1u << target.slot;
+	}
+	void Project(CommandListCommand *command, PaletteDeclaration::Files &current, UINT depth, bool known = true);
+};
+
+void PaletteBindings::Project(CommandListCommand *command, PaletteDeclaration::Files &current, UINT depth, bool known)
+{
+	using Type = ResourceCopyTargetType;
+	if (!remaining || depth > MAX_COMMAND_LIST_RECURSION) {
+		current = {};
+		return;
+	}
+	--remaining;
+	auto visit = [&](CommandList *list, PaletteDeclaration::Files &state) {
+		if (list)
+			for (auto &child : list->ResolveCommandList()->commands) {
+				Project(child.get(), state, depth + 1, known);
+				if (!remaining)
+					break;
+			}
+	};
+	if (auto *run = dynamic_cast<RunExplicitCommandList*>(command)) {
+		if (run->run_pre_and_post_together || !run->command_list_section)
+			current = {};
+		else
+			visit(&run->command_list_section->command_list, current);
+	} else if (auto *link = dynamic_cast<RunLinkedCommandList*>(command)) {
+		visit(link->link, current);
+	} else if (auto *branch = dynamic_cast<IfCommand*>(command)) {
+		auto other = current;
+		const auto &test = branch->expression.evaluatable;
+		if (auto *op = known ? dynamic_cast<equality_operatorT*>(test.get()) : nullptr) {
+			auto *left = op->lhs->as_operand;
+			float index;
+			if (left && left->type == ParamOverrideType::TEXTURE && op->rhs->static_evaluate(&index)) {
+				const auto &target = left->texture_filter_target;
+				if (target.type == Type::SHADER_RESOURCE && target.shader_type == L'p' && target.slot < 32 &&
+						!target.slot_expression && !target.slot_filter && !target.IsRange() &&
+						target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE) {
+					range.filter_slots |= 1u << target.slot;
+					filters.push_back({target.slot, index, true});
+					visit(branch->true_commands_pre.get(), current);
+					filters.back().equal = false;
+					visit(branch->false_commands_pre.get(), other);
+					filters.pop_back();
+					if (current != other)
+						current = {};
+					return;
+				}
+			}
+		}
+		known = known && palette_input(test.get(), writes);
+		// Both arms of an unconditional selector must define the same variable
+		// from stable inputs. Never execute assignments against live INI state.
+		if (known && guards.empty() && branch->true_commands_pre && branch->false_commands_pre) {
+			const auto &yes = branch->true_commands_pre->ResolveCommandList()->commands;
+			const auto &no = branch->false_commands_pre->ResolveCommandList()->commands;
+			for (size_t i = 0; i < yes.size() && i < no.size(); ++i) {
+				auto *a = dynamic_cast<VariableAssignment*>(yes[i].get());
+				auto *b = dynamic_cast<VariableAssignment*>(no[i].get());
+				if (!a || !b || !a->var || a->var != b->var)
+					continue;
+				auto count = writes.find(&a->var->fval);
+				if (count == writes.end() || count->second != 2 ||
+						!palette_input(a->expression.evaluatable.get(), writes) || !palette_input(b->expression.evaluatable.get(), writes))
+					continue;
+				if (!assignments)
+					assignments = std::make_shared<PaletteDeclaration::Guard::Assignments>();
+				assignments->try_emplace(&a->var->fval, test, a->expression.evaluatable, b->expression.evaluatable);
+			}
+		}
+		if (known)
+			guards.push_back({test, true});
+		visit(branch->true_commands_pre.get(), current);
+		if (known)
+			guards.back().nonzero = false;
+		visit(branch->false_commands_pre.get(), other);
+		if (known)
+			guards.pop_back();
+		if (current == other)
+			return;
+		// A generated position stream may replace a file-backed rest pose.
+		// The private skinning pass consumes the rest pose, not the generated UAV.
+		for (auto &[slot, base] : other.streams) {
+			auto it = current.streams.find(slot);
+			if (it == current.streams.end() || base->override_format != DXGI_FORMAT_R32G32B32_FLOAT ||
+					base->override_stride != 12 || base->filename.empty())
+				continue;
+			auto *output = it->second;
+			if (output->override_type != CustomResourceType::BUFFER || !output->filename.empty() ||
+					output->override_stride != base->override_stride || !output->written_by_command_list)
+				continue;
+			it->second = base;
+			if (current == other)
+				return;
+			it->second = output;
+		}
+		// A WWMI blend override changes the group numbers, but preserves the
+		// weights and all other mesh streams. The loader verifies the maps.
+		auto *op = dynamic_cast<identical_operatorT*>(branch->expression.evaluatable.get());
+		auto *left = op && op->lhs ? op->lhs->as_operand : nullptr;
+		auto *right = op && op->rhs ? op->rhs->as_operand : nullptr;
+		if (left && right && left->type == ParamOverrideType::TEXTURE && right->type == ParamOverrideType::TEXTURE &&
+				left->texture_filter_target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE &&
+				right->texture_filter_target.type == Type::EMPTY && !current.blend_override) {
+			auto *target = left->texture_filter_target.StaticCustomResource();
+			for (auto &[slot, resource] : other.streams) {
+				auto it = current.streams.find(slot);
+				if (!target || resource != target || it == current.streams.end() || it->second->override_format != DXGI_FORMAT_R8_UINT)
+					continue;
+				resource = it->second;
+				if (current == other) {
+					current.blend_override = target;
+					current.remapped = references.contains(target);
+					return;
+				}
+				break;
+			}
+		}
+		current = {};
+	} else if (auto *copy = dynamic_cast<ResourceCopyOperation*>(command)) {
+		const auto &dst = copy->dst;
+		if (dst.type == Type::THIS_RESOURCE) {
+			current = {};
+			return;
+		}
+		if (dst.type == Type::SHADER_RESOURCE && dst.shader_type == L'p') {
+			if (dst.slot_expression || dst.IsRange())
+				range.unsupported_pixels = UINT_MAX;
+			else if (dst.slot < 32) {
+				if (!known || dst.slot_filter || dst.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE) {
+					range.unsupported_pixels |= 1u << dst.slot;
+					return;
+				}
+				const UINT first = UINT(range.runs.size());
+				if (first && (range.material_starts.empty() || range.material_starts.back() != first))
+					range.material_starts.push_back(first);
+				PaletteDeclaration::Texture::Binding binding{copy->StaticFileReference()};
+				if (typeid(*copy) == typeid(ResourceCopyOperation)) {
+					binding.clear = copy->src.type == Type::EMPTY;
+					auto *source = copy->src.StaticCustomResource();
+					if (source && !source->pool && source->filename.empty() && source->override_type == CustomResourceType::TEXTURE2D &&
+							copy->options == ResourceCopyOptions::REFERENCE && copy->src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE)
+						binding.resource = source;
+				}
+				range.pixel_bindings[dst.slot].choices.push_back({binding, guards, first, filters});
+			}
+			return;
+		}
+		if (dst.type != Type::INDEX_BUFFER && dst.type != Type::VERTEX_BUFFER)
+			return;
+		if (dst.type == Type::VERTEX_BUFFER && copy->src.type == Type::EMPTY &&
+				!dst.IsRange() && !dst.slot_expression && !dst.slot_filter) {
+			current.streams.erase(dst.slot);
+			return;
+		}
+		const auto *source = copy->src.StaticCustomResource();
+		if (typeid(*copy) != typeid(ResourceCopyOperation) || copy->options != ResourceCopyOptions::REFERENCE ||
+				!source || copy->src.type != Type::CUSTOM_RESOURCE || dst.IsRange() || dst.slot_expression || dst.slot_filter ||
+				copy->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE ||
+				dst.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE) {
+			current = {};
+			return;
+		}
+		if (dst.type == Type::INDEX_BUFFER)
+			current.indices = source;
+		else
+			current.streams[dst.slot] = source;
+	} else if (auto *run = dynamic_cast<RunCustomShaderCommand*>(command); run && run->custom_shader) {
+		visit(&run->custom_shader->command_list, current);
+		visit(&run->custom_shader->post_command_list, current);
+	} else if (dynamic_cast<DrawCommand*>(command) || dynamic_cast<SkipCommand*>(command) ||
+			dynamic_cast<LayoutElementOperation*>(command)) {
+		return;
+	} else if (!dynamic_cast<AssignmentCommand*>(command) && !dynamic_cast<ConstantAssignmentBatch*>(command)) {
+		// A section-wide check must precede every draw on the selected path.
+		if (known && guards.empty() && filters.empty() && range.runs.empty()) {
+			if (auto *single = dynamic_cast<CheckTextureOverrideCommand*>(command))
+				CheckTexture(*single);
+			else if (auto *batch = dynamic_cast<CheckTextureOverrideBatch*>(command))
+				for (const auto &item : batch->checks)
+					CheckTexture(*item.command);
+		}
+		current = {};
+	}
+}
+
+// A merge helper can initialize the count only when it is zero. In that
+// case the following nonzero test is true even before the first VM run.
+static bool initialized_palette_count(CommandListCommand *previous, CommandListEvaluatable *test, const CommandListVariable *count)
+{
+	auto *run = dynamic_cast<RunExplicitCommandList*>(previous);
+	if (!run || run->run_pre_and_post_together || !run->command_list_section)
+		return false;
+	auto zero_test = [count](CommandListOperator *op) {
+		auto *left = op && op->lhs ? op->lhs->as_operand : nullptr;
+		float value;
+		return left && left->type == ParamOverrideType::VARIABLE && left->var_ftarget == &count->fval &&
+			op->rhs && op->rhs->static_evaluate(&value) && value == 0;
+	};
+	const auto &commands = run->command_list_section->command_list.ResolveCommandList()->commands;
+	auto *branch = commands.empty() ? nullptr : dynamic_cast<IfCommand*>(commands.back().get());
+	if (!branch || !branch->true_commands_pre || !zero_test(dynamic_cast<inequality_operatorT*>(test)) ||
+			!zero_test(dynamic_cast<equality_operatorT*>(branch->expression.evaluatable.get())) ||
+			(branch->false_commands_pre && !branch->false_commands_pre->ResolveCommandList()->commands.empty()))
+		return false;
+	const auto &body = branch->true_commands_pre->ResolveCommandList()->commands;
+	auto *set = body.empty() ? nullptr : dynamic_cast<VariableAssignment*>(body.back().get());
+	float value;
+	return set && set->var == count && set->expression.static_evaluate(&value) && value != 0;
+}
+
+// Project indexed draws on the path through a single handling=skip.
+// Activation and the effective bindings still require the actual VM.
+static bool palette_runs(CommandList *list, const CommandListVariable *count, const std::unordered_map<const float*, UINT> &writes,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files)
+{
+	PaletteBindings bindings{range, writes};
+	auto &guards = bindings.guards;
+	auto &references = bindings.references;
+	auto &remaining = bindings.remaining;
+	PaletteDeclaration::Files current;
+	bool skip = false;
+	auto visit = [&](auto &self, CommandList *body, bool selected, UINT depth, bool known = true) -> bool {
+		if (!body)
+			return true;
+		if (depth > MAX_COMMAND_LIST_RECURSION)
+			return false;
+		CommandListCommand *last = nullptr;
+		for (const auto &command : body->ResolveCommandList()->commands) {
+			auto *previous = std::exchange(last, command.get());
+			if (!known && !dynamic_cast<IfCommand*>(command.get())) {
+				// A draw-time texture test can leave geometry unconditional.
+				auto *copy = dynamic_cast<ResourceCopyOperation*>(command.get());
+				if (!copy)
+					return false;
+				if (auto *target = copy->dst.StaticCustomResource(); target && copy->StaticFileReference()) {
+					references.erase(target);
+					continue;
+				}
+				if (copy->dst.type != ResourceCopyTargetType::SHADER_RESOURCE || copy->dst.shader_type != L'p')
+					return false;
+				bindings.Project(copy, current, depth, false);
+				continue;
+			}
+			if (dynamic_cast<SkipCommand*>(command.get())) {
+				if (skip)
+					return false;
+				skip = selected = true;
+			} else if (auto *branch = dynamic_cast<IfCommand*>(command.get())) {
+				const bool before = skip;
+				auto other = current;
+				const bool resolved = !selected || (known && palette_input(branch->expression.evaluatable.get(), writes, bindings.assignments.get()));
+				if (!resolved && known) {
+					auto pixel_writes = [](CommandList *list) {
+						return !list || std::ranges::all_of(list->ResolveCommandList()->commands, [](const auto &entry) {
+							auto *copy = dynamic_cast<ResourceCopyOperation*>(entry.get());
+							return copy && copy->dst.type == ResourceCopyTargetType::SHADER_RESOURCE && copy->dst.shader_type == L'p';
+						});
+					};
+					if (pixel_writes(branch->true_commands_pre.get()) && pixel_writes(branch->false_commands_pre.get())) {
+						bindings.Project(branch, current, depth);
+						continue;
+					}
+				}
+				if (selected && resolved)
+					guards.push_back({branch->expression.evaluatable, true, bindings.assignments});
+				if (!self(self, branch->true_commands_pre.get(), selected, depth + 1, resolved))
+					return false;
+				const bool true_skip = !before && skip;
+				if (selected && resolved) {
+					guards.back().nonzero = false;
+					std::swap(current, other);
+				}
+				if (!self(self, branch->false_commands_pre.get(), selected, depth + 1, resolved))
+					return false;
+				if (selected && resolved) {
+					guards.pop_back();
+					if (other != current)
+						current = {};
+				}
+				if (!before && skip) {
+					const auto &test = branch->expression.evaluatable;
+					auto *op = dynamic_cast<not_identical_operatorT*>(test.get());
+					auto *left = op && op->lhs ? op->lhs->as_operand : nullptr;
+					if (palette_input(test.get(), writes) || (left && left->type == ParamOverrideType::TEXTURE))
+						range.skip_guards.push_back({test, true_skip});
+					else if (!true_skip || !initialized_palette_count(previous, test.get(), count))
+						return false;
+					selected = true;
+				}
+			} else if (auto *draw = dynamic_cast<DrawCommand*>(command.get())) {
+				if (!selected || draw->type != DrawCommandType::DRAW_INDEXED || range.runs.size() >= 4096)
+					return false;
+				INT args[3];
+				for (UINT i = 0; i < ARRAYSIZE(args); ++i) {
+					float value;
+					if (!draw->args[i].evaluatable || !draw->args[i].static_evaluate(&value) ||
+							!(value >= -16777216 && value <= 16777216 && value == INT(value)))
+						return false;
+					args[i] = INT(value);
+				}
+				if (!args[0])
+					continue;
+				if (args[0] < 0 || args[0] % 3 || args[1] < 0)
+					return false;
+				if (!remaining)
+					current = {};
+				if (range.runs.empty())
+					files = current;
+				else if (files != current)
+					files = {};
+				range.runs.push_back({{UINT(args[0]), 1, UINT(args[1]), args[2], 0}, guards});
+			} else if (dynamic_cast<AbortCommand*>(command.get())) {
+				return false;
+			} else if (selected) {
+				CommandList *nested = nullptr;
+				if (auto *run = dynamic_cast<RunExplicitCommandList*>(command.get());
+						run && !run->run_pre_and_post_together && run->command_list_section)
+					nested = &run->command_list_section->command_list;
+				else if (auto *link = dynamic_cast<RunLinkedCommandList*>(command.get()))
+					nested = link->link;
+				if (nested) {
+					bool draws = false;
+					std::unordered_set<CommandList*> seen;
+					visit_command_lists(nested, depth + 1, seen, [&](CommandList *child) {
+						for (const auto &entry : child->commands) {
+							auto *draw = dynamic_cast<DrawCommand*>(entry.get());
+							draws |= draw && draw->type != DrawCommandType::DISPATCH;
+						}
+					});
+					if (draws) {
+						if (!remaining)
+							return false;
+						--remaining;
+						if (!self(self, nested, true, depth + 1))
+							return false;
+						continue;
+					}
+				}
+				auto *copy = dynamic_cast<ResourceCopyOperation*>(command.get());
+				if (copy && copy->dst.StaticCustomResource()) {
+					auto *dst = copy->dst.StaticCustomResource();
+					if (guards.empty() && copy->options == ResourceCopyOptions::REFERENCE && copy->src.StaticCustomResource())
+						references.insert(dst);
+					else
+						references.erase(dst);
+				}
+				bindings.Project(command.get(), current, depth);
+				// A skip-only section can restore the game's streams without
+				// drawing. Preserve the setup helper's bindings for its guard.
+				if (nested && !files.indices && range.runs.empty() && guards.empty() && current.indices && !current.streams.empty())
+					files = current;
+			}
+		}
+		return true;
+	};
+	const bool valid = visit(visit, list, false, 0);
+	range.skip_only = valid && skip && range.runs.empty();
+	if (range.skip_only && !files.indices)
+		files = std::move(current);
+	return valid;
+}
+
+// Private skinning supplies the merged skeleton. Other conditions around
+// handling=skip still belong to the game draw and may prevent the skip.
+void CommandListSkinSection(CommandList *enabled, const std::wstring &ini_namespace, PaletteDeclaration &range)
+{
+	if (!enabled)
+		return;
+	for (const auto &command : enabled->ResolveCommandList()->commands) {
+		if (dynamic_cast<SkipCommand*>(command.get())) {
+			range.skip_when_empty = true;
+			return;
+		}
+		auto *branch = dynamic_cast<IfCommand*>(command.get());
+		auto *op = branch ? dynamic_cast<not_identical_operatorT*>(branch->expression.evaluatable.get()) : nullptr;
+		if (!op || !branch->true_commands_pre || !op->lhs || !op->rhs)
+			continue;
+		auto *left = op->lhs->as_operand;
+		auto *right = op->rhs->as_operand;
+		if (!left || !right || left->type != ParamOverrideType::TEXTURE || right->type != ParamOverrideType::TEXTURE ||
+				left->texture_filter_target.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE ||
+				right->texture_filter_target.type != ResourceCopyTargetType::EMPTY)
+			continue;
+		const std::wstring section = L"ResourceMergedSkeleton";
+		std::wstring key;
+		if (!get_namespaced_section_name_lower(&section, &ini_namespace, &key))
+			continue;
+		auto skeleton = customResources.find(key);
+		if (skeleton == customResources.end() || left->texture_filter_target.StaticCustomResource() != &skeleton->second)
+			continue;
+		const auto &body = branch->true_commands_pre->ResolveCommandList()->commands;
+		if (std::ranges::none_of(body, [](const auto &entry) { return dynamic_cast<SkipCommand*>(entry.get()) != nullptr; }))
+			continue;
+		std::erase_if(range.skip_guards, [&](const auto &guard) { return guard.expression == branch->expression.evaluatable; });
+		range.skip_when_empty = true;
+		if (range.skip_only && body.size() > 1) {
+			std::unordered_set<CommandList*> seen;
+			visit_command_lists(branch->true_commands_pre.get(), 0, seen, [&](CommandList *child) {
+				for (const auto &entry : child->commands)
+					if (auto *draw = dynamic_cast<DrawCommand*>(entry.get()); draw && draw->type != DrawCommandType::DISPATCH)
+						range.skip_only = false;
+			});
+		}
+		return;
+	}
+}
+
+std::optional<ProjectedDraws> PaletteDeclaration::Project() const
+{
+	if (runs.empty() && !skip_source && !(skip_only && skip_when_empty && index_file))
+		return std::nullopt;
+	if (palette_selected(skip_guards, registration) != true)
+		return std::nullopt;
+	const auto &source = skip_source ? *skip_source : *this;
+	if (source.index_file)
+		source.PrepareMesh();
+	ProjectedDraws projection;
+	projection.mesh = source.mesh;
+	if (scale_known) {
+		if (scales.empty())
+			projection.mesh_scale = 1.0f;
+		for (const auto &expression : scales) {
+			float value;
+			if (!expression->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE) || !std::isfinite(value) ||
+					(projection.mesh_scale && *projection.mesh_scale != value)) {
+				projection.mesh_scale.reset();
+				break;
+			}
+			projection.mesh_scale = value;
+		}
+	}
+	if (registration && (detects_object || registration->enabled->fval))
+		projection.mod_enabled = bool(registration->enabled->fval);
+	if (mesh && mesh->blend_source)
+		projection.blend_groups.emplace();
+	auto next = material_starts.begin();
+	UINT material = 0;
+	for (UINT i = 0; i < runs.size(); ++i) {
+		if (next != material_starts.end() && *next == i)
+			material = *next++;
+		const auto &run = runs[i];
+		auto active = palette_selected(run.guards);
+		if (!active)
+			return std::nullopt;
+		if (*active) {
+			auto draw = run.draw;
+			if (mesh)
+				draw.count = (std::min)(draw.count, mesh->indices - draw.start);
+			projection.draws.push_back(draw);
+			if (!material_starts.empty())
+				projection.materials.push_back(material);
+			if (mesh)
+				projection.bounds.push_back(run.bounds);
+			if (projection.blend_groups) {
+				if (run.blend_groups.none())
+					projection.blend_groups.reset();
+				else
+					*projection.blend_groups |= run.blend_groups;
+			}
+		}
+	}
+	projection.hidden = skip_when_empty && projection.mod_enabled == true && projection.draws.empty();
+	return projection;
 }
 
 void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals)
@@ -19674,18 +20523,18 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_CHECK_BATCH);
 	HackerContext *context = state->mHackerContext;
-	if (!dx12_shim && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
-			&& context->AllTextureChecksMissed(checks, state->call_info))
-		return;
 	ID3D11DeviceContext1 *mOrigContext1 = state->mOrigContext1;
 	ShimContext *shim = dx12_shim && mOrigContext1 == dx12_shim->shim_context && !VkInDrawScope()
 		? dx12_shim->shim_context : NULL;
+	// Material remapping and native skin weights can change which binding a check reads.
+	if (!G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
+			&& !state->pixel_slots && (!shim || !Dx12InSkinDispatch())
+			&& context->AllTextureChecksMissed(checks, state->call_info))
+		return;
 	CheckTextureOverrideBatchBindings bindings(fetches);
 	const bool track_regions = G->track_region_hashes;
 	bool matched = false;
-	// Each line of a batch is a command of its own, so with no results noted
-	// when the batch starts, one for a line can only come from the command
-	// lists of a match:
+	// With an empty cache, only repeated slots or nested commands can have a result.
 	const bool none_noted = context->CheckTextureOverrideResultCount() == 0;
 	// See HackerContext::mGameSrvs. Region hashes are looked up by more than
 	// the resource, the D3D12 and Vulkan paths do not bind through the
@@ -19726,7 +20575,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		TextureOverrideMatches matches;
 
-		if (base == fetch.first_slot && !(none_noted && !matched) && command->RecallMatches(state, &matches)) {
+		if (base == fetch.first_slot && (!none_noted || matched || check.repeated) && command->RecallMatches(state, &matches)) {
 			if (!matches.empty())
 				run_matches(command, matches);
 			continue;
@@ -19734,7 +20583,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 
 		COMMAND_LIST_LOG(state, "%S\n", command->ini_line.c_str());
 		if (use_game_bindings && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
-			context->NoteCheckTextureOverrideResult(command, state->call_info, matches);
+			context->NoteCheckTextureOverrideResult(command->target, state->call_info, matches);
 			continue;
 		}
 		const bool borrow_buffer = shim && fetch.type != ResourceCopyTargetType::SHADER_RESOURCE;
@@ -19800,7 +20649,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		}
 
 		if (base == fetch.first_slot)
-			context->NoteCheckTextureOverrideResult(command, state->call_info, matches);
+			context->NoteCheckTextureOverrideResult(command->target, state->call_info, matches);
 		if (!matches.empty())
 			run_matches(command, matches);
 	}
@@ -19851,7 +20700,7 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 			saves_calls = true;
 
 		// Binding indices are filled in below, once the ranges are known:
-		batch->checks.push_back({command, slot, static_cast<uint8_t>(f), 0, 0});
+		batch->checks.push_back({command, slot, static_cast<uint8_t>(f), 0, 0, false});
 	}
 
 	for (size_t f = 0; f < batch->fetches.size(); f++) {
@@ -19884,6 +20733,13 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 		check->refetch_count = static_cast<uint8_t>(last_remaining[f] - first_remaining[f] + 1);
 	}
 
+	uint32_t seen = 0;
+	for (auto &check : batch->checks) {
+		const uint32_t bit = 1u << check.binding;
+		check.repeated = (seen & bit) != 0;
+		seen |= bit;
+	}
+
 	// Shown by the command profiler in place of the individual lines:
 	batch->ini_line = run[0]->ini_line + L" ... +" + std::to_wstring(run.size() - 1);
 	out.push_back(batch);
@@ -19892,9 +20748,7 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 // Optimiser pass: replaces every run of two or more adjacent batchable
 // checktextureoverride commands with a batch. Any other command ends the
 // run, since it may change what the slots hold. The order of commands is
-// preserved, and the merged commands themselves stay shared between the pre
-// and post command lists, which HackerContext::FindCheckTextureOverrideResult()
-// depends on to recognise them.
+// preserved.
 void merge_check_texture_override_batches(CommandList *command_list)
 {
 	CommandList::Commands out;
@@ -20369,7 +21223,7 @@ bool SlotRangeCopyOperation::optimise(HackerDevice *device)
 // slot), otherwise creates one and caches it per slot.
 ID3D11View* SlotRangeCopyOperation::ViewForSlot(CommandListState *state, unsigned index, ID3D11Resource *resource, ID3D11View *src_view)
 {
-	if (src_view && ViewMatchesResource(src_view, resource)) {
+	if (src_view && ViewMatchesResource(state, src_view, resource)) {
 		REFIID iid = dst.type == ResourceCopyTargetType::UNORDERED_ACCESS_VIEW
 			? __uuidof(ID3D11UnorderedAccessView) : __uuidof(ID3D11ShaderResourceView);
 		void *typed = NULL;
@@ -20381,7 +21235,7 @@ ID3D11View* SlotRangeCopyOperation::ViewForSlot(CommandListState *state, unsigne
 		cached_views.resize(index + 1, nullptr);
 
 	if (cached_views[index]) {
-		if (ViewMatchesResource(cached_views[index], resource)) {
+		if (ViewMatchesResource(state, cached_views[index], resource)) {
 			cached_views[index]->AddRef();
 			return cached_views[index];
 		}

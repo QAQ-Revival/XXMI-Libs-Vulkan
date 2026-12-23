@@ -1,9 +1,12 @@
 #pragma once
 
+struct TextureHashQuery;
+
 #include <stdint.h>
 
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <d3d11.h>
@@ -14,13 +17,17 @@
 // dx12/Bridge.h held.
 
 bool VkInDrawScope();
+class FrameCapture;
+void VkScopeDump(FrameCapture &session, ID3D11Resource *resource, const std::wstring &name, UINT stride, UINT offset);
 ID3D11RenderTargetView* VkScopeRenderTarget(UINT slot);
 ID3D11DepthStencilView* VkScopeDepthStencil();
 void VkScopeNoteConstantCopy(ID3D11Resource *destination, ID3D11Resource *source);
 // stage is a Dx12ShaderStage
 bool VkScopeHasShader(int stage);
-// The object stands for the index buffer as the draw has it bound: its
-// contents start at the offset the game bound the buffer with. Not referenced.
+// Buffer offsets are relative to the binding, including when several slots share one allocation.
+// A vertex buffer for hunting and frame analysis, which need its hash and no contents: also
+// where the game does not have the memory mapped. Mods are given VkScopeVertexBuffer.
+ID3D11Buffer* VkScopeMeshVertexBuffer(UINT slot, UINT *stride);
 ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format);
 // The same of a vertex buffer the draw reads, with the stride of the binding.
 // It has no resource: what a copy of it reads is the buffer below. NULL, with
@@ -105,4 +112,4 @@ std::shared_ptr<const std::vector<uint32_t>> VkShaderCode(UINT64 hash);
 // hash is the engine's to work out. 0 for a vertex buffer.
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash);
 
-bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, uint64_t &hash, bool &pending);
+bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, TextureHashQuery &query);
