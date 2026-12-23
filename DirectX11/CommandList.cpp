@@ -8889,7 +8889,7 @@ void ParamOverride::run(CommandListState *state)
 
 	*dest = expression.evaluate(state);
 
-	if (G->analyse_frame)
+	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
 		COMMAND_LIST_LOG(state, "  ini param override = %s\n", log_float(*dest).c_str());
 
 	state->update_params |= (*dest != orig);
@@ -8905,7 +8905,7 @@ void VariableAssignment::run(CommandListState *state)
 	var->fval = expression.evaluate(state);
 	TraceVariableWrite(var, orig);
 
-	if (G->analyse_frame)
+	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
 		COMMAND_LIST_LOG(state, "  = %s\n", log_float(var->fval).c_str());
 
 	if ((var->flags & VariableFlags::PERSIST) && var->fval != orig)
@@ -13380,7 +13380,7 @@ void PoolVariableOperation::SetVariableValue(CommandListState* state, CommandLis
 	dst->fval = value;
 	TraceVariableWrite(dst, orig);
 
-	if (G->analyse_frame)
+	if (G->analyse_frame || gLogVerbosity >= LogVerbosity::DEBUG)
 		COMMAND_LIST_LOG(state, "  = %s\n", log_float(dst->fval).c_str());
 
 	if ((dst->flags & VariableFlags::PERSIST) && dst->fval != orig)
