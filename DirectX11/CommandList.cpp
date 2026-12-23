@@ -386,6 +386,9 @@ static void flush_slot_cache(CommandListState *state)
 
 static void forget_active_check_texture_bindings(CommandListState *state, const CommandListCommand *command = nullptr);
 static bool command_is_frame_work(CommandListCommand *command);
+static bool needs_what_was_left(CommandListCommand *command);
+static void note_left(CommandListCommand *command);
+static void refers_to_what_was_left(CommandListCommand *command);
 static unsigned frame_work_serial = 1;
 // See CommandListBoundaryPassLeft
 static unsigned boundary_left;
@@ -1181,7 +1184,7 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 				trace_top_command = i->get();
 			}
 			if (pass == CommandListPass::BOUNDARY) {
-				if (!state->boundary_skips && command_is_frame_work(i->get())) {
+				if (!state->boundary_skips && command_is_frame_work(i->get()) && !needs_what_was_left(i->get())) {
 					// All of it, in its place among the commands
 					// that write variables
 					(*i)->frame_work_serial = frame_work_serial;
@@ -1191,7 +1194,10 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 					state->boundary_skips++;
 					if (!boundary_left++)
 						boundary_left_first = i->get();
+					note_left(i->get());
 					continue;
+				} else {
+					refers_to_what_was_left(i->get());
 				}
 			} else if ((*i)->frame_work_serial == frame_work_serial) {
 				// Ran whole at the boundary of this frame
@@ -19400,6 +19406,33 @@ static bool command_is_frame_work(CommandListCommand *command)
 }
 
 template<class Visitor>
+static void visit_command_lists(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, const Visitor &visit);
+
+// The lists a command calls into
+template<class Visitor>
+static void visit_called_lists(CommandListCommand *command, unsigned depth, std::unordered_set<CommandList*> &seen, const Visitor &visit)
+{
+	if (auto branch = dynamic_cast<IfCommand *>(command)) {
+		visit_command_lists(branch->true_commands_pre.get(), depth, seen, visit);
+		visit_command_lists(branch->true_commands_post.get(), depth, seen, visit);
+		visit_command_lists(branch->false_commands_pre.get(), depth, seen, visit);
+		visit_command_lists(branch->false_commands_post.get(), depth, seen, visit);
+	} else if (auto run = dynamic_cast<RunExplicitCommandList *>(command)) {
+		if (run->command_list_section) {
+			visit_command_lists(&run->command_list_section->command_list, depth, seen, visit);
+			visit_command_lists(&run->command_list_section->post_command_list, depth, seen, visit);
+		}
+	} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command)) {
+		visit_command_lists(linked->link, depth, seen, visit);
+	} else if (auto shader = dynamic_cast<RunCustomShaderCommand *>(command)) {
+		if (shader->custom_shader) {
+			visit_command_lists(&shader->custom_shader->command_list, depth, seen, visit);
+			visit_command_lists(&shader->custom_shader->post_command_list, depth, seen, visit);
+		}
+	}
+}
+
+template<class Visitor>
 static void visit_command_lists(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, const Visitor &visit)
 {
 	if (!list || depth > MAX_COMMAND_LIST_RECURSION)
@@ -19408,26 +19441,124 @@ static void visit_command_lists(CommandList *list, unsigned depth, std::unordere
 	if (!seen.insert(list).second)
 		return;
 	visit(list);
-	for (const auto &command : list->commands) {
-		if (auto branch = dynamic_cast<IfCommand *>(command.get())) {
-			visit_command_lists(branch->true_commands_pre.get(), depth + 1, seen, visit);
-			visit_command_lists(branch->true_commands_post.get(), depth + 1, seen, visit);
-			visit_command_lists(branch->false_commands_pre.get(), depth + 1, seen, visit);
-			visit_command_lists(branch->false_commands_post.get(), depth + 1, seen, visit);
-		} else if (auto run = dynamic_cast<RunExplicitCommandList *>(command.get())) {
-			if (run->command_list_section) {
-				visit_command_lists(&run->command_list_section->command_list, depth + 1, seen, visit);
-				visit_command_lists(&run->command_list_section->post_command_list, depth + 1, seen, visit);
-			}
-		} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command.get())) {
-			visit_command_lists(linked->link, depth + 1, seen, visit);
-		} else if (auto shader = dynamic_cast<RunCustomShaderCommand *>(command.get())) {
-			if (shader->custom_shader) {
-				visit_command_lists(&shader->custom_shader->command_list, depth + 1, seen, visit);
-				visit_command_lists(&shader->custom_shader->post_command_list, depth + 1, seen, visit);
-			}
-		}
+	for (const auto &command : list->commands)
+		visit_called_lists(command.get(), depth + 1, seen, visit);
+}
+
+// A slot of a pool may be named by an index only known when the command runs,
+// so what is of one slot is of all of the pool.
+static void note_target(const ResourceCopyTarget &target, std::vector<unsigned*> *marks)
+{
+	CustomResource *resource = target.StaticCustomResource();
+	CustomResourcePool *pool = target.custom_resource_pool;
+
+	if (resource) {
+		marks->push_back(&resource->left_serial);
+		if (!pool)
+			pool = resource->pool;
 	}
+	if (pool)
+		marks->push_back(&pool->left_serial);
+}
+
+static void note_copy(const ResourceCopyTarget &src, const ResourceCopyTarget &dst, CommandListCommand::Resources *resources)
+{
+	using Target = ResourceCopyTargetType;
+
+	note_target(src, &resources->reads);
+	note_target(dst, &resources->writes);
+	switch (dst.type) {
+	case Target::UNORDERED_ACCESS_VIEW:
+	case Target::RENDER_TARGET:
+	case Target::DEPTH_STENCIL_TARGET:
+	case Target::STREAM_OUTPUT:
+		// Bound for a shader to write
+		note_target(src, &resources->writes);
+	}
+}
+
+static void note_resources(CommandListCommand *command, CommandListCommand::Resources *resources)
+{
+	if (auto folded = dynamic_cast<ConditionalSlotCopyOperation *>(command)) {
+		for (const ConditionalSlotBranch &branch : folded->branches) {
+			if (branch.op)
+				note_resources(branch.op.get(), resources);
+		}
+	} else if (auto copy = dynamic_cast<ResourceCopyOperation *>(command)) {
+		note_copy(copy->src, copy->dst, resources);
+	} else if (auto batch = dynamic_cast<ShaderResourceBatch *>(command)) {
+		for (const auto &operation : batch->operations)
+			note_resources(operation.get(), resources);
+	} else if (auto range = dynamic_cast<SlotRangeCopyOperation *>(command)) {
+		note_copy(range->src, range->dst, resources);
+	} else if (auto pools = dynamic_cast<PoolRangeCopyOperation *>(command)) {
+		note_copy(pools->src, pools->dst, resources);
+	} else if (auto pool = dynamic_cast<PoolCopyOperation *>(command)) {
+		note_copy(pool->src, pool->dst, resources);
+	} else if (auto clear = dynamic_cast<ClearViewCommand *>(command)) {
+		note_target(clear->target, &resources->writes);
+	}
+}
+
+static const CommandListCommand::Resources* command_resources(CommandListCommand *command)
+{
+	if (!command->resources_known) {
+		CommandListCommand::Resources found;
+		std::unordered_set<CommandList*> seen;
+
+		note_resources(command, &found);
+		visit_called_lists(command, 1, seen, [&](CommandList *list) {
+			for (const auto &called : list->commands)
+				note_resources(called.get(), &found);
+		});
+		for (auto *marks : { &found.reads, &found.writes }) {
+			std::sort(marks->begin(), marks->end());
+			marks->erase(std::unique(marks->begin(), marks->end()), marks->end());
+			marks->shrink_to_fit();
+		}
+		if (!found.reads.empty() || !found.writes.empty())
+			command->resources = std::make_unique<CommandListCommand::Resources>(std::move(found));
+		command->resources_known = true;
+	}
+	return command->resources.get();
+}
+
+static bool was_left(const std::vector<unsigned*> &marks)
+{
+	return std::ranges::any_of(marks, [](const unsigned *mark) { return *mark == frame_work_serial; });
+}
+
+// The boundary pass leaves a command for the presentation pass: what it writes
+// is not there until then
+static void note_left(CommandListCommand *command)
+{
+	if (auto *resources = command_resources(command)) {
+		for (unsigned *mark : resources->writes)
+			*mark = frame_work_serial;
+	}
+}
+
+// What only computes is not to run at the boundary when a command before it that
+// was left writes what it computes with, such as a copy of the picture, or what
+// it writes itself: it would have what the frame before left there. It is left
+// as well then. Commands of [Present] itself that have nothing in common say
+// nothing for each other, as they can be of one mod after another.
+static bool needs_what_was_left(CommandListCommand *command)
+{
+	if (!boundary_left)
+		return false;
+	auto *resources = command_resources(command);
+	return resources && (was_left(resources->reads) || was_left(resources->writes));
+}
+
+// A reference made at the boundary to what is yet to be written
+static void refers_to_what_was_left(CommandListCommand *command)
+{
+	if (!boundary_left || is_frame_work_caller(command))
+		return;
+	auto *resources = command_resources(command);
+	if (resources && was_left(resources->reads))
+		note_left(command);
 }
 
 static bool palette_runs(CommandList *list, const CommandListVariable *count, const std::unordered_map<const float*, UINT> &writes,

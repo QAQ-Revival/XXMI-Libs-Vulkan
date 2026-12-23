@@ -253,6 +253,15 @@ public:
 	// The boundary pass that ran it whole, for the presentation passes of
 	// that frame
 	unsigned frame_work_serial = 0;
+	// The custom resources and pools it reads and writes, with all it calls
+	// into, by where each notes that a command that writes it was left for
+	// the presentation pass (left_serial). Worked out when first asked for,
+	// and none is kept for a command that has none.
+	struct Resources {
+		std::vector<unsigned*> reads, writes;
+	};
+	std::unique_ptr<Resources> resources;
+	bool resources_known = false;
 	// For vk_perf.txt, of a command of [Present] itself: the ini it is from,
 	// as CommandListPerfNamespace numbers them, and the ticks of the time
 	// stamp counter it took in the boundary passes that were timed
@@ -1034,6 +1043,9 @@ public:
 	std::shared_ptr<VkBufferBinding> vk_buffer_binding;
 	// See SaveCustomResourceForUndo
 	unsigned saved_in_undo_epoch = 0;
+	// The boundary pass that left a command that writes it for the
+	// presentation pass, see CommandListCommand::Resources
+	unsigned left_serial = 0;
 	// Its name has a text of [Rendering] dx12_trace_variables
 	bool traced = false;
 
@@ -1258,6 +1270,9 @@ public:
 	// overrode its namespace, so each copy of the mod can keep its own
 	// saved values in d3dx_user.ini (see persistent_variable_key):
 	wstring persist_path_name;
+
+	// As in CustomResource, for any of its slots
+	unsigned left_serial = 0;
 
 	PoolIndexType index_type = PoolIndexType::RING;
 	bool lazy_initialization = true;
