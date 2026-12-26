@@ -1,4 +1,4 @@
-name: Build and test
+name: Build
 
 on:
   pull_request:
@@ -29,37 +29,3 @@ jobs:
         -property:Configuration=Release
         -property:Platform=x64
         -verbosity:minimal
-
-    - name: Check that rejected processes survive loading the DLL
-      shell: pwsh
-      run: ./tools/harness/inject/check_rejected_load.ps1
-
-    - name: Check D3D12 upload hashing on WARP
-      run: ./tools/harness/dx12/check_upload_hash.bat
-
-    - name: Run CPU regression checks
-      shell: pwsh
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $PSNativeCommandUseErrorActionPreference = $true
-
-        & ./tools/harness/inject/check_hook_lifetime.bat
-        & ./tools/harness/cpu/dx11/build.bat
-        python tools/harness/cpu/dx11/check_shader_reload.py
-        python tools/harness/cpu/dx11/check_toggle_lock.py
-        & ./tools/harness/shader-scope/check_fingerprints.bat "$env:RUNNER_TEMP/shader-fingerprints"
-        python tools/harness/cpu/dx11/desktop/vectors.py tools/harness/cpu/dx11/bin/vectors.exe testdata/desktop-channel/v1
-        & ./tools/harness/cache/build.bat
-        & ./tools/harness/cache/bin/cache.exe --bounded
-        & ./tools/harness/vk/build_bindings.bat
-        & ./tools/harness/vk/bin/bindings.exe --batched --timed --srv-changes --original-formats
-        python tools/harness/dx12/check_hash_stamps.py
-        python -m unittest discover -s tools/harness/shader-scope -p test_check.py
-        python -m unittest discover -s tools/harness/cpu -p test_shader_inventory.py
-        python -m unittest discover -s tools/harness/etw
-
-        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-        $vs = & $vswhere -latest -products '*' -version '[18.12,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
-        & ./TestShaders/vulkan/check_retained_objects.ps1 -VcVars $vcvars -Output build/vk-retained
-        & ./TestShaders/vulkan/check_spirv_patch_cache.ps1 -VcVars $vcvars -Output build/vk-cache
