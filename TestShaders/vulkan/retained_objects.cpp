@@ -22,6 +22,7 @@ struct AllocatorState {
 };
 
 bool Dx12IsD3D11Game() { return d3d11; }
+void Dx12EventNote(const char *, ...) {}
 void VkModsForgetShaderModule(VkShaderModule) { forgotten++; }
 void VkModsForgetSetLayout(VkDescriptorSetLayout) {}
 Dx12LockAcquisition Dx12ShimLock()
