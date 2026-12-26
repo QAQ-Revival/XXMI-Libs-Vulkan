@@ -2785,11 +2785,11 @@ static bool is_static_pipeline_slot(const ResourceCopyTarget &target)
 	}
 }
 
-bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, TextureOverrideMatches *matches)
+bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, TextureCheckSlot slot, TextureOverrideMatches *matches)
 {
 	const CheckTextureOverrideResult *result;
 
-	result = state->mHackerContext->FindCheckTextureOverrideResult(target, state->call_info);
+	result = state->mHackerContext->FindCheckTextureOverrideResult(slot, state->call_info);
 	if (!result)
 		return false;
 
@@ -2839,11 +2839,11 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	bool memoise = static_slot && !native_weights.Active() &&
 		(!state->pixel_slots || srv_stage_index < 0 || target.ResolveSlot(state) == target.slot);
 
-	if (!memoise || !RecallMatches(state, &matches)) {
+	if (!memoise || !RecallMatches(state, TextureCheckSlot(target), &matches)) {
 		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
 		if (memoise && can_use_game_bindings() && game_binding_known_miss(state->mHackerContext, target.type, srv_stage_index, target.slot)) {
-			state->mHackerContext->NoteCheckTextureOverrideResult(target, state->call_info, matches);
+			state->mHackerContext->NoteCheckTextureOverrideResult(TextureCheckSlot(target), state->call_info, matches);
 			return;
 		}
 		if (srv_stage_index >= 0) {
@@ -2869,7 +2869,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 
 		// Before running the matches, see RecallMatches():
 		if (memoise)
-			state->mHackerContext->NoteCheckTextureOverrideResult(target, state->call_info, matches);
+			state->mHackerContext->NoteCheckTextureOverrideResult(TextureCheckSlot(target), state->call_info, matches);
 	}
 
 	if (!matches.empty())
@@ -5194,7 +5194,17 @@ bool RunExplicitCommandList::noop(bool post, bool ignore_cto_pre, bool ignore_ct
 void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 {
 	// ShaderRegex also links new pipelines after the INI optimiser has run.
-	commands.push_back(entry);
+	if (entry->source != RunLinkedCommandList::Source::FingerprintOverride && !commands.empty()) {
+		auto position = commands.end();
+		while (position != commands.begin()) {
+			auto *link = dynamic_cast<RunLinkedCommandList *>(std::prev(position)->get());
+			if (!link || link->source != RunLinkedCommandList::Source::FingerprintOverride)
+				break;
+			--position;
+		}
+		commands.insert(position, entry);
+	} else
+		commands.push_back(entry);
 	if (commands.size() == 1 && !entry->link->runtime_populated && !entry->link->material_scope() && entry->link->post == post)
 		program = entry->link->program;
 	else if (program || entry->link->program)
@@ -5290,7 +5300,7 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 			// An empty check does not distinguish an unbound slot (-0) from a bound miss (+0).
 			if (state->call_info && !state->pixel_slots && !G->track_region_hashes && !G->analyse_frame
 					&& is_static_pipeline_slot(texture_filter_target) && !(state->shim && Dx12InSkinDispatch())) {
-				const auto *result = state->mHackerContext->FindCheckTextureOverrideResult(texture_filter_target, state->call_info);
+				const auto *result = state->mHackerContext->FindCheckTextureOverrideResult(TextureCheckSlot(texture_filter_target), state->call_info);
 				if (result && result->count)
 					return matches_filter_index({result->matches, result->count});
 			}
@@ -5500,8 +5510,8 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 		}
 
 		const auto *override = mHackerContext->LookupShaderOverride(hash);
-		if (override && override->filter_index != FLT_MAX)
-			return override->filter_index;
+		if (override && override->effective_filter() != FLT_MAX)
+			return override->effective_filter();
 		if (shader_target.shader_type == L'p') {
 			const auto filter = MaterialCallbackFilter();
 			if (filter != FLT_MAX)
@@ -5518,8 +5528,8 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 		if (!shader_override)
 			return 0.0;  // Positive zero means shader bound with no ShaderOverride.
 
-		if (shader_override->filter_index != FLT_MAX)
-			return shader_override->filter_index;
+		if (shader_override->effective_filter() != FLT_MAX)
+			return shader_override->effective_filter();
 
 		return 1.0;  // Matched ShaderOverride / ShaderRegex, but no filter_index.
 	}
@@ -12928,6 +12938,13 @@ static unsigned texture_distance(const ResourceFilter &filter, const TextureHash
 	return HammingDistance(filter.match_dhash, std::get<uint64_t>(hash.value));
 }
 
+static bool matches_texture_format(const ResourceFilter &filter, DXGI_FORMAT format)
+{
+	if (filter.match_format != DXGI_FORMAT_UNKNOWN)
+		return format == filter.match_format;
+	return !filter.match_fingerprint || !TextureFingerprint::requires_format(format);
+}
+
 static unsigned find_best_texture(CommandListState *state, const ResourceFilter &filter,
 	std::array<unsigned, InitialTexturesSnapshot::SLOT_COUNT> &distances)
 {
@@ -12949,7 +12966,7 @@ static unsigned find_best_texture(CommandListState *state, const ResourceFilter 
 			srv->GetDesc(&desc);
 			format = desc.Format;
 		}
-		if (filter.match_format != DXGI_FORMAT_UNKNOWN && format != filter.match_format)
+		if (!matches_texture_format(filter, format))
 			continue;
 		auto &query = (*cache)[slot];
 		if (query.view)
@@ -12974,7 +12991,7 @@ static unsigned find_best_texture(CommandListState *state, const ResourceFilter 
 	bool pending = false;
 	for (UINT slot = snapshot.first_srv_slot; slot <= snapshot.last_srv_slot; ++slot) {
 		auto &query = (*cache)[slot];
-		if (!query.view || (filter.match_format != DXGI_FORMAT_UNKNOWN && snapshot.srv_format[slot] != filter.match_format))
+		if (!query.view || !matches_texture_format(filter, snapshot.srv_format[slot]))
 			continue;
 		pending |= query.pending;
 		if (!query.known)
@@ -15494,8 +15511,10 @@ float ResourceCopyTarget::GetResourceTextureDistance(CommandListState* state)
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
 
 	TextureHashQuery query{resource.Get(), view.Get()};
-	if (fingerprint)
+	if (fingerprint) {
 		query.hash.value = TextureFingerprint{};
+		query.distance_format = filter->match_format;
+	}
 	auto *request = &query;
 	GetTextureHashes(state->mHackerContext, {&request, 1});
 	return query.known ? float(texture_distance(*filter, query.hash)) : ResourcePropertyResult::UNKNOWN;
@@ -20658,9 +20677,11 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	ShimContext *shim = dx12_shim && mOrigContext1 == dx12_shim->shim_context && !VkInDrawScope()
 		? dx12_shim->shim_context : NULL;
 	// Material remapping and native skin weights can change which binding a check reads.
+	size_t first_check = 0;
 	if (!G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
-			&& !state->pixel_slots && (!shim || !Dx12InSkinDispatch())
-			&& context->AllTextureChecksMissed(checks, state->call_info))
+			&& !state->pixel_slots && (!shim || !Dx12InSkinDispatch()))
+		first_check = context->CountCachedTextureMisses(checks, state->call_info);
+	if (first_check == checks.size())
 		return;
 	CheckTextureOverrideBatchBindings bindings(fetches);
 	const bool track_regions = G->track_region_hashes;
@@ -20688,7 +20709,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		matched = true;
 	};
 
-	for (size_t i = 0; i < checks.size() && !state->aborted; i++) {
+	for (size_t i = first_check; i < checks.size() && !state->aborted; i++) {
 		const Check &check = checks[i];
 		CheckTextureOverrideCommand *command = check.command.get();
 		const Fetch &fetch = fetches[check.fetch];
@@ -20706,7 +20727,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		TextureOverrideMatches matches;
 
-		if (base == fetch.first_slot && (!none_noted || matched || check.repeated) && command->RecallMatches(state, &matches)) {
+		if (base == fetch.first_slot && (!none_noted || matched || check.repeated) && command->RecallMatches(state, check.slot, &matches)) {
 			if (!matches.empty())
 				run_matches(command, matches);
 			continue;
@@ -20714,7 +20735,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 
 		COMMAND_LIST_LOG(state, "%S\n", command->ini_line.c_str());
 		if (use_game_bindings && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
-			context->NoteCheckTextureOverrideResult(command->target, state->call_info, matches);
+			context->NoteCheckTextureOverrideResult(check.slot, state->call_info, matches);
 			continue;
 		}
 		const bool borrow_buffer = shim && fetch.type != ResourceCopyTargetType::SHADER_RESOURCE;
@@ -20780,7 +20801,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		}
 
 		if (base == fetch.first_slot)
-			context->NoteCheckTextureOverrideResult(command->target, state->call_info, matches);
+			context->NoteCheckTextureOverrideResult(check.slot, state->call_info, matches);
 		if (!matches.empty())
 			run_matches(command, matches);
 	}
@@ -20831,7 +20852,7 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 			saves_calls = true;
 
 		// Binding indices are filled in below, once the ranges are known:
-		batch->checks.push_back({command, slot, static_cast<uint8_t>(f), 0, 0, false});
+		batch->checks.push_back({command, TextureCheckSlot(target), slot, static_cast<uint8_t>(f), 0, 0, false});
 	}
 
 	for (size_t f = 0; f < batch->fetches.size(); f++) {

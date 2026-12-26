@@ -587,10 +587,12 @@ public:
 // whatever it is you are using it for.
 class RunLinkedCommandList : public CommandListCommand {
 public:
+	enum class Source { ShaderRegex, FingerprintRegex, FingerprintOverride };
 	CommandList *link;
+	Source source;
 
-	RunLinkedCommandList(CommandList *link) :
-		link(link)
+	RunLinkedCommandList(CommandList *link, Source source) :
+		link(link), source(source)
 	{
 		leaves_bindings_alone = true;
 	}
@@ -2917,6 +2919,23 @@ public:
 class ElsePlaceholder : public CommandPlaceholder {
 };
 
+// Only fixed pipeline targets participate in the per-draw cache.
+struct TextureCheckSlot {
+	uint16_t type;
+	wchar_t shader_type;
+	unsigned slot;
+
+	explicit TextureCheckSlot(const ResourceCopyTarget &target)
+		: type(static_cast<uint16_t>(target.type)), shader_type(target.shader_type), slot(target.slot) {}
+	TextureCheckSlot() = default;
+
+	bool operator==(TextureCheckSlot other) const
+	{
+		return std::bit_cast<uint64_t>(*this) == std::bit_cast<uint64_t>(other);
+	}
+};
+static_assert(static_cast<uint32_t>(ResourceCopyTargetType::D3D_RESOURCE_MASK) <= UINT16_MAX);
+
 class CheckTextureOverrideCommand : public CommandListCommand {
 public:
 	// For processing command lists in TextureOverride sections:
@@ -2942,7 +2961,7 @@ public:
 	void RunRange(CommandListState *state);
 	// Fills in what this slot matched earlier in the draw call, if
 	// HackerContext still remembers. False if it has to be looked up:
-	bool RecallMatches(CommandListState *state, TextureOverrideMatches *matches);
+	bool RecallMatches(CommandListState *state, TextureCheckSlot slot, TextureOverrideMatches *matches);
 };
 
 // A run of adjacent "checktextureoverride = <slot>" lines for t, vb and ib
@@ -2964,6 +2983,7 @@ public:
 	// One of the merged lines, and where its slot ends up:
 	struct Check {
 		std::shared_ptr<CheckTextureOverrideCommand> command;
+		TextureCheckSlot slot;
 		unsigned binding;
 		uint8_t fetch;
 		uint8_t refetch_first;

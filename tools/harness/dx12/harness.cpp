@@ -15,7 +15,7 @@
 //             [direct-heap] [bundle | bundle-draws | bundle-initial]
 //             [scene=file [slot=vb0] [appear=N]]
 //             [warmup=300] [lockstep=<ring>:<index>:<count> [block=N] [times=file]]
-//             [preload=file.dll]
+//             [preload=file.dll | postload=file.dll] [early-device | concurrent-init]
 // Prints the median frame time of the frames after the first `warmup`.
 //   lockstep=...   the frames after the warmup take turns with other
 //                  harness processes, block (4) frames at a time
@@ -33,6 +33,10 @@
 //   preload=file.dll  loads that DLL from the harness's folder before
 //                  d3d11.dll, as a program injected before the DLL is
 //                  (check.sh reshade)
+//   postload=file.dll  loads a second graphics layer after d3d11.dll
+//   early-device  create and release a device before d3d11.dll, then probe
+//                 four more devices before creating the rendering device
+//   concurrent-init  create the rendering device while DXGI reads d3dx.ini
 //   uploads, churn the buffers handed out from the upload ring each frame
 //   pipelines=N    cycle through N pipelines in draw order instead of the default material pattern
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
@@ -87,6 +91,7 @@
 
 #include "../common/dhash_fixture.h"
 #include <windows.h>
+#include <winioctl.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
@@ -254,8 +259,10 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // one level, filled by a copy of that second level, as texture streaming makes
 // a texture without its top level. Mods/test.ini skips the draws with the
 // first, and with match_lower_mip_textures those with the second.
-static bool lowmip_test, bc5_fixture, bc7_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
-static bool split_fixture, placed_fixture, alias_fixture;
+static bool lowmip_test, bc5_fixture, bc_color_fixture, bc6h_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
+static bool split_fixture, placed_fixture, alias_fixture, unrelated_alias, late_top;
+static bool array_copy;
+static ID3D12Resource *alias_pair[2];
 static bool clamp_fixture, streamed_fixture, other_mip_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
 static bool animated_rt;
 static ID3D12Heap *fixture_heap;
@@ -1583,13 +1590,14 @@ static void create_scene(UINT mesh_count)
 		D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
 		UINT *texels = (UINT*)(data + at);
 
-		if ((bc5_fixture || bc7_fixture) && i == TEST_TEXTURE_B) {
+		if ((bc5_fixture || bc_color_fixture) && i == TEST_TEXTURE_B) {
 			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 			desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 			desc.Width = desc.Height = 8;
-			desc.DepthOrArraySize = desc.SampleDesc.Count = 1;
+			desc.DepthOrArraySize = array_copy ? 2 : 1;
+			desc.SampleDesc.Count = 1;
 			desc.MipLevels = 2;
-			desc.Format = bc7_fixture ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC5_UNORM;
+			desc.Format = bc6h_fixture ? DXGI_FORMAT_BC6H_UF16 : bc_color_fixture ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC5_UNORM;
 			if (placed_fixture) {
 				D3D12_HEAP_DESC allocation{};
 				allocation.SizeInBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
@@ -1597,6 +1605,13 @@ static void create_scene(UINT mesh_count)
 				allocation.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 				CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&fixture_heap)));
 				CHECK(device->CreatePlacedResource(fixture_heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
+				if (unrelated_alias) {
+					ID3D12Heap *other;
+					CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&other)));
+					for (auto &resource : alias_pair)
+						CHECK(device->CreatePlacedResource(other, 0, &desc, D3D12_RESOURCE_STATE_COMMON, NULL, IID_PPV_ARGS(&resource)));
+					other->Release();
+				}
 			} else {
 				CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 					D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
@@ -1607,20 +1622,28 @@ static void create_scene(UINT mesh_count)
 				device->GetCopyableFootprints(&desc, level, 1, at, &src.PlacedFootprint, NULL, NULL, NULL);
 				UINT blocks = 2 >> level;
 				for (UINT row = 0; row < blocks; ++row)
-					for (UINT col = 0; col < blocks; ++col)
-						fill_dhash_block(data + src.PlacedFootprint.Offset + row * src.PlacedFootprint.Footprint.RowPitch + col * 16, bc7_fixture, level);
+					for (UINT col = 0; col < blocks; ++col) {
+						auto *block = data + src.PlacedFootprint.Offset + row * src.PlacedFootprint.Footprint.RowPitch + col * 16;
+						if (bc6h_fixture)
+							memset(block, 0, 16);
+						else
+							fill_dhash_block(block, bc_color_fixture, level);
+					}
 				at = src.PlacedFootprint.Offset + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
 				dst.pResource = textures[i];
-				dst.SubresourceIndex = level;
+				dst.SubresourceIndex = level + (array_copy ? desc.MipLevels : 0);
 				D3D12_BOX half{0, 0, 0, 8, 4, 1};
 				list->CopyTextureRegion(&dst, 0, 0, 0, &src, partial_fixture && !level ? &half : NULL);
-				if (tiled_fixture && !level) {
+				if ((tiled_fixture || (array_copy && partial_fixture)) && !level) {
+					if (array_copy)
+						dst.SubresourceIndex = 0;
 					D3D12_BOX bottom{0, 4, 0, 8, 8, 1};
 					list->CopyTextureRegion(&dst, 0, 4, 0, &src, &bottom);
 				}
 			}
 			if (copy_fixture) {
 				copy_source = textures[i];
+				desc.DepthOrArraySize = 1;
 				transition(list, copy_source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 				CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 					D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
@@ -1628,6 +1651,10 @@ static void create_scene(UINT mesh_count)
 					D3D12_TEXTURE_COPY_LOCATION from{}, to{};
 					from.pResource = copy_source;
 					to.pResource = textures[i];
+					if (array_copy) {
+						to.SubresourceIndex = partial_fixture ? 0 : 1;
+						from.SubresourceIndex = desc.MipLevels + to.SubresourceIndex;
+					}
 					list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
 				} else {
 					list->CopyResource(textures[i], copy_source);
@@ -1638,9 +1665,9 @@ static void create_scene(UINT mesh_count)
 			view.Format = desc.Format;
 			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			const bool full_view = streamed_fixture || clamp_fixture || other_mip_fixture;
+			const bool full_view = streamed_fixture || clamp_fixture || other_mip_fixture || late_top;
 			view.Texture2D.MostDetailedMip = partial_fixture || full_view ? 0 : 1;
-			view.Texture2D.MipLevels = full_view ? 2 : 1;
+			view.Texture2D.MipLevels = bc6h_fixture ? UINT_MAX : full_view ? 2 : 1;
 			view.Texture2D.ResourceMinLODClamp = clamp_fixture ? 1.0f : 0.0f;
 			device->CreateShaderResourceView(textures[i], &view, cpu);
 			cpu.ptr += view_size;
@@ -1884,6 +1911,40 @@ static void report_appearances()
 	printf("APPEAR total %.1f ms over %zu mods (first three frames over steady)\n", sum[0] + sum[1] + sum[2], appearances.size());
 }
 
+static void create_during_config_load(IDXGIFactory4 **factory)
+{
+	HANDLE file = CreateFileW(L"d3dx.ini", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+	OVERLAPPED oplock = {};
+	oplock.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+	HANDLE created = CreateEventW(NULL, TRUE, FALSE, NULL);
+	DWORD bytes;
+	if (file == INVALID_HANDLE_VALUE || !oplock.hEvent || !created ||
+		DeviceIoControl(file, FSCTL_REQUEST_OPLOCK_LEVEL_1, NULL, 0, NULL, 0, &bytes, &oplock) ||
+		GetLastError() != ERROR_IO_PENDING) {
+		printf("could not hold d3dx.ini open: %lu\n", GetLastError());
+		ExitProcess(1);
+	}
+
+	std::thread dxgi([&] { CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(factory))); });
+	if (WaitForSingleObject(oplock.hEvent, 10000) != WAIT_OBJECT_0) {
+		printf("DXGI did not open d3dx.ini\n");
+		ExitProcess(1);
+	}
+	// An unguarded create can return immediately. A synchronized create
+	// needs the config read to resume before it can finish.
+	std::thread unlock([&] {
+		WaitForSingleObject(created, 1000);
+		CloseHandle(file);
+	});
+	CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+	SetEvent(created);
+	unlock.join();
+	dxgi.join();
+	CloseHandle(created);
+	CloseHandle(oplock.hEvent);
+}
+
 int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
@@ -1893,7 +1954,8 @@ int main(int argc, char **argv)
 	bool cycle_pipelines = false;
 	bool wheel = false;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
-	const char *dump = NULL, *preload = NULL;
+	const char *dump = NULL, *preload = NULL, *postload = NULL;
+	bool early_device = false, concurrent_init = false;
 	std::vector<UINT> capture_frames;
 	WNDCLASSW window_class = {};
 	DXGI_SWAP_CHAIN_DESC1 swap_desc = {};
@@ -1912,13 +1974,25 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strncmp(argv[a], "preload=", 8)) { preload = argv[a] + 8; continue; }
+		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
+		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
+		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
 		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24")) {
 			layers = true;
 			if (!strcmp(argv[a], "layers-d24"))
 				layer_depth = DXGI_FORMAT_D24_UNORM_S8_UINT;
 			continue;
 		}
+		if (!strcmp(argv[a], "bc6h-mip")) { bc_color_fixture = bc6h_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-unrelated-alias")) { bc5_fixture = placed_fixture = unrelated_alias = true; continue; }
+		if (!strcmp(argv[a], "bc5-late-top")) { bc5_fixture = late_top = true; continue; }
+		if (!strcmp(argv[a], "bc5-array") || !strcmp(argv[a], "bc5-array-partial")) {
+			bc5_fixture = copy_fixture = region_copy = array_copy = true;
+			partial_fixture = !strcmp(argv[a], "bc5-array-partial");
+			continue;
+		}
 		if (!strcmp(argv[a], "bc5-streamed")) { bc5_fixture = streamed_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-other-mip")) { bc5_fixture = other_mip_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-rt")) { rt_fixture = true; continue; }
@@ -1985,7 +2059,6 @@ int main(int argc, char **argv)
 		}
 		else if (!strncmp(argv[a], "passes=", 7)) passes = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
-		else if (!strncmp(argv[a], "preload=", 8)) preload = argv[a] + 8;
 		else if (!strncmp(argv[a], "sync=", 5)) sync_frame = atoi(argv[a] + 5);
 		else if (!strncmp(argv[a], "pause=", 6)) {
 			char extra;
@@ -2127,7 +2200,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "bc5-overwrite")) bc5_fixture = overwrite_fixture = true;
 		else if (!strcmp(argv[a], "bc5-refresh")) bc5_fixture = refresh_fixture = true;
 		else if (!strcmp(argv[a], "bc5-mip")) bc5_fixture = true;
-		else if (!strcmp(argv[a], "bc7-mip")) bc7_fixture = true;
+		else if (!strcmp(argv[a], "bc7-mip")) bc_color_fixture = true;
 		else if (!strcmp(argv[a], "lowmip")) lowmip_test = true;
 		else if (!strcmp(argv[a], "decay")) decay = true;
 		else if (!strncmp(argv[a], "evictstop=", 10)) evict_stop = atoi(argv[a] + 10);
@@ -2180,17 +2253,26 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (preload) {
+	auto load_layer = [](const char *file) {
 		char path[MAX_PATH];
 
 		GetModuleFileNameA(NULL, path, MAX_PATH);
 		char *name = strrchr(path, '\\') + 1;
-		strcpy_s(name, path + MAX_PATH - name, preload);
+		strcpy_s(name, path + MAX_PATH - name, file);
 		if (!LoadLibraryA(path)) {
 			printf("could not load %s: %lu\n", path, GetLastError());
-			return 1;
+			ExitProcess(1);
 		}
-	}
+	};
+	auto probe_device = [] {
+		ID3D12Device *probe;
+		CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe)));
+		probe->Release();
+	};
+	if (preload)
+		load_layer(preload);
+	if (early_device)
+		probe_device();
 
 	if (load_dll) {
 		wchar_t path[MAX_PATH];
@@ -2202,6 +2284,12 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+
+	if (postload)
+		load_layer(postload);
+	if (early_device)
+		for (int i = 0; i < 4; ++i)
+			probe_device();
 
 	if (markers) {
 		// In a folder of its own: in the harness's folder it would be what any
@@ -2250,8 +2338,12 @@ int main(int argc, char **argv)
 		}
 		layer->Release();
 	}
-	CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
-	CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+	if (concurrent_init)
+		create_during_config_load(&factory);
+	else {
+		CHECK(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
+		CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+	}
 	{
 		LUID luid = device->GetAdapterLuid();
 		IDXGIAdapter1 *a1 = NULL;
@@ -2651,7 +2743,7 @@ int main(int argc, char **argv)
 
 		// What the mods matched or did not is written again with other
 		// contents, which they then have to go by
-		auto write_bc5_mip = [&](ID3D12GraphicsCommandList *list, unsigned value) {
+		auto write_bc5_mip = [&](ID3D12GraphicsCommandList *list, unsigned value, UINT mip = 1) {
 			void *block;
 			ring_at = (ring_at.load() + 511) & ~511ull;
 			UINT64 offset = ring_alloc(frame, 256, &block);
@@ -2661,7 +2753,7 @@ int main(int argc, char **argv)
 			src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 			src.PlacedFootprint = {offset, {DXGI_FORMAT_BC5_UNORM, 4, 4, 1, 256}};
 			dst.pResource = textures[TEST_TEXTURE_B];
-			dst.SubresourceIndex = 1;
+			dst.SubresourceIndex = mip;
 			transition(list, dst.pResource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
 			list->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
 			transition(list, dst.pResource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2680,7 +2772,7 @@ int main(int argc, char **argv)
 		}
 		if (overwrite_fixture || between_draws_fixture)
 			write_bc5_mip(lists[0], 1);
-		if (test && !bc5_fixture && !bc7_fixture && f == 400) {
+		if (test && !bc5_fixture && !bc_color_fixture && f == 400) {
 			D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
 			void *data;
 			UINT64 at;
@@ -3223,13 +3315,16 @@ int main(int argc, char **argv)
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
 				list->ResourceBarrier(1, &split);
 			}
-			if (alias_fixture) {
+			if ((alias_fixture || unrelated_alias) && list == lists[1]) {
 				D3D12_RESOURCE_BARRIER alias{};
 				alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+				alias.Aliasing = {alias_pair[f % 2], alias_pair[1 - f % 2]};
 				list->ResourceBarrier(1, &alias);
 			}
 			if (overwrite_fixture)
 				write_bc5_mip(list, 0);
+			if (late_top && list == lists[1])
+				write_bc5_mip(list, 1, 0);
 			CHECK(list->Close());
 		}
 		if (evict_test) {
@@ -3241,6 +3336,7 @@ int main(int argc, char **argv)
 		const UINT generated_before = deferred_generated / 2;
 		start_generated(generated_before);
 		finish_generated();
+		const bool submit_together = alias_fixture || unrelated_alias || late_top;
 		if (side_test && f >= warmup) {
 			if (!side_queue) {
 				D3D12_COMMAND_QUEUE_DESC desc = {};
@@ -3260,6 +3356,8 @@ int main(int argc, char **argv)
 			// After the copy of the frame before out of side_target
 			CHECK(scene_queue->Wait(scene_fence, 2 * (UINT64)f));
 			scene_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+		} else if (submit_together) {
+			queue->ExecuteCommandLists(2, (ID3D12CommandList**)lists);
 		} else {
 			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 		}
@@ -3279,7 +3377,7 @@ int main(int argc, char **argv)
 			CHECK(queue->Wait(scene_fence, 2 * (UINT64)f + 1));
 			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&scene_copy_list);
 			CHECK(queue->Signal(scene_fence, 2 * (UINT64)f + 2));
-		} else {
+		} else if (!submit_together) {
 			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[1]);
 		}
 		if (move_test && f == 1700) {
@@ -3297,6 +3395,8 @@ int main(int argc, char **argv)
 		if (move_test && f == 1980)
 			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&race_lists[3]);
 
+		if (between_draws_fixture)
+			wait_for(signal());
 		bool capture = std::binary_search(capture_frames.begin(), capture_frames.end(), f);
 		if (capture || (dump && f == frame_count - 1)) {
 			wait_for(signal());

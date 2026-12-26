@@ -1,3 +1,4 @@
+#include "../ShaderRecords.h"
 #include "DrawPath.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
@@ -9548,6 +9549,8 @@ void Dx12DrawPathFrameEnded()
 		log_selected_shaders();
 
 	link_shader_regex();
+	if (ShaderRecords::pending.load(std::memory_order_acquire))
+		ShaderRecords::LinkCommands();
 	if (regex_config_ready) {
 		QueryPerformanceFrequency(&frequency);
 		Dx12LogInfo("Frame %u: %.3f ms from configuration load to linking %zu shaders\n",
@@ -9628,6 +9631,9 @@ void Dx12DrawPathFrameEnded()
 		seen_override_generation = G->shader_override_generation;
 
 		hashes = new HashSet(patches_without_callbacks);
+		if (ShaderRecords::fixes)
+			for (auto hash : ShaderRecords::FixHashes())
+				hashes->insert(hash);
 		for (const auto &entry : G->mShaderOverrideMap)
 			hashes->insert(entry.first);
 
