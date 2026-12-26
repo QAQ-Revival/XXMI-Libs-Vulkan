@@ -1,4 +1,4 @@
-name: QAQR Component
+name: Mira Component
 
 # Publishes this fork's QAQ-Revival package as a release whenever its source moves, so the manager
 # can install a fix without waiting for its own release. The file is the same in every fork: the
@@ -21,4 +21,4 @@ jobs:
     permissions:
       contents: write
       actions: write
-    uses: QAQ-Revival/Mira/.github/workflows/component-release.yml@main
+    uses: Mira-Tools/Mira/.github/workflows/component-release.yml@main
