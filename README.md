@@ -1,3 +1,15 @@
+<p align="center">
+  <img src=".github/mira.svg" alt="XXMI-Libs-Vulkan 图标" width="144" />
+</p>
+
+<h1 align="center">XXMI-Libs-Vulkan</h1>
+
+<p align="center">
+  通过 DirectX 12 桥接 Vulkan，让《明日方舟：终末地》在 Vulkan 模式下加载 EFMI Mod。
+</p>
+
+---
+
 # XXMI-Libs-Package (Forked)
 
 An actively maintained fork of [SpectrumQT/XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package) (itself a fork of [bo3b/3Dmigoto](https://github.com/bo3b/3Dmigoto/)), providing the modded `d3d11.dll` runtime used by Nahida Desktop and compatible XXMI setups.

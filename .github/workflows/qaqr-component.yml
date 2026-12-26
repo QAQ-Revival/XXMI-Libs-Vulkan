@@ -21,4 +21,4 @@ jobs:
     permissions:
       contents: write
       actions: write
-    uses: QAQ-Revival/QAQ-Revival/.github/workflows/component-release.yml@main
+    uses: QAQ-Revival/Mira/.github/workflows/component-release.yml@main
