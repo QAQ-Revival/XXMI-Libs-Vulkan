@@ -1,3 +1,15 @@
+<p align="center">
+  <img src=".github/mira.svg" alt="XXMI-Libs-Package 图标" width="144" />
+</p>
+
+<h1 align="center">XXMI-Libs-Package</h1>
+
+<p align="center">
+  Mira 维护的 XXMI DirectX 11 运行库，支持 Mod 脚本、资源共享与换装状态保存。
+</p>
+
+---
+
 # XXMI DLL
 
 **XXMI DLL** is a fork of [3Dmigoto](https://github.com/bo3b/3Dmigoto/), a Direct3D 11 modding tool, developed as part of the **XXMI Project** by the [AGMG Community](https://discord.gg/agmg).
