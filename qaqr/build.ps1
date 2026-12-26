@@ -21,10 +21,10 @@ New-Item -ItemType Directory -Path $taskWork -Force | Out-Null
 $taskEnvironment = @{}
 foreach ($name in @('GITHUB_ACTOR','GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL','GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL','CL')) { $taskEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
-    $env:GITHUB_ACTOR = 'qaq-revival-publisher[bot]'
+    $env:GITHUB_ACTOR = 'mira-publisher[bot]'
     $env:GIT_AUTHOR_NAME = $env:GITHUB_ACTOR
     $env:GIT_COMMITTER_NAME = $env:GITHUB_ACTOR
-    $env:GIT_AUTHOR_EMAIL = '338412940+qaq-revival-publisher[bot]@users.noreply.github.com'
+    $env:GIT_AUTHOR_EMAIL = '338412940+mira-publisher[bot]@users.noreply.github.com'
     $env:GIT_COMMITTER_EMAIL = $env:GIT_AUTHOR_EMAIL
     $env:CL = ($env:CL + ' "/pathmap:' + $taskSource + '=/src" "/pathmap:' + $taskWork + '=/build"').Trim()
     Push-Location $taskSource
