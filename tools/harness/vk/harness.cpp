@@ -4,7 +4,7 @@
 // buffer, an indexed draw into a swap chain. For checking the Vulkan side of
 // d3d11.dll without a game.
 //
-//   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
+//   harness.exe [seconds] [--instance] [--immediate] [--pool] [--nodll] [--noext] [--draws N]
 //               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer | --pool-no-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
@@ -65,6 +65,10 @@
 #pragma comment(lib, "dbghelp.lib")
 #pragma comment(lib, "dxgi.lib")
 
+// RTSS can insert an overlay pass after the render semaphore is signalled,
+// leaving the present without a wait for the overlay's final layout transition.
+extern "C" __declspec(dllexport) DWORD RTSSHooksCompatibility = 0;
+
 // The sampling profiler of the D3D12 harness: --profile, for what is between
 // beginning the command buffer of a frame and having handed it to the queue
 #include "../common/profile.inc"
@@ -112,7 +116,7 @@ struct D3D11Chain {
 	X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceQueueFamilyProperties) \
 	X(GetPhysicalDeviceMemoryProperties) X(CreateDevice) X(GetDeviceProcAddr) X(CreateWin32SurfaceKHR) \
 	X(DestroySurfaceKHR) X(GetPhysicalDeviceSurfaceSupportKHR) X(GetPhysicalDeviceSurfaceCapabilitiesKHR) \
-	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
+	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
 
 #define DEVICE_FUNCS(X) \
 	X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
@@ -335,6 +339,7 @@ int main(int argc, char **argv)
 	// stream of bone indices are then (n * 7 + 3) & 255, which no shader makes anything of, for a
 	// hash of the region of the draw to be taken of (make_modular.py has it).
 	int vertex_offset = 0;
+	bool immediate = false;
 	bool pool_transfer = false, pool_no_transfer = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
@@ -404,6 +409,8 @@ int main(int argc, char **argv)
 			switch_ini = true;
 		else if (!strcmp(argv[i], "--late-entry"))
 			late_entry = true;
+		else if (!strcmp(argv[i], "--immediate"))
+			immediate = true;
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -936,6 +943,14 @@ int main(int argc, char **argv)
 	swapchain_info.preTransform = capabilities.currentTransform;
 	swapchain_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	swapchain_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+	if (immediate) {
+		VkPresentModeKHR modes[16];
+		uint32_t count = ARRAYSIZE(modes);
+		if (vk.GetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &count, modes) >= 0)
+			for (uint32_t i = 0; i < count; ++i)
+				if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
+					swapchain_info.presentMode = modes[i];
+	}
 	swapchain_info.clipped = VK_TRUE;
 	VkSwapchainLatencyCreateInfoNV latency_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV };
 	latency_info.latencyModeEnable = VK_TRUE;
@@ -2112,6 +2127,11 @@ int main(int argc, char **argv)
 			}
 		}
 		presented = image;
+		present.waitSemaphoreCount = 1;
+		present.pWaitSemaphores = &rendered;
+		present.swapchainCount = 1;
+		present.pSwapchains = &swapchain;
+		present.pImageIndices = &image;
 
 		clear.color.float32[2] = 0.3f;
 		pass_begin.renderPass = pass;
@@ -2166,18 +2186,20 @@ int main(int argc, char **argv)
 			standin_views[0] = VK_NULL_HANDLE;
 			printf("stand-in from frame %u\n", frames);
 		}
-		const bool gated = aux_queue && (split_present ? previous_image != no_image : present_on_auxiliary ? frames + 2 == frame_limit : last);
+		const bool block_auxiliary = aux_queue && !present_on_auxiliary && last;
+		const bool present_previous = split_present && previous_image != no_image;
+		const bool signal_frame = (extra_signal || relay_signal) && frames + 2 == frame_limit;
+		const uint64_t gate_value = frames + 1;
 		if (aux_queue) {
 			// Only the final draw has the expected colour. Reading a recycled
 			// buffer before the mod's compute pass completes gives black.
 			memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
 			if (!last)
 				memset((char*)pool_mapped + 16384, 0, 3 * sizeof(float));
-			if (gated) {
-				uint64_t value = frames + 1;
+			if (block_auxiliary || present_previous || signal_frame) {
 				VkTimelineSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
 				wait.waitSemaphoreValueCount = 1;
-				wait.pWaitSemaphoreValues = &value;
+				wait.pWaitSemaphoreValues = &gate_value;
 				VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 				VkSubmitInfo block{VK_STRUCTURE_TYPE_SUBMIT_INFO, &wait};
 				block.waitSemaphoreCount = 1;
@@ -2367,7 +2389,7 @@ int main(int argc, char **argv)
 				part_submit.pSignalSemaphores = part == submits - 1 ? &rendered : &chain[part];
 				LARGE_INTEGER submit_start, submit_end;
 				QueryPerformanceCounter(&submit_start);
-				if (gated && !part) {
+				if (!part && (block_auxiliary || present_previous)) {
 					auto signal = (PFN_vkSignalSemaphore)vk.GetDeviceProcAddr(device, "vkSignalSemaphore");
 					release_gate = std::jthread([=, &previous_presented, &present_stalled] {
 						// Bound the cycle if the display queue waits for the next render.
@@ -2377,11 +2399,11 @@ int main(int argc, char **argv)
 							Sleep(150);
 						VkSemaphoreSignalInfo go{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
 						go.semaphore = gate;
-						go.value = frames + 1;
+						go.value = gate_value;
 						CHECK(signal(device, &go));
 					});
 				}
-				if (gated && !present_on_auxiliary && !part) {
+				if (!part && block_auxiliary) {
 					// An unrelated submit between recording and submitting the game draw
 					// must not take its pending GPU work onto the blocked queue.
 					if (submit2_fixture) {
@@ -2423,6 +2445,26 @@ int main(int argc, char **argv)
 				}
 				QueryPerformanceCounter(&submit_end);
 				submit_ticks += submit_end.QuadPart - submit_start.QuadPart;
+				// A binary wait in the next part or present requires the timeline
+				// signal it depends on to have already been submitted.
+				if (!part && present_previous) {
+					VkPresentInfoKHR previous = present;
+					previous.pImageIndices = &previous_image;
+					previous.pWaitSemaphores = &spare;
+					CHECK(vk.QueuePresentKHR(auxiliary, &previous));
+					CHECK(vk.QueueWaitIdle(auxiliary));
+					previous_presented.release();
+					release_gate.join();
+					++image_presents[previous_image];
+				} else if (!part && signal_frame) {
+					VkTimelineSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+					signal.signalSemaphoreValueCount = 1;
+					signal.pSignalSemaphoreValues = &gate_value;
+					VkSubmitInfo unblock{VK_STRUCTURE_TYPE_SUBMIT_INFO, &signal};
+					unblock.signalSemaphoreCount = 1;
+					unblock.pSignalSemaphores = &gate;
+					CHECK(vk.QueueSubmit(auxiliary, 1, &unblock, VK_NULL_HANDLE));
+				}
 			}
 		}
 		// What the presents of frame generation submit
@@ -2442,45 +2484,41 @@ int main(int argc, char **argv)
 			cycles.push_back(cycles_after - cycles_before);
 		}
 
-		present.waitSemaphoreCount = 1;
-		present.pWaitSemaphores = &rendered;
-		present.swapchainCount = 1;
-		present.pSwapchains = &swapchain;
-		present.pImageIndices = &image;
 		if (markers) {
 			VkSetLatencyMarkerInfoNV marker = { VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV };
 			marker.presentID = frames + 1;
 			marker.marker = VK_LATENCY_MARKER_PRESENT_START_NV;
 			set_latency_marker(device, swapchain, &marker);
 		}
-		if (split_present && gated) {
-			// The previous image is ready. The next frame can run once that image is presented.
-			VkPresentInfoKHR previous = present;
-			previous.pImageIndices = &previous_image;
-			previous.pWaitSemaphores = &spare;
-			CHECK(vk.QueuePresentKHR(auxiliary, &previous));
-			CHECK(vk.QueueWaitIdle(auxiliary));
-			previous_presented.release();
-			++image_presents[previous_image];
-		}
-		if ((extra_signal || relay_signal) && gated) {
-			VkSubmitInfo extra{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+		const bool delay_present = split_present && !last && frames + 3 >= frame_limit;
+		if (delay_present || signal_frame) {
+			VkSubmitInfo display{VK_STRUCTURE_TYPE_SUBMIT_INFO};
 			VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			display.waitSemaphoreCount = 1;
+			display.pWaitDstStageMask = &all;
 			if (relay_signal) {
-				extra.waitSemaphoreCount = 1;
-				extra.pWaitSemaphores = &rendered;
-				extra.pWaitDstStageMask = &all;
+				display.pWaitSemaphores = &rendered;
+				display.signalSemaphoreCount = 1;
+				display.pSignalSemaphores = &spare;
 				present.pWaitSemaphores = &spare;
+			} else {
+				// Order any overlay draws on the display queue without replacing
+				// the original render signal in the present's wait list.
+				VkSubmitInfo extra{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+				extra.signalSemaphoreCount = 1;
+				extra.pSignalSemaphores = &spare;
+				CHECK(vk.QueueSubmit(queue, 1, &extra, VK_NULL_HANDLE));
+				display.pWaitSemaphores = &spare;
 			}
-			extra.signalSemaphoreCount = 1;
-			extra.pSignalSemaphores = &spare;
-			CHECK(vk.QueueSubmit(relay_signal ? auxiliary : queue, 1, &extra, VK_NULL_HANDLE));
-			CHECK(vk.QueuePresentKHR(auxiliary, &present));
+			CHECK(vk.QueueSubmit(auxiliary, 1, &display, VK_NULL_HANDLE));
+			if (delay_present) {
+				previous_image = image;
+				std::swap(rendered, spare);
+			} else {
+				CHECK(vk.QueuePresentKHR(auxiliary, &present));
+				++image_presents[image];
+			}
 			CHECK(vk.QueueWaitIdle(auxiliary));
-			++image_presents[image];
-		} else if (split_present && !last && frames + 3 >= frame_limit) {
-			previous_image = image;
-			std::swap(rendered, spare);
 		} else {
 			CHECK(vk.QueuePresentKHR(queue, &present));
 			++image_presents[image];

@@ -775,7 +775,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateGraphicsPipelineState(const D3D12_GR
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreateGraphicsPipelineState");
 	if (SUCCEEDED(hr) && !others_only())
-		Dx12RegisterPipeline(ppPipelineState, pDesc);
+		Dx12RegisterPipeline(ppPipelineState, pDesc, mShaderRecovery);
 	return hr;
 }
 
@@ -789,7 +789,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateComputePipelineState(const D3D12_COM
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreateComputePipelineState");
 	if (SUCCEEDED(hr) && !others_only())
-		Dx12RegisterPipeline(ppPipelineState, pDesc);
+		Dx12RegisterPipeline(ppPipelineState, pDesc, mShaderRecovery);
 	return hr;
 }
 
@@ -803,7 +803,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePipelineState(const D3D12_PIPELINE_S
 
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_PIPELINE, L"CreatePipelineState");
 	if (SUCCEEDED(hr) && !others_only())
-		Dx12RegisterPipeline(ppPipelineState, pDesc);
+		Dx12RegisterPipeline(ppPipelineState, pDesc, mShaderRecovery);
 	return hr;
 }
 
